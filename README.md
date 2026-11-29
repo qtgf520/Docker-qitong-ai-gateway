@@ -224,6 +224,16 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.277
+**测速页恢复「排行榜」视图（真正修好「没有老早以前功能好」）**：
+- **根因（前端从未处理）**：v1.255~v1.276 一系列测速修复全部落在后端数据层，`/api/speedtest/models` 一直返回全量 669 个模型，前端表格把 669 行原样铺开——真正的可用模型（30 个）被淹没在 639 个从未成功的模型里，用户观感就是「排行榜没了」。老版的语义是按成绩排序的榜单，新版变成了全量清单。
+- **后端 `scope` 三档**：`GET /api/speedtest/models?scope=` 支持 `ranked`（默认）/ `enabled` / `all`。`ranked` 判据为「已启用 **或** 实测成功过（`lastHealthy` / `lastTps>0` / `lastChannelMask>0`）」——注意不能用「有测速记录」判定，因为 `speed_history` 覆盖全部 669 个模型（其中 667 个只有失败记录），那样等于没过滤。
+- **`rankComparator` 排序**：`lastHealthy==true` 优先 → `lastTps` 降序 → `lastTotalMs` 升序 → `enabled==true` 优先 → `modelId` 字典序。榜首即最快模型。
+- **前端榜单化**：测速页新增 `🏆 测速排行 / ✅ 已启用 / 📋 全部模型` 三档切换（`localStorage.stScope` 记忆）+ `#stSearch` 关键字搜索（modelId / 显示名 / 服务商 / 别名）+ 排名列 `#`（榜首绿色高亮）+ 顶部统计条 + 空态提示。
+- **不破坏批量测速**：`POST /api/speedtest/start` 显式传 `scope="all"`，「开始批量测速」仍然覆盖全部模型（含未启用、从未测过的），保住 v1.231 的 autoEnable 语义。
+- **实测（香港服务器）**：`ranked=30`（28 健康 + 2 仅启用）、`enabled=30`、`all=669`；榜首 `particle-ai/particle-1:free` 427.7 tok/s、`MiniCPM-V-4.7-1B` 303.4 tok/s、`baidu/ernie-5.5-flash-preview:free` 253.7 tok/s。
+- **顺带修复**：`build.gradle.kts` 版本号上一轮遗漏（停在 1.275），本轮补齐；`.kt` 备份文件误落在 `src/main/kotlin/`（会被 Gradle 当源码编译导致 Redeclaration 失败）已全部迁到 `backup/`。
+
 ### v1.276
 **测速失败可见原因 + 推理模型不再误判（修「测速排行依然不能用」）**：
 - **根因①（推理型模型误判）**：sensenova 等 R1 类推理模型上游返回体只有 `reasoning`（思考内容）而无 `content`（最终答案），旧逻辑只取 `content` → 空字符串 → ttft=-1 判死。v1.276 `measureModel` 非SSE分支与 `parseDelta` 流式分支均加入回退：`content` 空时依次尝试 `reasoning_content` → `reasoning`（含顶层字段）。sensenova 由「失败/ttft=-1」变为「可用/2030ms」。
