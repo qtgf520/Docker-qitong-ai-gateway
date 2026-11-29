@@ -224,6 +224,16 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.279
+**修复：本地/内网请求带 key 时余额类接口返回空壳**：
+- **根因**：`GatewayProxy.validateApiKey` 的执行顺序是「先判本地 IP 放行，再解析 key」。命中 `isLocalRequest` 就直接 `return true` 并且**不解析 Authorization 头**，导致 `ApiKeyOwnerKey` 永远不设置、`ownerId` 恒为 0，余额类接口只能返回空壳 `{}`。该缺陷自 v1.170（`credit_grants`）起就存在，v1.278 两个新接口同样受影响。
+- **影响面**：公网用户不受影响（公网 IP 走完整校验链）。受影响的是**服务器本机脚本、容器内服务、内网调用**——即使带了合法 API Key 也查不到自己的余额。
+- **修复**：`validateApiKey` 改为**优先解析 Authorization 头**：带 key 且校验通过 → 写入 `ApiKeyEntryKey/ApiKeyLabelKey/ApiKeyOwnerKey` 并放行；无 key 或校验失败 → 再走原有逻辑（`require_api_key=false` 全放行 / 本地 IP 免 key / 公网返回 false）。语义：**带 key 一定按 key 解析属主，不带 key 才享受本地免校验**。
+- **实测验证（香港服务器 v1.279）**：
+  - 本地 `127.0.0.1 + 合法 key` → `/v1/credits`、`/v1/billing/usage`、`credit_grants` 三接口均返回完整数据（修复前全部为空壳）✅
+  - 公网无 key → 401；公网错 key → 标准 OpenAI 错误体；公网正确 key → 完整数据 ✅
+  - 回归：本地无 key 调 `/v1/chat/completions` 正常返回模型回答；带 key 调 `/v1/models` 正常返回列表 ✅
+
 ### v1.278
 **新增通用余额查询通道（对接第三方客户端的简洁配置习惯）**：
 - **背景**：网关原有 `GET /v1/dashboard/billing/credit_grants`（v1.170）采用 OpenAI 官方嵌套格式（`object:credit_grants` + `grants[]` 数组），而不少第三方客户端/APP 的余额查询配的是扁平结构 —— `{{baseUrl}}/credits` + `Authorization: Bearer {{apiKey}}` + 取 `data.total_usage`，格式对不上就读不到数。

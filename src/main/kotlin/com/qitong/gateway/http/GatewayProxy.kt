@@ -39,21 +39,24 @@ class GatewayProxy(private val database: Database) {
 
     // ============ 密钥校验 ============
 
-    /** 校验请求API密钥（requireKey关闭时全放行；本地请求免密钥） */
+    /** 校验请求API密钥（requireKey关闭时全放行；本地请求无 key 时免密钥，但带 key 仍按 key 解析属主） */
     fun validateApiKey(call: ApplicationCall, remoteIp: String): Boolean {
+        val authHeader = call.request.headers["Authorization"]
+        val apiKey = authHeader?.removePrefix("Bearer ")?.trim().orEmpty()
+        // v1.279 修复：本地/内网请求带合法 key 时也要解析属主，否则余额类接口始终拿到空壳（ownerId=0）
+        if (apiKey.isNotBlank()) {
+            val entry = database.validateApiKey(apiKey)
+            if (entry != null) {
+                call.attributes.put(ApiKeyEntryKey, entry.key)
+                call.attributes.put(ApiKeyLabelKey, entry.label)
+                call.attributes.put(ApiKeyOwnerKey, entry.ownerId)
+                return true
+            }
+        }
         val requireKey = database.getConfig("require_api_key", "true").toBoolean()
         if (!requireKey) return true
         if (isLocalRequest(remoteIp)) return true
-        val authHeader = call.request.headers["Authorization"]
-        if (authHeader.isNullOrBlank()) return false
-        val apiKey = authHeader.removePrefix("Bearer ").trim()
-        val entry = database.validateApiKey(apiKey)
-        if (entry != null) {
-            call.attributes.put(ApiKeyEntryKey, entry.key)
-            call.attributes.put(ApiKeyLabelKey, entry.label)
-            call.attributes.put(ApiKeyOwnerKey, entry.ownerId)
-        }
-        return entry != null
+        return false
     }
 
     private fun isLocalRequest(ip: String): Boolean {
