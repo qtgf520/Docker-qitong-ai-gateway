@@ -224,6 +224,25 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.281
+**新增：DeepSeek 官方余额接口格式（真·一模一样）**
+- **背景**：v1.280 解决了路由 404 问题，但部分第三方客户端 / APP 内置的「DeepSeek 余额查询」模板是**直接按 DeepSeek 官方响应结构解析**的，而网关 `/user/balance` 当时返回扁平 `{code,msg,data}`，字段对不上，依然读不到余额。
+- **修复**：新增 `respondDeepSeekBalance`，`/user/balance` 与 `/v1/user/balance` 改为返回 **DeepSeek 原生格式**（顶级平铺，无 `code/msg/data` 外壳）：
+  ```json
+  {
+    "is_available": true,
+    "balance_infos": [
+      { "currency": "CNY", "total_balance": "10.00",
+        "granted_balance": "0.00", "topped_up_balance": "100030.00" }
+    ]
+  }
+  ```
+- **对齐细节**：金额全部为**字符串**（保留 2 位小数），`balance_infos` 为数组，字段名 `is_available` / `currency` / `total_balance` / `granted_balance` / `topped_up_balance` 与官方逐字一致。
+- **语义映射**：`is_available` = 余额 > 0；`total_balance` = 当前余额；`granted_balance` = `0.00`（网关无赠送额度概念）；`topped_up_balance` = 累计充值额，保证 `total = granted + topped_up` 自洽。
+- **错误处理**：无 / 错 API Key → 401 标准 OpenAI 错误体；用户不存在 → `{"is_available":false,"balance_infos":[]}`。
+- **其余别名保持不变**：`/credits`、`/v1/credits`、`/balance`、`/v1/balance` 仍是扁平格式，`/billing/usage` 仍是 OpenAI 兼容格式，老客户端零影响。
+- **实测（香港服务器 v1.281）**：`/user/balance` 与 `/v1/user/balance` 均返回 `is_available=true, total_balance=10.00, topped_up_balance=100030.00`；无鉴权返回 401 空结构；`/v1/credits` 回归正常 ✅
+
 ### v1.280
 **修复：外部 APP 按 `{{baseUrl}}/credits` 查不到余额（404）**
 - **根因**：第三方客户端配置的 baseUrl 只填到域名（不含 `/v1`），拼接后请求的是 `/credits`，而网关只注册了 `/v1/credits`，路由不存在直接 404。接口逻辑本身完好。
