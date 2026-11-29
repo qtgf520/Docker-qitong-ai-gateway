@@ -254,7 +254,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.276"))
+                put("version", JsonPrimitive("1.277"))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -842,7 +842,9 @@ fun Application.moduleWeb(database: Database) {
         // 待测速模型列表（测速页默认渲染当前用户可见的已启用模型为"待测速"）
         get("/api/speedtest/models") {
             val u = call.requireAuth(database) ?: return@get
-            AdminApi.ok(call, AdminApi.getSpeedTestModels(database, u), "ok")
+            // ★ v1.277 支持 scope：ranked(默认，排行视图) / enabled(只看已启用) / all(全部)
+            val scope = call.request.queryParameters["scope"] ?: "ranked"
+            AdminApi.ok(call, AdminApi.getSpeedTestModels(database, u, scope), "ok")
         }
         // 单模型测速（前端逐个调用，测一个显示一个，对齐原APP缓冲流式刷新）
         post("/api/speedtest/one") {
@@ -861,7 +863,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/speedtest/start") {
             val u = call.requireAuth(database) ?: return@post
             if (SpeedTaskRunner.state.running) { AdminApi.ok(call, SpeedTaskRunner.snapshot(), "测速已在运行中"); return@post }
-            val models = AdminApi.getSpeedTestModels(database, u)
+            val models = AdminApi.getSpeedTestModels(database, u, "all")
             if (models.isEmpty()) { AdminApi.fail(call, "暂无待测速的模型", 400); return@post }
             val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
             // ★ v1.231 统一用 content 判断：JSON 布尔 true 的 content="true"、字符串 "true" 也是 "true"、数字 1 是 "1"
@@ -3550,7 +3552,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                put("version", JsonPrimitive("1.276"))
+                put("version", JsonPrimitive("1.277"))
                 put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4394,7 +4396,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.276"))
+                    put("version", JsonPrimitive("1.277"))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running

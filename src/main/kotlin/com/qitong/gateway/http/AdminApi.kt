@@ -619,12 +619,16 @@ private fun providerToMap(p: Provider) = mapOf(
     }
 
     /** 待测速模型列表（全部模型：启用+停用都测，admin=全部；普通用户=公用+自己的；★v1.231 停用模型也进测速队列，方便 autoEnable 可用自动启用；★v1.231 带上次测速结果（healthCache），前端直接渲染保留上次状况） */
-    fun getSpeedTestModels(database: Database, user: com.qitong.gateway.model.User?): List<Map<String, Any?>> {
+    fun getSpeedTestModels(database: Database, user: com.qitong.gateway.model.User?, scope: String = "ranked"): List<Map<String, Any?>> {
         val all = database.getModels()
         val visible = if (user?.role == "admin") all
         else if (user != null) all.filter { m -> m.isPublic || m.ownerId == user.id }
         else all.filter { it.isPublic }
-        return visible.map { m ->
+        // ★ v1.277 测速页不再一股脑铺全部模型（669 行“未测过”没法看，老版是排行榜）：
+        //   ranked（默认）= 有测速记录的（健康/失败）+ 已启用的，按 健康优先 → TPS 降序 → 耗时升序 排行
+        //   enabled = 只看已启用
+        //   all     = 全部（保留旧行为，供“全量重测/一键恢复”使用）
+        val base = visible.map { m ->
             val p = database.getProviderById(m.providerId)
             val key = GatewayScheduler.routeKey(m.providerId, m.modelId)
             val h = GatewayScheduler.healthCache[key]
@@ -656,6 +660,44 @@ private fun providerToMap(p: Provider) = mapOf(
                 "lastFailReason" to (h?.failReason ?: "")
             )
         }
+        // ★ v1.277 按 scope 过滤 + 排行排序
+        return when (scope) {
+            "all" -> base
+            "enabled" -> base.sortedWith(rankComparator).filter { it["enabled"] == true }
+            else -> {
+                // ★ v1.277b 根因修正：speed_history 历史上覆盖了全部 669 个模型（667 个仅有失败记录），
+                //   用 lastCheckTime>0 判断"有记录"会把 669 行全部拉回来 → 反而比老版更难用。
+                //   排行榜只该包含"有意义"的模型：① 当前已启用  ② 实测成功过（健康或曾成功 / 有真实 TPS 成绩）
+                //   失败且从未成功的停用模型不进排行（它们留在「📋 全部模型」里，需要时可全量重测）。
+                val kept = base.filter {
+                    val isEnabled = it["enabled"] == true
+                    val isHealthy = it["lastHealthy"] == true
+                    val hasTps = ((it["lastTps"] as? Number)?.toDouble() ?: 0.0) > 0.0
+                    val hasMask = ((it["lastChannelMask"] as? Number)?.toInt() ?: 0) > 0
+                    isEnabled || isHealthy || hasTps || hasMask
+                }
+                kept.sortedWith(rankComparator)
+            }
+        }
+    }
+
+    /** ★ v1.277 测速排行排序：健康优先 → TPS 降序 → 总耗时升序 → 已启用优先 → 名称 */
+    private val rankComparator = Comparator<Map<String, Any?>> { a, b ->
+        val ha = a["lastHealthy"] == true
+        val hb = b["lastHealthy"] == true
+        if (ha != hb) return@Comparator if (ha) -1 else 1
+        if (ha) {
+            val ta = (a["lastTps"] as? Number)?.toDouble() ?: 0.0
+            val tb = (b["lastTps"] as? Number)?.toDouble() ?: 0.0
+            if (ta != tb) return@Comparator if (ta > tb) -1 else 1
+            val ma = (a["lastTotalMs"] as? Number)?.toLong() ?: Long.MAX_VALUE
+            val mb = (b["lastTotalMs"] as? Number)?.toLong() ?: Long.MAX_VALUE
+            if (ma != mb) return@Comparator ma.compareTo(mb)
+        }
+        val ea = a["enabled"] == true
+        val eb = b["enabled"] == true
+        if (ea != eb) return@Comparator if (ea) -1 else 1
+        (a["modelId"] as? String ?: "").compareTo(b["modelId"] as? String ?: "")
     }
 
     /** 传输明细（对齐原APP TokenUsage：每一次调用一条，含上传/下载字节与 token；admin=全部，普通用户=自己） */

@@ -326,6 +326,13 @@ loaders.speedtest = function(){
   // ★ v1.230 测速自动启停：两个独立复选框（失败自动停用 / 可用自动启用），选项持久化到 localStorage
   var autoClose = localStorage.getItem('stAutoClose') !== '0';
   var autoEnable = localStorage.getItem('stAutoEnable') !== '0'; // 默认开（兼容旧行为：通过自动启用）
+  // ★ v1.277 视图范围：ranked=排行（默认，只显示已启用+有测速成绩，按成绩排序）/ enabled=已启用 / all=全部
+  var stScope = localStorage.getItem('stScope') || 'ranked';
+  window._stScope = stScope;
+  function scopeBtn(v, label, title){
+    var on = (stScope === v);
+    return '<button class="btn'+(on?'':' btn-ghost')+'" style="padding:4px 12px;font-size:13px" title="'+title+'" onclick="setSpeedScope(\''+v+'\')">'+label+'</button>';
+  }
   $('view-speedtest').innerHTML = '<div class="action-bar" style="flex-wrap:wrap;gap:8px">' +
     '<button class="btn" id="stRunBtn" onclick="runSpeedTest()">▶ 开始批量测速</button>' +
     '<button class="btn-ghost danger" id="stStopBtn" onclick="stopSpeedTest()" style="display:none">⏹ 停止测速</button>' +
@@ -333,6 +340,14 @@ loaders.speedtest = function(){
     '<button class="btn-ghost" onclick="loadSpeedModels()">刷新列表</button>' +
     '<label style="color:var(--muted);font-size:13px;display:inline-flex;align-items:center;gap:4px;margin-left:6px"><input type="checkbox" id="stAutoClose" '+(autoClose?'checked':'')+' onchange="localStorage.setItem(\'stAutoClose\', this.checked?\'1\':\'0\')">失败自动停用</label>' +
     '<label style="color:var(--muted);font-size:13px;display:inline-flex;align-items:center;gap:4px;margin-left:6px"><input type="checkbox" id="stAutoEnable" '+(autoEnable?'checked':'')+' onchange="localStorage.setItem(\'stAutoEnable\', this.checked?\'1\':\'0\')">可用自动启用</label>' +
+    '</div>' +
+    // ★ v1.277 范围切换（老版测速页就是排行榜，不再一屏铺 669 行“未测过”）
+    '<div class="action-bar" style="flex-wrap:wrap;gap:6px;margin-bottom:8px;align-items:center">' +
+    '<span style="font-size:13px;color:var(--muted);margin-right:4px">显示：</span>' +
+    scopeBtn('ranked', '🏆 测速排行', '只显示已启用 + 有测速成绩的模型，按 可用→TPS→耗时 排序') +
+    scopeBtn('enabled', '✅ 已启用', '只显示已启用的模型') +
+    scopeBtn('all', '📋 全部模型', '显示全部模型（含未启用的，用于全量排查）') +
+    '<input id="stSearch" placeholder="搜索模型/服务商…" oninput="window._stFilter=this.value.toLowerCase();loadSpeedModels(true)" style="margin-left:auto;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg2);color:var(--fg);font-size:13px;min-width:180px">' +
     '</div>' +
     // ★ v1.268 实时状态条：测速中/完成/停止 一目了然（已测 X/Y · 正常 N · 失败 M）
     '<div id="stStatusBar" class="card" style="padding:10px 14px;margin-bottom:10px;font-size:13px;color:var(--muted)">就绪（点「开始批量测速」跑全部已启用模型）</div>' +
@@ -342,6 +357,12 @@ loaders.speedtest = function(){
   loadSpeedModels();
   checkSpeedTask();
   loadFailoverStatus();
+};
+// ★ v1.277 切换测速页显示范围（排行/已启用/全部），选择持久化
+window.setSpeedScope = function(v){
+  window._stScope = v;
+  localStorage.setItem('stScope', v);
+  loaders.speedtest();
 };
 // ★ v1.268 测速状态条更新
 window.stStatus = function(html){
@@ -400,12 +421,29 @@ function checkSpeedTask(){
   });
 }
 // 加载待测模型列表（默认全部显示为"待测速"；★v1.231 有上次测速结果直接显示，保留上次状况）
-function loadSpeedModels(){
-  api('/api/speedtest/models').then(function(r){
+function loadSpeedModels(quiet){
+  var scope = window._stScope || 'ranked';
+  var kw = (window._stFilter || '').trim();
+  api('/api/speedtest/models?scope=' + encodeURIComponent(scope)).then(function(r){
     if(r.code !== 0){ toast(r.msg, false); return; }
     var models = r.data || [];
-    var rows = models.map(function(m){
+    // ★ v1.277 汇总统计（本次拉取范围）
+    var stat = { total: models.length, ok: 0, bad: 0, untested: 0, enabled: 0 };
+    models.forEach(function(m){
+      if(m.enabled) stat.enabled++;
+      if(m.lastCheckTime > 0){ if(m.lastHealthy) stat.ok++; else stat.bad++; } else stat.untested++;
+    });
+    // ★ v1.277 关键字过滤（模型ID / 显示名 / 服务商）
+    if(kw){
+      models = models.filter(function(m){
+        return ((m.modelId||'')+' '+(m.displayName||'')+' '+(m.providerName||'')+' '+(m.customAlias||'')).toLowerCase().indexOf(kw) >= 0;
+      });
+    }
+    var rows = models.map(function(m, idx){
       var key = m.providerId + '::' + m.modelId;
+      var rankCell = (scope === 'ranked' && m.lastCheckTime > 0 && m.lastHealthy)
+        ? '<b style="color:'+(idx===0?'var(--green)':'var(--fg)')+'">'+(idx+1)+'</b>'
+        : '<span style="color:var(--muted)">'+(scope==='ranked'&&m.lastCheckTime>0?(idx+1):'-')+'</span>';
       var last = m.lastCheckTime > 0;
       var lastSt = '';
       if(last){
@@ -438,10 +476,22 @@ function loadSpeedModels(){
       if(!last) stateCell = '<span class="badge gray">未测速</span>';
       else if(usable) stateCell = '<span class="badge green">✅ 可用·'+cc+'通道</span>';
       else stateCell = '<span class="badge red" title="'+esc(m.lastFailReason||'全通道不可用')+'">❌ '+(m.lastFailReason?esc(m.lastFailReason):'测速失败')+'</span>';
-      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td>'+esc(m.displayName||m.modelId)+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+' '+modSummary+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td></tr>';
+      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td class="st-rank">'+rankCell+'</td><td>'+esc(m.displayName||m.modelId)+(m.customAlias?' <span class="badge cyan" title="对外别名">'+esc(m.customAlias)+'</span>':'')+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+' '+modSummary+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td></tr>';
     }).join('');
-    $('stCard').innerHTML = '<div class="table-wrap"><table><thead><tr><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th></tr></thead><tbody>' +
-      rows + '<tr><td colspan="9" style="text-align:center;color:var(--muted)">' + (models.length ? '' : '暂无模型，请先在模型页启用或添加') + '</td></tr>' +
+    // ★ v1.277 统计条（替代原来那句空 colspan，让人一眼知道这一屏是什么）
+    var statHtml = '<div style="display:flex;flex-wrap:wrap;gap:14px;padding:6px 2px 10px;font-size:13px;color:var(--muted)">' +
+      '<span>共 <b style="color:var(--fg)">'+stat.total+'</b> 个'+(kw?'（搜索“'+esc(kw)+'”，显示 '+models.length+' 条）':'')+'</span>' +
+      '<span style="color:var(--green)">✅ 可用 <b>'+stat.ok+'</b></span>' +
+      '<span style="color:var(--red)">❌ 失败 <b>'+stat.bad+'</b></span>' +
+      (stat.untested?'<span>⏳ 未测 <b>'+stat.untested+'</b></span>':'') +
+      '<span>🔌 已启用 <b>'+stat.enabled+'</b></span>' +
+      (scope==='ranked'?'<span style="color:var(--muted)">· 排行按 可用优先 → TPS 高 → 耗时短</span>':'') +
+      '</div>';
+    var emptyMsg = scope === 'ranked'
+      ? '暂无测速成绩。点「▶ 开始批量测速」跑一次，或切到「📋 全部模型」查看/启用模型'
+      : '暂无模型，请先在模型页启用或添加';
+    $('stCard').innerHTML = statHtml + '<div class="table-wrap"><table><thead><tr><th>#</th><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px">' + emptyMsg + '</td></tr>') +
       '</tbody></table></div>';
   });
 }
