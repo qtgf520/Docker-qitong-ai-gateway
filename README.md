@@ -224,6 +224,16 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.280
+**修复：外部 APP 按 `{{baseUrl}}/credits` 查不到余额（404）**
+- **根因**：第三方客户端配置的 baseUrl 只填到域名（不含 `/v1`），拼接后请求的是 `/credits`，而网关只注册了 `/v1/credits`，路由不存在直接 404。接口逻辑本身完好。
+- **修复**：注册 6 条**无 `/v1` 前缀**的余额兼容别名，无论客户端怎么拼都命中：
+  - `GET /credits`、`GET /balance`、`GET /v1/balance`、`GET /user/balance`、`GET /v1/user/balance` → 扁平格式 `{code,msg,data}`
+  - `GET /billing/usage` → OpenAI 兼容格式 `{object:"billing",data:{...}}`
+- **扁平格式增补别名字段**：在原有 `balance/used/totalRecharge/quotaUsed/quotaLimit/username` 之外，额外提供 `quota`、`remain`，对齐常见第三方取值习惯，减少对接摩擦。
+- **租户隔离**：全部别名复用同一鉴权链（`validateApiKey` → `ApiKeyOwnerKey` → `getUserById`），按 API Key 属主返回各自余额，无 key 返回 401，不泄露他人数据。
+- **老接口零影响**：`/v1/credits`、`/v1/billing/usage`、`/v1/dashboard/billing/credit_grants` 行为完全不变。
+- **实测（香港服务器 v1.280 status=ok）**：6 条别名全部返回完整数据；`qtgf520` → `balance=0.0, totalRecharge=100020.0, quotaUsed=98317`。
 ### v1.279
 **修复：本地/内网请求带 key 时余额类接口返回空壳**：
 - **根因**：`GatewayProxy.validateApiKey` 的执行顺序是「先判本地 IP 放行，再解析 key」。命中 `isLocalRequest` 就直接 `return true` 并且**不解析 Authorization 头**，导致 `ApiKeyOwnerKey` 永远不设置、`ownerId` 恒为 0，余额类接口只能返回空壳 `{}`。该缺陷自 v1.170（`credit_grants`）起就存在，v1.278 两个新接口同样受影响。
