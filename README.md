@@ -224,6 +224,15 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.278
+**新增通用余额查询通道（对接第三方客户端的简洁配置习惯）**：
+- **背景**：网关原有 `GET /v1/dashboard/billing/credit_grants`（v1.170）采用 OpenAI 官方嵌套格式（`object:credit_grants` + `grants[]` 数组），而不少第三方客户端/APP 的余额查询配的是扁平结构 —— `{{baseUrl}}/credits` + `Authorization: Bearer {{apiKey}}` + 取 `data.total_usage`，格式对不上就读不到数。
+- **新增 `GET /v1/credits`（扁平格式）**：返回 `{code:0, msg:"ok", data:{balance, used, totalRecharge, quotaUsed, quotaLimit, username}}`，金额统一 2 位小数，`used = 累计充值 - 当前余额`（不出现负数）。
+- **新增 `GET /v1/billing/usage`（OpenAI 兼容格式）**：返回 `{object:"billing", data:{total_usage, total_balance, total_recharge, quota_used_tokens, quota_limit_tokens, username}}`，字段名与 OpenAI `billing/usage` 对齐，直接取 `data.total_usage` 即可。
+- **租户隔离**：两个接口均复用 `credit_grants` 的鉴权链（`validateApiKey` → `ApiKeyOwnerKey` → `getUserById`），按 API Key 属主返回该用户自己的余额；无 key / 本地免 key 请求返回空壳，绝不泄露他人余额。缺少 key 返回标准 OpenAI 风格 401。
+- **老接口零影响**：`credit_grants` 保持原样不动，已接入的客户端不受影响。
+- **实测（香港服务器）**：`/v1/credits` → `balance=0.0, used=100020.0, totalRecharge=100020.0, quotaUsed=98317`；`/v1/billing/usage` → `total_usage=100020.0, total_balance=0.0`；无 key → 401；`credit_grants` 回归一致。
+
 ### v1.277
 **测速页恢复「排行榜」视图（真正修好「没有老早以前功能好」）**：
 - **根因（前端从未处理）**：v1.255~v1.276 一系列测速修复全部落在后端数据层，`/api/speedtest/models` 一直返回全量 669 个模型，前端表格把 669 行原样铺开——真正的可用模型（30 个）被淹没在 639 个从未成功的模型里，用户观感就是「排行榜没了」。老版的语义是按成绩排序的榜单，新版变成了全量清单。

@@ -254,7 +254,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.277"))
+                put("version", JsonPrimitive("1.278"))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -419,6 +419,89 @@ fun Application.moduleGateway(database: Database) {
                     put("quota_limit_tokens", JsonPrimitive(quotaLimit))
                     put("username", JsonPrimitive(targetUser.username))
                     put("grants", JsonArray(grants))
+                }.toString(),
+                ContentType.Application.Json.withCharset(Charsets.UTF_8)
+            )
+        }
+
+        // ★ v1.278 通用余额查询（对齐外部 APP/客户端的简洁配置习惯）
+        //   截图里的消费方配的是 {{baseUrl}}/credits + Authorization: Bearer {{apiKey}} + data.total_usage
+        //   这类扁平格式，与 OpenAI 嵌套 credit_grants 不兼容。新增两个通用接口覆盖两种消费习惯：
+        //   - GET /v1/credits            扁平：{code,msg,data:{balance,used,totalRecharge,quotaUsed,quotaLimit,username}}
+        //   - GET /v1/billing/usage      OpenAI 兼容：{data:{total_usage,total_balance,...}}
+        //   两者均按 API Key 属主隔离；本地/免 key 请求只返回空壳不泄露他人余额
+        get("/v1/credits") {
+            cors(call)
+            if (!proxy.validateApiKey(call, call.remoteIp())) {
+                call.respondText(openAIErrorRaw(401, "Invalid or missing API key", "invalid_api_key"), ContentType.Application.Json, HttpStatusCode.Unauthorized)
+                return@get
+            }
+            val ownerId = runCatching { call.attributes[com.qitong.gateway.http.GatewayProxy.ApiKeyOwnerKey] as Long }.getOrDefault(0L)
+            val targetUser = if (ownerId > 0) database.getUserById(ownerId) else null
+            fun r2(v: Double): Double = Math.round(v * 100.0) / 100.0
+            if (targetUser == null) {
+                val empty = buildJsonObject {
+                    put("code", JsonPrimitive(0))
+                    put("msg", JsonPrimitive("ok"))
+                    put("data", JsonObject(emptyMap()))
+                }
+                call.respondText(empty.toString(), ContentType.Application.Json.withCharset(Charsets.UTF_8))
+                return@get
+            }
+            val balance = database.getUserBalance(targetUser.id)
+            val totalRecharge = targetUser.totalRecharge
+            val used = (totalRecharge - balance).coerceAtLeast(0.0)
+            call.respondText(
+                buildJsonObject {
+                    put("code", JsonPrimitive(0))
+                    put("msg", JsonPrimitive("ok"))
+                    put("data", buildJsonObject {
+                        put("balance", JsonPrimitive(r2(balance)))
+                        put("used", JsonPrimitive(r2(used)))
+                        put("totalRecharge", JsonPrimitive(r2(totalRecharge)))
+                        put("quotaUsed", JsonPrimitive(targetUser.quotaUsed.coerceAtLeast(0L)))
+                        put("quotaLimit", JsonPrimitive(targetUser.quotaLimit))
+                        put("username", JsonPrimitive(targetUser.username))
+                    })
+                }.toString(),
+                ContentType.Application.Json.withCharset(Charsets.UTF_8)
+            )
+        }
+
+        get("/v1/billing/usage") {
+            cors(call)
+            if (!proxy.validateApiKey(call, call.remoteIp())) {
+                call.respondText(openAIErrorRaw(401, "Invalid or missing API key", "invalid_api_key"), ContentType.Application.Json, HttpStatusCode.Unauthorized)
+                return@get
+            }
+            val ownerId = runCatching { call.attributes[com.qitong.gateway.http.GatewayProxy.ApiKeyOwnerKey] as Long }.getOrDefault(0L)
+            val targetUser = if (ownerId > 0) database.getUserById(ownerId) else null
+            fun r2(v: Double): Double = Math.round(v * 100.0) / 100.0
+            if (targetUser == null) {
+                val empty = buildJsonObject {
+                    put("object", JsonPrimitive("billing"))
+                    put("data", buildJsonObject {
+                        put("total_usage", JsonPrimitive(0.0))
+                        put("total_balance", JsonPrimitive(0.0))
+                    })
+                }
+                call.respondText(empty.toString(), ContentType.Application.Json.withCharset(Charsets.UTF_8))
+                return@get
+            }
+            val balance = database.getUserBalance(targetUser.id)
+            val totalRecharge = targetUser.totalRecharge
+            val used = (totalRecharge - balance).coerceAtLeast(0.0)
+            call.respondText(
+                buildJsonObject {
+                    put("object", JsonPrimitive("billing"))
+                    put("data", buildJsonObject {
+                        put("total_usage", JsonPrimitive(r2(used)))
+                        put("total_balance", JsonPrimitive(r2(balance)))
+                        put("total_recharge", JsonPrimitive(r2(totalRecharge)))
+                        put("quota_used_tokens", JsonPrimitive(targetUser.quotaUsed.coerceAtLeast(0L)))
+                        put("quota_limit_tokens", JsonPrimitive(targetUser.quotaLimit))
+                        put("username", JsonPrimitive(targetUser.username))
+                    })
                 }.toString(),
                 ContentType.Application.Json.withCharset(Charsets.UTF_8)
             )
@@ -3552,7 +3635,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                put("version", JsonPrimitive("1.277"))
+                put("version", JsonPrimitive("1.278"))
                 put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4396,7 +4479,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.277"))
+                    put("version", JsonPrimitive("1.278"))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running
