@@ -255,7 +255,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.280"))
+                put("version", JsonPrimitive("1.281"))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -593,14 +593,57 @@ fun Application.moduleGateway(database: Database) {
                 ContentType.Application.Json.withCharset(Charsets.UTF_8)
             )
         }
+        // ★ v1.281 DeepSeek 官方余额格式（顶级平铺，无 code/msg/data 外壳）
+        //   规格参考：GET https://api.deepseek.com/user/balance
+        //   响应：{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"x.yy","granted_balance":"0.00","topped_up_balance":"x.yy"}]}
+        //   用途：大量第三方客户端/APP 的"DeepSeek 余额查询"模板就是按这个结构解析的，返回扁平 {code,msg,data} 会解析失败读不到数
+        suspend fun respondDeepSeekBalance(call: ApplicationCall) {
+            cors(call)
+            if (!proxy.validateApiKey(call, call.remoteIp())) {
+                call.respondText(openAIErrorRaw(401, "Invalid or missing API key", "invalid_api_key"), ContentType.Application.Json, HttpStatusCode.Unauthorized)
+                return
+            }
+            val ownerId = runCatching { call.attributes[com.qitong.gateway.http.GatewayProxy.ApiKeyOwnerKey] as Long }.getOrDefault(0L)
+            val targetUser = if (ownerId > 0) database.getUserById(ownerId) else null
+            fun money(v: Double): String = String.format(java.util.Locale.US, "%.2f", if (v.isFinite()) v else 0.0)
+            if (targetUser == null) {
+                call.respondText(
+                    buildJsonObject {
+                        put("is_available", JsonPrimitive(false))
+                        put("balance_infos", JsonArray(emptyList()))
+                    }.toString(),
+                    ContentType.Application.Json.withCharset(Charsets.UTF_8)
+                )
+                return
+            }
+            val balance = database.getUserBalance(targetUser.id).coerceAtLeast(0.0)
+            val totalRecharge = targetUser.totalRecharge.coerceAtLeast(0.0)
+            call.respondText(
+                buildJsonObject {
+                    // 余额 > 0 视为可用
+                    put("is_available", JsonPrimitive(balance > 0.0))
+                    put("balance_infos", buildJsonArray {
+                        add(buildJsonObject {
+                            put("currency", JsonPrimitive("CNY"))
+                            put("total_balance", JsonPrimitive(money(balance)))
+                            // 网关无"赠送额度/充值额度"区分，统一按充值额计，保证 total = granted + topped_up 自洽
+                            put("granted_balance", JsonPrimitive(money(0.0)))
+                            put("topped_up_balance", JsonPrimitive(money(totalRecharge)))
+                        })
+                    })
+                }.toString(),
+                ContentType.Application.Json.withCharset(Charsets.UTF_8)
+            )
+        }
         // 无 /v1 前缀别名（外部 APP baseUrl 不带 /v1 时命中）
         get("/credits") { respondCreditsFlat(call) }
         get("/billing/usage") { respondBillingUsage(call) }
-        // 余额通用别名：/balance、/v1/balance、/user/balance 都对齐扁平格式（不少第三方 APP 用这几个）
+        // ★ v1.281 对齐 DeepSeek 官方：/user/balance 与 /v1/user/balance 一律返回 DeepSeek 原生格式
+        get("/user/balance") { respondDeepSeekBalance(call) }
+        get("/v1/user/balance") { respondDeepSeekBalance(call) }
+        // 其余通用别名保持扁平格式
         get("/balance") { respondCreditsFlat(call) }
         get("/v1/balance") { respondCreditsFlat(call) }
-        get("/user/balance") { respondCreditsFlat(call) }
-        get("/v1/user/balance") { respondCreditsFlat(call) }
         // 注意：根路由 get("/") 已由 Web 界面层占用（750 行区域），此处勿重复注册，避免 Ktor 崩溃
         get("/v1/chat/completions") {
             cors(call)
@@ -3730,7 +3773,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                put("version", JsonPrimitive("1.280"))
+                put("version", JsonPrimitive("1.281"))
                 put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4574,7 +4617,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.280"))
+                    put("version", JsonPrimitive("1.281"))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running
