@@ -12,6 +12,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.withCharset
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
@@ -254,7 +255,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.279"))
+                put("version", JsonPrimitive("1.280"))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -507,6 +508,100 @@ fun Application.moduleGateway(database: Database) {
             )
         }
 
+        // ★ v1.280 余额接口无 /v1 前缀兼容别名
+        //   现象：外部 APP 只配 {{baseUrl}}/credits（baseUrl 不带 /v1），请求打到 /credits → 404，余额拿不到
+        //   方案：同一套逻辑注册无前缀别名，baseUrl 带不带 /v1 都能命中（用户体验根治，不让用户猜路径）
+        suspend fun respondCreditsFlat(call: ApplicationCall) {
+            cors(call)
+            if (!proxy.validateApiKey(call, call.remoteIp())) {
+                call.respondText(openAIErrorRaw(401, "Invalid or missing API key", "invalid_api_key"), ContentType.Application.Json, HttpStatusCode.Unauthorized)
+                return
+            }
+            val ownerId = runCatching { call.attributes[com.qitong.gateway.http.GatewayProxy.ApiKeyOwnerKey] as Long }.getOrDefault(0L)
+            val targetUser = if (ownerId > 0) database.getUserById(ownerId) else null
+            fun r2(v: Double): Double = Math.round(v * 100.0) / 100.0
+            if (targetUser == null) {
+                call.respondText(
+                    buildJsonObject {
+                        put("code", JsonPrimitive(0))
+                        put("msg", JsonPrimitive("ok"))
+                        put("data", JsonObject(emptyMap()))
+                    }.toString(),
+                    ContentType.Application.Json.withCharset(Charsets.UTF_8)
+                )
+                return
+            }
+            val balance = database.getUserBalance(targetUser.id)
+            val totalRecharge = targetUser.totalRecharge
+            val used = (totalRecharge - balance).coerceAtLeast(0.0)
+            call.respondText(
+                buildJsonObject {
+                    put("code", JsonPrimitive(0))
+                    put("msg", JsonPrimitive("ok"))
+                    put("data", buildJsonObject {
+                        put("balance", JsonPrimitive(r2(balance)))
+                        put("used", JsonPrimitive(r2(used)))
+                        put("totalRecharge", JsonPrimitive(r2(totalRecharge)))
+                        put("quotaUsed", JsonPrimitive(targetUser.quotaUsed.coerceAtLeast(0L)))
+                        put("quotaLimit", JsonPrimitive(targetUser.quotaLimit))
+                        put("username", JsonPrimitive(targetUser.username))
+                        // OpenAlex/第三方常见扁平别名字段，一并给全，减少对接摩擦
+                        put("quota", JsonPrimitive(r2(balance)))
+                        put("remain", JsonPrimitive(r2(balance)))
+                    })
+                }.toString(),
+                ContentType.Application.Json.withCharset(Charsets.UTF_8)
+            )
+        }
+        suspend fun respondBillingUsage(call: ApplicationCall) {
+            cors(call)
+            if (!proxy.validateApiKey(call, call.remoteIp())) {
+                call.respondText(openAIErrorRaw(401, "Invalid or missing API key", "invalid_api_key"), ContentType.Application.Json, HttpStatusCode.Unauthorized)
+                return
+            }
+            val ownerId = runCatching { call.attributes[com.qitong.gateway.http.GatewayProxy.ApiKeyOwnerKey] as Long }.getOrDefault(0L)
+            val targetUser = if (ownerId > 0) database.getUserById(ownerId) else null
+            fun r2(v: Double): Double = Math.round(v * 100.0) / 100.0
+            if (targetUser == null) {
+                call.respondText(
+                    buildJsonObject {
+                        put("object", JsonPrimitive("billing"))
+                        put("data", buildJsonObject {
+                            put("total_usage", JsonPrimitive(0.0))
+                            put("total_balance", JsonPrimitive(0.0))
+                        })
+                    }.toString(),
+                    ContentType.Application.Json.withCharset(Charsets.UTF_8)
+                )
+                return
+            }
+            val balance = database.getUserBalance(targetUser.id)
+            val totalRecharge = targetUser.totalRecharge
+            val used = (totalRecharge - balance).coerceAtLeast(0.0)
+            call.respondText(
+                buildJsonObject {
+                    put("object", JsonPrimitive("billing"))
+                    put("data", buildJsonObject {
+                        put("total_usage", JsonPrimitive(r2(used)))
+                        put("total_balance", JsonPrimitive(r2(balance)))
+                        put("total_recharge", JsonPrimitive(r2(totalRecharge)))
+                        put("quota_used_tokens", JsonPrimitive(targetUser.quotaUsed.coerceAtLeast(0L)))
+                        put("quota_limit_tokens", JsonPrimitive(targetUser.quotaLimit))
+                        put("username", JsonPrimitive(targetUser.username))
+                    })
+                }.toString(),
+                ContentType.Application.Json.withCharset(Charsets.UTF_8)
+            )
+        }
+        // 无 /v1 前缀别名（外部 APP baseUrl 不带 /v1 时命中）
+        get("/credits") { respondCreditsFlat(call) }
+        get("/billing/usage") { respondBillingUsage(call) }
+        // 余额通用别名：/balance、/v1/balance、/user/balance 都对齐扁平格式（不少第三方 APP 用这几个）
+        get("/balance") { respondCreditsFlat(call) }
+        get("/v1/balance") { respondCreditsFlat(call) }
+        get("/user/balance") { respondCreditsFlat(call) }
+        get("/v1/user/balance") { respondCreditsFlat(call) }
+        // 注意：根路由 get("/") 已由 Web 界面层占用（750 行区域），此处勿重复注册，避免 Ktor 崩溃
         get("/v1/chat/completions") {
             cors(call)
             call.respondText(
@@ -3635,7 +3730,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                put("version", JsonPrimitive("1.279"))
+                put("version", JsonPrimitive("1.280"))
                 put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4479,7 +4574,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.279"))
+                    put("version", JsonPrimitive("1.280"))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running
