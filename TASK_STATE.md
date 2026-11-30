@@ -1,3 +1,15 @@
+## ✅ v1.284（微信渠道接入 AgentRunner · 已构建/已推送/已 Release/待部署）
+> 记录时间：2026-11-30 08:12
+- `WeixinBotManager.runWxAgentV2()`：agent.engine=v2 时走统一 AgentRunner，默认 v1 零变更
+- 修复 QQ+微信双侧「上下文重复注入」：callModel 中 hist 剔除本轮 userText，messages 全量追加（QQ 2853-2861 / WX 1308-1316）
+- ToolTagParser.parse 主路径委托 SandboxEngine.parseCalls（支持 8 种线上格式），原正则降为兜底
+- 清理 src/main/kotlin 下 10 个误落 .bak 文件 → backup/（DEV_GUIDE 规范）
+- 限额核验：forQq/forWx 的 30轮/900s/8工具/20s心跳 与 AgentLimits 逐项对齐
+- 版本号 6 处升 1.284：build.gradle.kts:10 / Models.kt:199 / Main.kt:258,3776,4620 / WebUi.kt:12
+- 产物：qitong-gateway-server-1.284.jar（38M）；源码包 QiTongGateway-Docker-src-v1.284.zip
+- Git：commit d3701c6 / tag v1.284 / Release 已发
+- 待办：线上部署 & v2 灰度端到端验证（确认断链率 vs v1）
+
 # TASK_STATE · P0-A/B/C + P1 稳定性三连（v1.235 已上线）+ v1.236（已构建/已推送/待部署）
 
 ## ✅ v1.236（对齐 AstrBot 的三件事，代码已 push，线上待部署）
