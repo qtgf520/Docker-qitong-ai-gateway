@@ -747,7 +747,16 @@ object WeixinBotManager {
                 baseSys += memSec
             }
         }
+        // ★ v1.284 Agent 引擎灰度：agent.engine=v2 → 走统一 AgentRunner 骨架（默认 v1 零变更）
+        if (d.getConfig("agent.engine", "v1") == "v2") {
+            return runWxAgentV2(bot, msg, userText, userId, baseSys, pSend)
+        }
         val hist = history.getOrPut(key) { mutableListOf() }
+        // ★ v1.283 Agent 统计：运行起点 + 统计变量提到函数作用域（catch 块可见）
+        val agentStatStartAt = System.currentTimeMillis()
+        var loop = 0
+        var runToolCount = 0
+        var agentEndReason: com.qitong.gateway.agent.AgentEndReason = com.qitong.gateway.agent.AgentEndReason.COMPLETED
         return try {
             val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", baseSys))
             // ★ v1.167 入口幂等写入（对齐 QQ 侧）：清尾部残留脏 user → 锁内快照历史 → 写入本次 user
@@ -809,9 +818,7 @@ object WeixinBotManager {
             if (sandboxOn && content.isNotBlank()) {
                 val isAdmin = d.getWeixinUserPerm(msg.from) >= 3 ||
                     d.getWeixinBoundUser(msg.from)?.let { it.role == "admin" || it.role == "agent" } == true
-                var loop = 0
-                // ★ v1.232 P0-C 工具预算：本次运行累计实际执行工具数 + 跨轮被跳过数
-                var runToolCount = 0
+                // ★ v1.283b loop/runToolCount/agentEndReason 已提到函数入口声明（catch 可见），此处不再重复声明
                 var skippedCount = 0
                 // ★ v1.174 Agent 运行可视化：微信渠道登记运行（后台实时沙盒面板按用户隔离查看）
                 val agentRunId = com.qitong.gateway.http.AgentRunTracker.start("weixin", msg.from, d.getWeixinBoundUser(msg.from)?.username ?: "", userText)
@@ -832,6 +839,7 @@ object WeixinBotManager {
                         System.err.println("[WeixinBot] ${bot.id} Agent 看门狗超时（${AgentLimits.MAX_SECONDS_WX / 1000}s），收尾")
                         content = "⏱️ 这活儿跑了 ${AgentLimits.MAX_SECONDS_WX / 1000} 秒还没收尾，我先停这儿。回一句「继续」我接着干。"
                         com.qitong.gateway.http.AgentRunTracker.update(agentRunId, action = "⏱ 超时收尾")
+                        agentEndReason = com.qitong.gateway.agent.AgentEndReason.TIMEOUT
                         break
                     }
                     com.qitong.gateway.http.AgentRunTracker.update(agentRunId, round = loop + 1, action = "第 ${loop + 1} 轮 · 等模型回复中…")
@@ -839,6 +847,7 @@ object WeixinBotManager {
                     if (stopSignals[msg.from] == true) {
                         stopSignals.remove(msg.from)
                         content = "🛑 已停止任务（用户中断）。"
+                        agentEndReason = com.qitong.gateway.agent.AgentEndReason.USER_STOPPED
                         break
                     }
                     loop++
@@ -924,9 +933,11 @@ object WeixinBotManager {
                             if (guided.isNullOrBlank()) {
                                 // ★ v1.218 承诺闭环：模型说过要干活但引导仍不输出标签 → 直接派子Agent真执行用户原话，不再放行空承诺
                                 if (continueIntent(content) || isPromiseOnly(content)) {
+                                    agentEndReason = com.qitong.gateway.agent.AgentEndReason.NO_CALL_FALLBACK
                                     content = promiseFallback(d, userText, msg.from, userId, pSend)
                                     break
                                 }
+                                agentEndReason = com.qitong.gateway.agent.AgentEndReason.NO_CALL_FALLBACK
                                 content = cleanFunctionTags(content); break
                             }
                             content = guided
@@ -997,6 +1008,7 @@ object WeixinBotManager {
                             // ★ v1.232 P0-C 总预算耗尽：本轮执行完强制收敛
                             if (runToolCount >= AgentLimits.MAX_TOOLS_PER_RUN) {
                                 System.err.println("[WeixinBot] 工具总预算耗尽(${AgentLimits.MAX_TOOLS_PER_RUN})，已收敛")
+                                agentEndReason = com.qitong.gateway.agent.AgentEndReason.TOOL_BUDGET
                                 break
                             }
                         } finally {
@@ -1006,6 +1018,7 @@ object WeixinBotManager {
                     // ★ v1.232 P0-C 单调用分支后也检测总预算（与并行分支同一收敛出口）
                     if (runToolCount >= AgentLimits.MAX_TOOLS_PER_RUN) {
                         System.err.println("[WeixinBot] 工具总预算耗尽(${AgentLimits.MAX_TOOLS_PER_RUN})，已收敛")
+                        agentEndReason = com.qitong.gateway.agent.AgentEndReason.TOOL_BUDGET
                         break
                     }
                     val cleanText = cleanFunctionTags(content)
@@ -1039,6 +1052,7 @@ object WeixinBotManager {
                         }
                     } catch (e: Exception) { null }
                     if (nextContent.isNullOrBlank()) {
+                        agentEndReason = com.qitong.gateway.agent.AgentEndReason.EMPTY_REPLY
                         content = "✅ 已完成以上任务，结果已实时推送。如需继续操作，直接告诉我～"
                         break
                     }
@@ -1091,6 +1105,7 @@ object WeixinBotManager {
                         if (!guided2.isNullOrBlank()) { content = guided2; continue }
                         // ★ v1.218 承诺闭环：模型说继续/要干活但引导仍拿不到下一步 → 派子Agent真执行用户原话
                         if (continueIntent(content) || isPromiseOnly(content)) {
+                            agentEndReason = com.qitong.gateway.agent.AgentEndReason.NO_CALL_FALLBACK
                             content = promiseFallback(d, userText, msg.from, userId, pSend)
                             break
                         }
@@ -1102,8 +1117,14 @@ object WeixinBotManager {
                 }
                 // ★ v1.218 承诺闭环终极兜底：循环全走完仍没真执行过工具，且最终内容是纯承诺话术 → 派子Agent真执行，结果必达
                 if (!executedCalls && content.isNotBlank() && (continueIntent(content) || isPromiseOnly(content)) && userText.isNotBlank()) {
+                    agentEndReason = com.qitong.gateway.agent.AgentEndReason.NO_CALL_FALLBACK
                     content = promiseFallback(d, userText, msg.from, userId, pSend)
                 }
+                // ★ v1.283 Agent 统计：微信渠道统一收尾上报（sandboxOn 路径）
+                com.qitong.gateway.agent.AgentStats.recordEnd(
+                    com.qitong.gateway.agent.AgentChannel.WX, agentEndReason,
+                    loop, runToolCount, System.currentTimeMillis() - agentStatStartAt
+                )
                 // ★ v1.191 真执行过工具才标完成（否则标"已结束（未执行真实工具）"）——不再空话还标✅
                 com.qitong.gateway.http.AgentRunTracker.finish(agentRunId, "done",
                     if (executedCalls) "✅ 任务完成" else "⏹ 已结束（本轮未执行真实工具）")
@@ -1204,6 +1225,11 @@ object WeixinBotManager {
                     }
                 }
                 val finalText = cleanFunctionTags(content)
+                // ★ v1.283 Agent 统计：微信渠道普通路径（未开 sandbox）收尾上报
+                com.qitong.gateway.agent.AgentStats.recordEnd(
+                    com.qitong.gateway.agent.AgentChannel.WX, agentEndReason,
+                    loop, runToolCount, System.currentTimeMillis() - agentStatStartAt
+                )
                 // ★ v1.167 普通路径最终答复写回 hist（尾部 user 归属保护）
                 synchronized(hist) {
                     if (hist.lastOrNull()?.first == "user" && hist.lastOrNull()?.second == userText) {
@@ -1215,8 +1241,218 @@ object WeixinBotManager {
             }
         } catch (e: Exception) {
             System.err.println("[WeixinBot] 模型调用异常: ${e.message}")
+            // ★ v1.283 Agent 统计：异常收尾上报（ERROR），统计本身不能抛出影响主流程
+            runCatching {
+                com.qitong.gateway.agent.AgentStats.recordEnd(
+                    com.qitong.gateway.agent.AgentChannel.WX, com.qitong.gateway.agent.AgentEndReason.ERROR,
+                    loop, runToolCount, System.currentTimeMillis() - agentStatStartAt
+                )
+            }
             null
         }
+    }
+
+    // ============ v1.284 统一 Agent 引擎（v2 灰度） ============
+
+    /**
+     * ★ v1.284 微信渠道 AgentRunner 接管实现（agent.engine=v2 时走这里）
+     *
+     * 设计原则：
+     * 1. 零能力降级——模型调用 / 工具执行 / 消息推送全部复用 v1 现有基础设施
+     *    （StreamChatEngine / SandboxEngine / pSend），只把「循环控制流」交给 AgentRunner。
+     * 2. 零行为变更——v1 分支完全不动，本方法仅在开关开启时生效，可随时回退。
+     * 3. 事件驱动——AgentRunner 的 AgentEvent 在这里翻译成微信侧的实际推送：
+     *    HumanLine → 💭 / ToolsPlanned+ToolStart → 🔧 / ToolDone → ✅ / Heartbeat → ⏳
+     *
+     * @return 最终回复文本（与外层 askModel 契约一致，null 表示调用失败）
+     */
+    private fun runWxAgentV2(
+        bot: WeixinBot,
+        msg: WeixinMessage,
+        userText: String,
+        userId: Long,
+        baseSys: String,
+        pSend: (String) -> Unit
+    ): String? {
+        val d = db ?: return null
+        val isAdmin = d.getWeixinUserPerm(msg.from) >= 3 ||
+            d.getWeixinBoundUser(msg.from)?.let { it.role == "admin" || it.role == "agent" } == true
+        val agentRunId = com.qitong.gateway.http.AgentRunTracker.start(
+            "weixin", msg.from, d.getWeixinBoundUser(msg.from)?.username ?: "", userText
+        )
+        com.qitong.gateway.http.AgentRunTracker.update(agentRunId, action = "收到消息，开始处理…")
+
+        // 对话上下文（与 v1 一致的入口幂等写入 + 预算压缩）
+        val histKey = if (bot.id > 0) "${bot.id}:${msg.from}" else msg.from
+        val hist = history.getOrPut(histKey) { mutableListOf() }
+        synchronized(hist) {
+            while (hist.isNotEmpty() && hist.last().first == "user") hist.removeAt(hist.size - 1)
+            runCatching {
+                com.qitong.gateway.sandbox.ContextCompressor.trimAndCompress(
+                    hist, maxPairs = 20,
+                    budget = com.qitong.gateway.sandbox.ContextCompressor.DEFAULT_TOKEN_BUDGET
+                )
+            }
+            hist.add("user" to userText)
+            while (hist.size > 20) hist.removeAt(0)
+        }
+
+        // 已执行工具签名（跨轮去重）
+        val executedSigs = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        var executedCalls = false
+        var lastSpoken = ""
+
+        // ---- 能力槽 1：模型调用（把历史 + 本轮 user 打包成 AgentMessage 列表，走流式引擎） ----
+        val callModel: (List<com.qitong.gateway.agent.AgentMessage>, String) -> String? =
+            { messages, sys ->
+                 val msgs = org.json.JSONArray().put(org.json.JSONObject().put("role", "system").put("content", sys))
+                 // ★ v1.284 修：hist 已含本轮 userText，若 messages 也追加 userText 会重复注入。
+                 // 策略：hist 只取「本轮之前」的上下文（末尾若是本轮 user 则剔除），
+                 //       messages（AgentRunner 维护的 本轮user + 回复 + 工具结果）全部追加。
+                 synchronized(hist) {
+                     val preHist = if (hist.lastOrNull()?.first == "user" && hist.lastOrNull()?.second == userText)
+                         hist.dropLast(1) else hist.toList()
+                     preHist.forEach { (r, c) -> msgs.put(org.json.JSONObject().put("role", r).put("content", c)) }
+                 }
+                messages.filter { it.role != "system" }.forEach { m ->
+                    msgs.put(org.json.JSONObject().put("role", m.role).put("content", m.content))
+                }
+                runCatching {
+                    val sr = com.qitong.gateway.sandbox.StreamChatEngine.chatStream(
+                        model = bot.aiModel,
+                        messages = msgs,
+                        gatewayPort = gatewayPort,
+                        onHumanLine = { line ->
+                            if (com.qitong.gateway.sandbox.StreamChatEngine.isHumanActionLine(line)) {
+                                val sp = line.removePrefix("好的").removePrefix("嗯").removePrefix("好").trim()
+                                val spc = sp.trimStart('，', '。', '、', '；', '：', ',', '.', '!', '?', '～', '~', ' ')
+                                if (spc.isNotEmpty() && spc.length < 80 && spc != lastSpoken) {
+                                    lastSpoken = spc
+                                    pSend("💭 $spc")
+                                }
+                            }
+                        },
+                        onCancel = { stopSignals[msg.from] == true }
+                    )
+                    sr.content.trim().ifBlank { null }
+                }.getOrNull()
+            }
+
+        // ---- 能力槽 2：工具执行（复用 SandboxEngine，登记签名 + 预算计数） ----
+        val execTool = com.qitong.gateway.agent.AgentBridge.adaptExecutor { name, args ->
+            if (executedSigs.contains(com.qitong.gateway.sandbox.SandboxEngine.callSignature(name, args))) {
+                "（该调用已执行过，跳过重复执行）"
+            } else {
+                com.qitong.gateway.http.AgentRunTracker.toolCall(agentRunId, name, args.toString())
+                val r = com.qitong.gateway.sandbox.SandboxEngine.execute(name, args, isAdmin, userId, d, "weixin")
+                com.qitong.gateway.http.AgentRunTracker.toolResult(agentRunId, name, r)
+                executedSigs.add(com.qitong.gateway.sandbox.SandboxEngine.callSignature(name, args))
+                executedCalls = true
+                r
+            }
+        }
+
+        // ---- 能力槽 3：事件推送（AgentEvent → 微信实际消息） ----
+        val onEvent: (com.qitong.gateway.agent.AgentEvent) -> Unit = { ev ->
+            when (ev) {
+                is com.qitong.gateway.agent.AgentEvent.HumanLine -> {
+                    val t = ev.text.trim()
+                    if (t.length >= 2 && t != lastSpoken && !t.contains("工具执行结果")) {
+                        lastSpoken = t
+                        pSend("💭 $t")
+                    }
+                }
+                is com.qitong.gateway.agent.AgentEvent.ToolStart -> {
+                    val e = ev.call
+                    val argTxt = e.args.entries.joinToString(",") { "${it.key}=${it.value}" }
+                    val argShow = if (argTxt.length > 80) argTxt.take(80) + "…" else argTxt
+                    com.qitong.gateway.http.AgentRunTracker.update(agentRunId, action = "执行 ${e.name}")
+                    val prefix = if (argShow.isNotBlank()) "🔧 正在执行：${e.name}($argShow)" else "🔧 正在执行：${e.name}"
+                    if (prefix != lastSpoken) { lastSpoken = prefix; pSend(prefix) }
+                }
+                is com.qitong.gateway.agent.AgentEvent.ToolDone -> {
+                    val r = ev.result
+                    if (r.success) {
+                        pSend("✅ ${r.call.name} 完成：\n${r.output.trim()}")
+                    } else {
+                        pSend("⚠️ ${r.call.name} 失败：\n${r.output.trim()}")
+                    }
+                }
+                is com.qitong.gateway.agent.AgentEvent.Heartbeat -> {
+                    val hb = "⏳ 我还在继续处理中，稍等一下哈～"
+                    if (hb != lastSpoken) { lastSpoken = hb; pSend(hb) }
+                }
+                is com.qitong.gateway.agent.AgentEvent.ModelReply -> {
+                    com.qitong.gateway.http.AgentRunTracker.modelReply(agentRunId, ev.content)
+                }
+                is com.qitong.gateway.agent.AgentEvent.Warning ->
+                    System.err.println("[WeixinBot-v2] ${ev.message}")
+                is com.qitong.gateway.agent.AgentEvent.Error ->
+                    System.err.println("[WeixinBot-v2] ${ev.message} ${ev.cause}")
+                else -> Unit
+            }
+        }
+
+        // ---- 装配并运行 ----
+        val capability = com.qitong.gateway.agent.AgentBridge.ChannelCapability(
+            callModel = callModel,
+            executeTool = execTool,
+            onEvent = onEvent
+        )
+        val finalText = try {
+            com.qitong.gateway.agent.AgentBridge.buildRunner(
+                config = com.qitong.gateway.agent.AgentChannelConfig.forWx(),
+                capability = capability,
+                systemPrompt = baseSys,
+                userKey = msg.from,
+                userText = userText,
+                stopSignal = { stopSignals[msg.from] == true }
+            ).run()
+        } catch (e: Exception) {
+            System.err.println("[WeixinBot-v2] AgentRunner 异常：${e.message}")
+            null
+        }
+
+        // ---- 收尾：承诺兜底 + 运行登记 + 记忆沉淀 ----
+        var content = (finalText ?: "").trim()
+        if (content.isBlank()) {
+            content = if (executedCalls) "✅ 已完成以上任务，结果已实时推送。如需继续操作，直接告诉我～"
+            else "处理时出了点问题，请再试一次。"
+        }
+        if (!executedCalls && (continueIntent(content) || isPromiseOnly(content)) && userText.isNotBlank()) {
+            com.qitong.gateway.http.AgentRunTracker.update(agentRunId, action = "承诺兜底：派子 Agent 真执行")
+            content = promiseFallback(d, userText, msg.from, userId, pSend)
+        }
+        com.qitong.gateway.http.AgentRunTracker.finish(
+            agentRunId, "done", if (executedCalls) "✅ 任务完成" else "⏹ 已结束（本轮未执行真实工具）"
+        )
+        // 记忆沉淀（与 v1 一致的开关与规则）
+        if (d.getConfig("memory_enabled", "true") != "false") {
+            runCatching {
+                val memText = userText.trim()
+                if (memText.length in 4..200 && !memText.startsWith("绑定") && !memText.startsWith("停止") &&
+                    !memText.startsWith("管理") && memText != "我的账号" && memText != "退出账号") {
+                    if (userId > 0) {
+                        val infoType = d.classifyPersonalInfo(memText)
+                        val isPersonal = infoType != null
+                        d.addMemory(
+                            userId,
+                            if (isPersonal) "个人信息·$infoType" else "微信对话",
+                            memText.take(150), if (isPersonal) "long" else "short", "neutral",
+                            if (isPersonal) d.calcImportance(memText, 7) else 3,
+                            "weixin_chat", "", ""
+                        )
+                    } else d.saveWxBrainMemory(msg.from, memText.take(200), botId = bot.id)
+                }
+            }
+        }
+        synchronized(hist) {
+            if (hist.lastOrNull()?.first == "user" && hist.lastOrNull()?.second == userText) {
+                hist.add("assistant" to content)
+                while (hist.size > 20) hist.removeAt(0)
+            }
+        }
+        return content
     }
 
     /** ★ v1.166 判断模型是否表达「继续」意图（说继续查/接着弄/下一步 但没输出调用标签 → 引导继续执行，自主 Agent 式不半途而废）

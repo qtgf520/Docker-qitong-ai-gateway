@@ -244,12 +244,28 @@ object ToolTagParser {
             "请严格按这个格式输出你要调用的工具（一次输出一个即可，不要解释）：\n" +
             "[[沙盒:函数名(参数=值)]]\n可用函数见上面的知识库清单。"
 
-    /** 匹配 [[沙盒:fn(a=1,b=2)]] 形式 */
+    /** 匹配 [[沙盒:fn(a=1,b=2)]] 形式（保留作为兜底，主解析走 SandboxEngine） */
     private val CALL_RE = Regex("\\[\\[\\s*沙盒\\s*:\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^)]*)\\)\\s*\\]\\]")
 
-    /** 解析一次模型输出里的所有调用 */
+    /**
+     * 解析一次模型输出里的所有调用。
+     *
+     * ★ v1.284 关键修复：主解析委托给 `SandboxEngine.parseCalls`，与 v1 渠道循环完全同源，
+     * 支持全部 8 种线上真实格式（[[沙盒:...]] / <dots_function_call> / <function_call> /
+     * <invoke> / 内嵌 JSON / 全角字符 / 竖线畸形标签 / 自然语言调用描述）。
+     * 原纯正则实现只认 [[沙盒:...]] 一种，直接接入会漏解析绝大多数工具调用（严重回归）。
+     *
+     * 注意：SandboxEngine 未初始化（离线单测场景）时反射失败，回退到本地正则兜底。
+     */
     fun parse(text: String): List<AgentToolCall> {
         if (text.isBlank()) return emptyList()
+        // 主路径：委托渠道同源解析器
+        val delegated = runCatching {
+            com.qitong.gateway.sandbox.SandboxEngine.parseCalls(text)
+                .map { (fn, args) -> AgentToolCall(fn, args) }
+        }.getOrNull()
+        if (delegated != null) return delegated
+        // 兜底路径：本地正则（仅 [[沙盒:...]]）
         return CALL_RE.findAll(text).mapNotNull { m ->
             val name = m.groupValues[1].trim()
             if (name.isEmpty()) return@mapNotNull null

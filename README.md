@@ -224,6 +224,21 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.284
+**接入：微信渠道 AgentRunner 接管 + QQ 侧缺陷修复（灰度 v2 第二渠道）**
+- **新增** `WeixinBotManager.runWxAgentV2()`——微信侧按 QQ 侧同一契约接入统一 AgentRunner，`agent.engine=v2` 时生效，默认 v1 路径零变更。
+- **修复（QQ + 微信双侧）上下文重复注入**：`callModel` 的 lambda 中 `hist` 已写入本轮 `userText`，而 AgentRunner 的 `messages` 也会追加同一句，导致每轮上下文重复两遍（模型视角看到两遍同一提问，易诱发重复回答/幻觉）。修复为：`hist` 只取「本轮之前」的上下文（末尾若是本轮 user 则 `dropLast(1)`），`messages` 全部追加。QQ 侧 2853-2861 行、微信侧 1308-1316 行。
+- **修复 `ToolTagParser` 解析语义对齐**：原实现只用 `CALL_RE` 正则匹配 `[[沙盒:fn(a=1,b=2)]]` 单一格式，而线上模型实际可输出 8 种格式（`[[沙盒:...]]` / `<dots_function_call>` / `<function_call>` / `<invoke>` / 内嵌 JSON / 全角字符 / 竖线畸形标签 / 自然语言调用描述），直接接入会漏解析绝大多数工具调用。改为**主路径委托 `SandboxEngine.parseCalls`**（保留原正则作为离线单测兜底），与 v1 路径解析能力完全一致。
+- **限额对齐核验**：`AgentChannelConfig.forQq()/forWx()` 的 maxRounds=30 / maxMillis=900_000 / maxToolsPerRound=8 / heartbeat=20_000 与 `AgentLimits` 逐项对齐，零行为回归。
+- **工程卫生**：清理 `src/main/kotlin/` 下 10 个误落备份文件，统一移入项目根 `backup/`（DEV_GUIDE 规范：备份不落 `src/`）。
+- **验证**：`gradle clean compileKotlin` PASS；`gradle clean build -x test` 产出 `qitong-gateway-server-1.284.jar`（38M，13574 entries）。
+### v1.283
+**接入：QQ 渠道 AgentRunner 接管（灰度 v2 第一渠道）+ Agent 运行统计**
+- **背景**：v1.282 落下 Agent 骨架但未接入任何渠道。本版正式为 QQ 渠道接入，通过配置 `agent.engine` 灰度：`v1`（默认，走原 `askModel` 单体循环，行为零变更）/ `v2`（走统一 `AgentRunner`），可随时回退。
+- **新增** `QqBotManager.runQqAgentV2()`（约 240 行）——把原 `askModel` 750 行单体函数收敛为「上下文组装 → 装配三个能力槽（callModel / execTool / onEvent）→ runner.run() → 收尾写回 hist」。系统提示词组装、权限判定、记忆沉淀、停止信号全部沿用原逻辑。
+- **新增 Agent 运行统计**：`AgentEndReason` 上报（8 种结束原因 + `isHealthy`），catch 块安全引用（统计变量提到函数作用域），用于量化「断链率」，为后续彻底切换 v2 提供数据依据。
+- **验证**：`gradle compileKotlin` PASS（0 error）。
+- **下一步（v1.284）**：微信渠道按同一契约接入。
 ### v1.282
 **重构：Agent 运行时三层解耦骨架（断链根因治理 · 第一步）**
 - **背景**：QQ / 微信 / 内置聊天三套 Agent 循环各自实现，同一个语义写三遍——看门狗、停止信号、工具去重、工具预算、假调用引导、承诺兜底，全部重复；**17 处 break 各写各的退出原因**，日志里分不清"为什么断"，于是出现"跑着跑着就断了，且 QQ 断微信不断、换模型又不一定断"这类无法复现的问题。
