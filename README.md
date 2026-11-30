@@ -224,6 +224,18 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.282
+**重构：Agent 运行时三层解耦骨架（断链根因治理 · 第一步）**
+- **背景**：QQ / 微信 / 内置聊天三套 Agent 循环各自实现，同一个语义写三遍——看门狗、停止信号、工具去重、工具预算、假调用引导、承诺兜底，全部重复；**17 处 break 各写各的退出原因**，日志里分不清"为什么断"，于是出现"跑着跑着就断了，且 QQ 断微信不断、换模型又不一定断"这类无法复现的问题。
+- **新增 3 个文件（共 649 行，纯骨架，不接入任何渠道、零行为变更）**：
+  1. `agent/AgentEvent.kt`（201 行）——统一事件模型。`AgentChannel` 枚举 + `AgentChannelConfig`（`forQq()/forWx()/forChat()` 工厂消除渠道字面量漂移）+ `AgentToolCall/AgentToolResult` + `AgentEvent` sealed interface（11 种事件：RunStart / ModelReply / HumanLine / ToolsPlanned / ToolStart / ToolDone / Heartbeat / NoCallGuide / RunEnd / Warning / Error）+ `AgentEndReason`（8 种结束原因 + `isHealthy` 属性，**用于统计断链率**）。
+  2. `agent/AgentTurn.kt`（163 行）——单轮状态机。`roundsUsed / toolsUsed / executedSigs / hasExecutedTools / noCallGuides / lastToolFailed` 等累计状态收敛到一处；`checkContinue()` 统一判定停止条件；`fallbackText()` 为四种结束原因生成差异化兜底文案（含"已查到啥"的阶段结果）。
+  3. `agent/AgentRunner.kt`（285 行）——循环本体。**一切外部能力通过 lambda 注入**（callModel / executeTool / onEvent / stopSignal / clock），不 import OkHttp/Ktor/Database/SandboxEngine，不持有渠道对象。含 `AgentMessage` 统一消息结构与 `ToolTagParser` 纯逻辑解析器（可单测）。
+- **设计原则**：全程同步阻塞，与现有代码 100% 一致（不做协程改造，避免牵动连接池/停止信号/看门狗三条既有链路）；渠道差异全部通过 `AgentChannelConfig` 注入，循环本体零渠道分支。
+- **验证**：`gradle compileKotlin` PASS（0 error 0 warning）；`gradle fatJar --rerun-tasks` 产出 `qitong-gateway-1.282-all.jar`（38M）。
+- **顺带修正**：`WebUi.kt` 的 `VER` 从 v1.274（落后 7 个版本，导致"关于网关"页版本不一致）同步到 v1.282。
+- **下一步（v1.283）**：QQ 渠道接入 AgentRunner，`askModel` 750 行单体函数收敛为「上下文组装 + 一行 runner.run()」。
+
 ### v1.281
 **新增：DeepSeek 官方余额接口格式（真·一模一样）**
 - **背景**：v1.280 解决了路由 404 问题，但部分第三方客户端 / APP 内置的「DeepSeek 余额查询」模板是**直接按 DeepSeek 官方响应结构解析**的，而网关 `/user/balance` 当时返回扁平 `{code,msg,data}`，字段对不上，依然读不到余额。

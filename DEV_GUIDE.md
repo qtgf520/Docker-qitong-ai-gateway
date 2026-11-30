@@ -361,3 +361,72 @@ git push origin master
 - 停用模型进测速队列：getSpeedTestModels 由 getEnabledModels() 改 getModels() 全量；speedTestOneModel 停用模型也真测（只要求服务商启用），autoEnable 才有机
 - 测速排行保留上次状况：getSpeedTestModels 带 healthCache 上次结果，前端 loadSpeedModels 直接渲染上次 正常/失败 + TTFT/TPS/总耗时 + 时间
 - 模型页移除「自动全部测速」按钮 +「自动关闭失败模型」复选框 + runBatchSpeedTest/pollMdProgress 函数，批量测速统一到「测速排行」页；模型页保留每行健康展示
+## 16. v1.282 变更记录（2026-11-30）
+
+### 新增：Agent 运行时三层解耦骨架（断链根因治理 · 第一步）
+
+**问题背景（用户原话：「哎 总是断 跑着跑着就断了」）**
+
+v1.281 及之前，QQ / 微信 / 内置聊天三套 askModel 各自实现一份 Agent 循环：
+- QQ：QqBotManager.kt 1949–2700 行，约 750 行单体函数
+- 微信：WeixinBotManager.kt 646–1220 行，约 575 行，与 QQ 高度重复
+- 内置聊天：AdminApi.kt 1318–1425 行，约 110 行简化版
+
+同一语义写三遍，17 处 break 退出路径语义漂移，5 层超时链互不知情，
+导致「跑着跑着就断了」且断点各不相同、无法统一复现与排查。
+
+**方案：完全照 AstrBot 的三层架构做同构映射（不抄代码，学架构）**
+
+新增包 `src/main/kotlin/com/qitong/gateway/agent/`：
+
+| 文件 | 行数 | 对应 AstrBot | 职责 |
+|---|---|---|---|
+| AgentEvent.kt | 201 | Event / Result | 事件模型 + 渠道配置 + 8 种结束原因 |
+| AgentTurn.kt | 163 | TurnState | 单轮状态机 + 统一停止判定 |
+| AgentRunner.kt | 285 | ToolLoopAgentRunner | 循环本体（依赖全 lambda 注入） |
+
+**核心设计约束**
+
+1. agent 包 **零外部依赖**：不 import OkHttp / Ktor / Database / SandboxEngine，不持有渠道对象
+2. 全部为不可变 data class，可安全跨线程
+3. 不引入协程挂起语义，保持同步调用风格（与现有三渠道零摩擦）
+4. 循环流程与 v1.281 QQ askModel 逐条对齐，**不做任何行为变更**
+
+**断链治理的关键动作：17 个 break 收敛为 8 种 AgentEndReason**
+
+COMPLETED / MAX_ROUNDS / TIMEOUT / USER_STOPPED / TOOL_BUDGET /
+NO_CALL_FALLBACK / EMPTY_REPLY / ERROR
+
+`AgentEndReason.isHealthy` 提供断链率统计口径（仅 COMPLETED 算健康），
+后续每次 RunEnd 事件都能明确回答「为什么断了」。
+
+**JVM 单测验证（8 个场景全 PASS）**
+
+| 场景 | 验证点 | 结果 |
+|---|---|---|
+| S1 | 模型直接给答案 | COMPLETED / 1 轮 ✅ |
+| S2 | 一轮工具 + 最终答案 | COMPLETED / 2 次模型调用 / 1 次工具 ✅ |
+| S3 | 反复假调用 → 引导耗尽 | NO_CALL_FALLBACK / 2 次引导 ✅ |
+| S4 | 永远返回工具调用 | MAX_ROUNDS / 8 轮 ✅ |
+| S5 | callModel 抛异常 | ERROR / 仍返回非空文本 ✅ |
+| S6 | 同签名重复调用 | 只执行 1 次（去重生效） ✅ |
+| S7 | 停止信号立即触发 | USER_STOPPED / 模型零调用 ✅ |
+| S8 | 时钟快进模拟超时 | TIMEOUT ✅ |
+
+**编译记录**
+- `gradle compileKotlin --offline` PASS（0 error 0 warning）
+- `gradle fatJar --rerun-tasks --offline` PASS → qitong-gateway-1.282-all.jar（38M）
+
+**踩坑记录**
+- `RegexOption.DOT_MATCHES_ALL` 是 Regex 构造函数参数，**不能**作为 String.replace(Regex, String) 的第二参传入
+- 手写 kotlinc 跑单测需配齐 6 件套：kotlin-compiler-embeddable / kotlin-stdlib / kotlin-script-runtime / kotlin-reflect / coroutines / trove4j，
+  且编译器版本必须与项目 Kotlin 主版本一致（项目 2.3.10，用 2.0.20 会报 metadata 2.3.0 不兼容）
+- offline 模式下 testImplementation 依赖无缓存，`gradle compileTestKotlin` 会失败，单测改用 java -cp 直调 K2JVMCompiler
+
+**本版状态：骨架完成，不接入任何渠道，线上行为零变更。**
+
+**下一步（v1.283）**
+- QQ 渠道接入 AgentRunner：askModel 750 行收敛为「上下文组装 + 一行 runner.run()」
+- v1.284：微信渠道接入
+- v1.285：内置聊天渠道接入
+- v1.286：ContextBuilder 抽离（上下文组装标准化）
