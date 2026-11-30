@@ -1,5 +1,9 @@
-## ✅ v1.284（微信渠道接入 AgentRunner · 已构建/已推送/已 Release/待部署）
-> 记录时间：2026-11-30 08:12
+## ✅ v1.284（微信渠道接入 AgentRunner · 已构建/已推送/已 Release/✅ 已部署上线）
+> 记录时间：2026-11-30 08:12 / 部署完成：2026-11-30 18:1x（香港 103.23.149.10）
+- **部署验证全部通过**：jar MD5 `61382a6b01c2dce1f401909fe2ad0175` 双侧一致；容器 `Up (healthy)`；
+  18889/health 与 18080/api/status 双端 version=1.284；外网 `103.23.149.10:18889/health`、`:18080/admin` 均可达且页面含 v1.284；
+  jar 内 agent 包 4 主类（AgentRunner/AgentStats/AgentTurn/AgentEvent）完整；7 步存储治理后磁盘 16G 可用（70%）、内存释放约 500M
+- **仍未做**：v2 灰度端到端八项对照（agent.engine=v2），线上当前仍为默认 v1，零回归
 - `WeixinBotManager.runWxAgentV2()`：agent.engine=v2 时走统一 AgentRunner，默认 v1 零变更
 - 修复 QQ+微信双侧「上下文重复注入」：callModel 中 hist 剔除本轮 userText，messages 全量追加（QQ 2853-2861 / WX 1308-1316）
 - ToolTagParser.parse 主路径委托 SandboxEngine.parseCalls（支持 8 种线上格式），原正则降为兜底
