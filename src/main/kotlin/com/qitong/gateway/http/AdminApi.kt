@@ -371,7 +371,8 @@ private fun providerToMap(p: Provider) = mapOf(
             }.getOrElse { emptyList() },
             supportsVision = body["supportsVision"]?.let { parseBool(it) } ?: false,
             supportsAudio = body["supportsAudio"]?.let { parseBool(it) } ?: false,
-            supportsVideo = body["supportsVideo"]?.let { parseBool(it) } ?: false
+            supportsVideo = body["supportsVideo"]?.let { parseBool(it) } ?: false,
+            supportsTool = body["supportsTool"]?.let { parseBool(it) } ?: false
         )
         return if (id > 0) {
             database.updateModel(m); id
@@ -520,7 +521,7 @@ private fun providerToMap(p: Provider) = mapOf(
         // ★ v1.269 多通道测速：文本必测；支持图片/语音/视频的模型额外测对应通道
         //   只要任一通道通 = 模型可用（避免「文本偶发失败但图片正常」被误判死）
         var textHealth = GatewayScheduler.ModelHealth(model.modelId, model.providerId, Long.MAX_VALUE, -1, 0.0, -1, 0, System.currentTimeMillis(), false)
-        var visionOk = false; var audioOk = false; var videoOk = false
+        var visionOk = false; var audioOk = false; var videoOk = false; var toolOk = false
         val channelResults = mutableMapOf<String, Boolean>()
         if (provider.isEnabled) {
             // 文本通道（重试 1 次）
@@ -545,18 +546,24 @@ private fun providerToMap(p: Provider) = mapOf(
                 videoOk = runCatching { GatewayScheduler.probeModality(model, provider, "video") }.getOrDefault(false)
                 channelResults["video"] = videoOk
             }
+            // ★ v1.285 工具通道（声明支持才测，避免无谓请求）
+            if (model.supportsTool) {
+                toolOk = runCatching { GatewayScheduler.probeModality(model, provider, "tool") }.getOrDefault(false)
+                channelResults["tool"] = toolOk
+            }
         }
         // ★ v1.270 通道汇总修正：通道数 = 真实通过的通道个数（文本失败不再硬算 1 通道）
         //   文本通道也算一个通道；任一通道通 = 模型可用
-        val anyChannelOk = textHealth.isHealthy || visionOk || audioOk || videoOk
-        val channelCount = (if (textHealth.isHealthy) 1 else 0) + (if (visionOk) 1 else 0) + (if (audioOk) 1 else 0) + (if (videoOk) 1 else 0)
+        val anyChannelOk = textHealth.isHealthy || visionOk || audioOk || videoOk || toolOk
+        val channelCount = (if (textHealth.isHealthy) 1 else 0) + (if (visionOk) 1 else 0) + (if (audioOk) 1 else 0) + (if (videoOk) 1 else 0) + (if (toolOk) 1 else 0)
         // ★ v1.273 通道位掩码（前端渲染真实测通的模态图标）
         var channelMask = 0
         if (textHealth.isHealthy) channelMask = channelMask or GatewayScheduler.ChBit.TEXT
         if (visionOk) channelMask = channelMask or GatewayScheduler.ChBit.VISION
         if (audioOk) channelMask = channelMask or GatewayScheduler.ChBit.AUDIO
         if (videoOk) channelMask = channelMask or GatewayScheduler.ChBit.VIDEO
-        println("[SpeedTest] ${providerId}::$modelId 通道结果 text=${textHealth.isHealthy} vision=$visionOk audio=$audioOk video=$videoOk → 可用=$anyChannelOk($channelCount 通道 mask=$channelMask)")
+        if (toolOk) channelMask = channelMask or GatewayScheduler.ChBit.TOOL
+        println("[SpeedTest] ${providerId}::$modelId 通道结果 text=${textHealth.isHealthy} vision=$visionOk audio=$audioOk video=$videoOk tool=$toolOk → 可用=$anyChannelOk($channelCount 通道 mask=$channelMask)")
         // 健康缓存以「任一通道通」为准（这样故障转移/排行榜能反映真实可用性）
         val h = textHealth.copy(isHealthy = anyChannelOk, channelCount = channelCount, channelMask = channelMask)
         synchronized(GatewayScheduler.healthCache) {
@@ -646,6 +653,7 @@ private fun providerToMap(p: Provider) = mapOf(
                 "supportsVision" to m.supportsVision,
                 "supportsAudio" to m.supportsAudio,
                 "supportsVideo" to m.supportsVideo,
+                "supportsTool" to m.supportsTool,   // ★ v1.285 工具通道（测速排行类型标记）
                 // 上次测速结果：★v1.275 内存无记录（刚重启）时全部字段回落落库历史，避免"有通道图标却显示未测速"的自相矛盾
                 "lastHealthy" to (h?.isHealthy ?: (lastHist?.success ?: false)),
                 "lastTtftMs" to (h?.ttftMs ?: (lastHist?.ttftMs?.toLong() ?: -1L)),

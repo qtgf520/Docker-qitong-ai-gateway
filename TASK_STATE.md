@@ -1,3 +1,15 @@
+## ✅ v1.285（测速目标全生命周期 + 模型类型标记 · 已构建）
+> 记录时间：2026-12-01 12:2x
+- **工具通道**：`AiModel.supportsTool` + `models.supports_tool`（DDL/迁移/CRUD 全链路），`ChBit.TOOL=16`
+- **探针**：`probeModality(..., "tool")` 用必调函数 `get_time` + `tool_choice=auto` 真实判定，非 2xx 判不通
+- **测速排行**：新增「类型」列（文本/图片/语音/视频/工具，三态着色）+ 模态列 🛠
+- **CRUD**：行内 测速 / ✏️编辑 / 🗑删除；顶部「➕ 添加测速目标」
+- **新接口**：`POST /api/speedtest/targets`（不存在自动入库再测）；`/api/speedtest/one` 支持 `autoAdd`
+- **机器人/智能体**：`speedtest_rank` 输出带类型标记，可直接答「哪些模型支持工具调用」
+- **文档**：`docs/测速排行与模型类型指南.md` 新增；README / DEV_GUIDE / 本文件同步
+- **备份**：`backup/备份_20261201_1203_v1285前`（改前 11 个文件）
+- **验证**：`gradle compileKotlin` PASS
+
 ## ✅ v1.284（微信渠道接入 AgentRunner · 已构建/已推送/已 Release/✅ 已部署上线）
 > 记录时间：2026-11-30 08:12 / 部署完成：2026-11-30 18:1x（香港 103.23.149.10）
 - **部署验证全部通过**：jar MD5 `61382a6b01c2dce1f401909fe2ad0175` 双侧一致；容器 `Up (healthy)`；

@@ -49,6 +49,7 @@ data class AiModel(
     val supportsVision: Boolean = false,   // ★ v1.123 多模态：图片理解
     val supportsAudio: Boolean = false,    // ★ v1.123 多模态：语音/音频
     val supportsVideo: Boolean = false,    // ★ v1.123 多模态：视频
+    val supportsTool: Boolean = false,     // ★ v1.285 工具/函数调用（function calling）通道
     val weight: Int = 50,                 // ★ v1.156 模型权重（按渠道优先级加权）：故障转移同延迟时权重高优先，50 默认
     val channelGroup: String = ""         // ★ v1.166 渠道分组（fast/stable/cheap；qtai-sj 按组选模型）
 )
@@ -196,7 +197,7 @@ data class GatewayConfig(
 data class GatewayStatus(
     val status: String = "ok",
     val service: String = "qitong-ai-gateway-docker",
-    val version: String = "1.284",
+    val version: String = "1.285",
     val running: Boolean = true,
     val port: Int,
     val failover: Boolean,

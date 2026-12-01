@@ -255,7 +255,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.284"))
+                put("version", JsonPrimitive("1.285"))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -1074,11 +1074,64 @@ fun Application.moduleWeb(database: Database) {
             val providerId = body["providerId"]?.jsonPrimitive?.content?.toLongOrNull() ?: -1
             val modelId = body["modelId"]?.jsonPrimitive?.content ?: ""
             // 权限：管理员可测全部；普通用户只能测自己可见的模型（公用+自己的）
-            val model = database.getModelByKey(providerId, modelId)
+            // ★ v1.285 测速自动添加模型：autoAdd=true 且库里没有 → 先入库再测（测速排行不再只认已存在的模型）
+            val autoAdd = body["autoAdd"]?.let { it is JsonPrimitive && (it.content == "true" || it.content == "1") } ?: false
+            var model = database.getModelByKey(providerId, modelId)
+            if (model == null && autoAdd && providerId > 0 && modelId.isNotBlank()) {
+                val newId = AdminApi.saveModel(database, buildJsonObject {
+                    put("providerId", providerId)
+                    put("modelId", modelId)
+                    put("displayName", body["displayName"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: modelId)
+                    put("isEnabled", true)
+                    put("isPublic", u.role == "admin")
+                }, u)
+                if (newId > 0) {
+                    model = database.getModelByKey(providerId, modelId)
+                    println("[SpeedTest] 自动添加模型 $providerId::$modelId (id=$newId)")
+                }
+            }
             if (model == null) { AdminApi.fail(call, "模型不存在", 404); return@post }
             val visible = if (u.role == "admin") true else (model.isPublic || model.ownerId == u.id)
             if (!visible) { AdminApi.fail(call, "无权限测速该模型", 403); return@post }
             AdminApi.ok(call, AdminApi.speedTestOneModel(database, providerId, modelId), "ok")
+        }
+        // ★ v1.285 测速目标 CRUD：添加（模型不存在则自动入库）→ 可选立即测速；删除/修改复用 /api/models
+        post("/api/speedtest/targets") {
+            val u = call.requireAuth(database) ?: return@post
+            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            fun flag(k: String, def: Boolean): Boolean = body[k]?.let {
+                when { it is JsonPrimitive -> it.content == "true" || it.content == "1"; else -> def }
+            } ?: def
+            val providerId = body["providerId"]?.jsonPrimitive?.content?.toLongOrNull() ?: -1
+            val modelId = (body["modelId"]?.jsonPrimitive?.content ?: "").trim()
+            if (providerId <= 0 || modelId.isEmpty()) { AdminApi.fail(call, "请选择服务商并填写模型ID", 400); return@post }
+            val provider = database.getProviderById(providerId) ?: run { AdminApi.fail(call, "服务商不存在", 404); return@post }
+            if (!AdminApi.canManageResource(u, AdminApi.Perm.M_MANAGE, provider.ownerId)) { AdminApi.fail(call, "无权限操作该服务商的模型", 403); return@post }
+            val existed = database.getModelByKey(providerId, modelId)
+            val id = if (existed != null) existed.id else AdminApi.saveModel(database, buildJsonObject {
+                put("providerId", providerId)
+                put("modelId", modelId)
+                put("displayName", body["displayName"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: modelId)
+                put("isEnabled", flag("isEnabled", true))
+                put("isPublic", flag("isPublic", u.role == "admin"))
+                put("supportsVision", flag("supportsVision", false))
+                put("supportsAudio", flag("supportsAudio", false))
+                put("supportsVideo", flag("supportsVideo", false))
+                put("supportsTool", flag("supportsTool", false))
+            }, u)
+            if (id < 0) { AdminApi.fail(call, "添加失败：无权限", 403); return@post }
+            val test = if (flag("autoTest", true)) AdminApi.speedTestOneModel(database, providerId, modelId) else null
+            AdminApi.ok(call, mapOf(
+                "id" to id,
+                "providerId" to providerId,
+                "modelId" to modelId,
+                "created" to (existed == null),
+                "test" to test
+            ), when {
+                existed != null -> "模型已存在，已按当前配置测速"
+                flag("autoTest", true) -> "已自动添加模型并完成测速"
+                else -> "已自动添加模型（未测速）"
+            })
         }
         // 启动后台批量测速（离开页面也在跑，回来看进度/结果；★v1.230 支持两个自动启停开关）
         post("/api/speedtest/start") {
@@ -3773,7 +3826,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                put("version", JsonPrimitive("1.284"))
+                put("version", JsonPrimitive("1.285"))
                 put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4617,7 +4670,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.284"))
+                    put("version", JsonPrimitive("1.285"))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running

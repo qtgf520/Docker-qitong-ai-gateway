@@ -328,7 +328,18 @@ object V155Ext2 {
                 .associateBy { "${it["providerId"]}::${it["modelId"]}" }
             val rows = db.getEnabledModels().filter { isAdmin || it.isPublic || it.ownerId == userId }.map { m ->
                 val h = health["${m.providerId}::${m.modelId}"]
-                Triple("${m.providerId}::${m.modelId}", h, m.displayName.ifBlank { m.modelId })
+                // ★ v1.285 类型标记：文本/图片/语音/视频/工具（✓=实测通过，✗=声明但实测不通，?=未测）
+                val mask = (h?.get("channelMask") as? Number)?.toInt() ?: 0
+                fun tag(label: String, declared: Boolean, bit: Int): String =
+                    if (!declared) "" else if (mask and bit != 0) "$label✓" else "$label✗"
+                val types = listOf(
+                    if (mask and 1 != 0) "文本✓" else "文本?",
+                    tag("图片", m.supportsVision, 2),
+                    tag("语音", m.supportsAudio, 4),
+                    tag("视频", m.supportsVideo, 8),
+                    tag("工具", m.supportsTool, 16)
+                ).filter { it.isNotBlank() }.joinToString("/")
+                Triple("${m.providerId}::${m.modelId}", h, "${m.displayName.ifBlank { m.modelId }} [$types]")
             }.sortedWith(compareByDescending<Triple<String, Map<String, Any?>?, String>> { (it.second?.get("isHealthy") as? Boolean) ?: true }
                 .thenByDescending { ((it.second?.get("tps") as? Number)?.toDouble()) ?: 0.0 }
                 .thenBy { ((it.second?.get("ttftMs") as? Number)?.toLong()) ?: Long.MAX_VALUE })

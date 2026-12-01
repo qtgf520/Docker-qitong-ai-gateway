@@ -430,3 +430,36 @@ NO_CALL_FALLBACK / EMPTY_REPLY / ERROR
 - v1.284：微信渠道接入
 - v1.285：内置聊天渠道接入
 - v1.286：ContextBuilder 抽离（上下文组装标准化）
+
+
+---
+
+## 测速类型标记与工具通道（v1.285 起）
+
+### 能力位
+| 位 | 值 | 含义 | 声明字段 | 探针 |
+|---|---|---|---|---|
+| TEXT | 1 | 文本 | 恒真 | `measureModel`（两轮重试） |
+| VISION | 2 | 图片 | `supportsVision` | 1x1 PNG（`image_url`） |
+| AUDIO | 4 | 语音 | `supportsAudio` | 60ms 静音 WAV（`input_audio`） |
+| VIDEO | 8 | 视频 | `supportsVideo` | 1 帧 MP4（`video_url`） |
+| TOOL | 16 | 工具/函数调用 | `supportsTool` | `tools=[get_time]` + `tool_choice=auto` |
+
+- 通道数 = `Integer.bitCount(channelMask)`，只统计**实测通过**的通道。
+- 前端三态：绿=实测通过；红=声明支持但上游不接受；灰=未声明/未测。
+
+### 新增字段的迁移约定
+1. 建表语句加列（新库）；
+2. `migrateMultimodal()` 里加 `ALTER TABLE ... ADD COLUMN`（旧库，`runCatching` 包裹）；
+3. `rowToModel` 读、`addModel/updateModel` 写、`AdminApi.saveModel` 解析；
+4. `getSpeedTestModels` 暴露给前端。
+
+### 测速目标 CRUD
+- 添加：`POST /api/speedtest/targets` `{providerId, modelId, displayName, supports*, autoTest}`
+  - 模型不存在 → 自动入库（归属=服务商属主）→ 立即测速；
+  - 存在 → 按当前能力配置重测。
+- 修改：`POST /api/models`（带 `id`，复用 `saveModel`）。
+- 删除：`DELETE /api/models/{id}`。
+- 单条测速：`POST /api/speedtest/one` `{providerId, modelId, autoAdd?}`。
+
+> 注意：`supports*` 是**声明**，测速结果才是**事实**。声明了但实测红，说明上游不接受该模态内容块（常见于中转站只代理文本）。

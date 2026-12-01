@@ -224,6 +224,17 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.285
+**测速目标全生命周期 + 模型类型标记（文本/图片/语音/视频/工具）**
+- **新增「工具」通道（supportsTool）**：`models` 表新增 `supports_tool` 列并自动迁移旧库；模型编辑页新增「🛠 工具（函数调用）」勾选；测速新增 tools 探针——声明一个必调函数（`get_time`）并带 `tool_choice=auto`，非 2xx 一律判不通（宁严勿虚报）。
+- **通道位掩码扩展**：`ChBit.TOOL = 16`，通道数 = `Integer.bitCount(mask)`；测速排行、首页排行、机器人查询三处展示口径统一。
+- **测速排行新增「类型」列**：文本 / 图片 / 语音 / 视频 / 工具 五个标签，绿=实测通过、红=声明支持但上游不接受、灰=未测；「模态通道」列新增 🛠 实测图标。
+- **测速排行新增行内 CRUD**：每行「测速 / ✏️编辑 / 🗑删除」；顶部新增「➕ 添加测速目标」弹窗（服务商 + 模型ID + 显示名 + 类型勾选 + 立即测速）。
+- **新增接口 `POST /api/speedtest/targets`**：模型不存在则自动入库再测速（= 测速后自动添加该模型），存在则按当前配置直接测；`POST /api/speedtest/one` 新增 `autoAdd=true`，老调用方零改动。
+- **机器人 / 智能体**：`speedtest_rank` 工具输出附带类型标记（`文本✓/图片✗/工具✓`），QQ / 微信 / 内置智能体可直接回答「哪些模型支持工具调用、哪些模型实测不通」，不必再靠猜。
+- **文档**：新增 `docs/测速排行与模型类型指南.md`；`DEV_GUIDE.md` 补充类型标记与探针说明。
+- **验证**：`gradle compileKotlin` PASS；产出 `qitong-gateway-server-1.285.jar`。
+
 ### v1.284
 **接入：微信渠道 AgentRunner 接管 + QQ 侧缺陷修复（灰度 v2 第二渠道）**
 - **新增** `WeixinBotManager.runWxAgentV2()`——微信侧按 QQ 侧同一契约接入统一 AgentRunner，`agent.engine=v2` 时生效，默认 v1 路径零变更。

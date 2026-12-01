@@ -86,6 +86,7 @@ class Database(private val dbPath: String) {
                     supports_vision INTEGER NOT NULL DEFAULT 0,
                     supports_audio INTEGER NOT NULL DEFAULT 0,
                     supports_video INTEGER NOT NULL DEFAULT 0,
+                    supports_tool INTEGER NOT NULL DEFAULT 0,
                     weight INTEGER NOT NULL DEFAULT 50,
                     FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
                 )"""
@@ -1003,6 +1004,7 @@ class Database(private val dbPath: String) {
         supportsVision = (r["supports_vision"] as? Number)?.toInt() == 1,
         supportsAudio = (r["supports_audio"] as? Number)?.toInt() == 1,
         supportsVideo = (r["supports_video"] as? Number)?.toInt() == 1,
+        supportsTool = (r["supports_tool"] as? Number)?.toInt() == 1,
         weight = (r["weight"] as? Number)?.toInt() ?: 50
     )
 
@@ -1088,16 +1090,16 @@ class Database(private val dbPath: String) {
     fun addModel(m: AiModel): Long {
         val authorized = kotlinx.serialization.json.Json.encodeToString(m.authorizedUsers)
         stmt(
-            "INSERT INTO models (provider_id,model_id,display_name,is_default,sync_status,is_enabled,custom_alias,use_proxy,context_window,owner_id,is_public,price,authorized_users,supports_vision,supports_audio,supports_video,weight,channel_group) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            m.providerId, m.modelId, m.displayName, if (m.isDefault) 1 else 0, m.syncStatus, if (m.isEnabled) 1 else 0, m.customAlias, if (m.useProxy) 1 else 0, m.contextWindow, m.ownerId, if (m.isPublic) 1 else 0, m.price, authorized, if (m.supportsVision) 1 else 0, if (m.supportsAudio) 1 else 0, if (m.supportsVideo) 1 else 0, m.weight, m.channelGroup
+            "INSERT INTO models (provider_id,model_id,display_name,is_default,sync_status,is_enabled,custom_alias,use_proxy,context_window,owner_id,is_public,price,authorized_users,supports_vision,supports_audio,supports_video,supports_tool,weight,channel_group) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            m.providerId, m.modelId, m.displayName, if (m.isDefault) 1 else 0, m.syncStatus, if (m.isEnabled) 1 else 0, m.customAlias, if (m.useProxy) 1 else 0, m.contextWindow, m.ownerId, if (m.isPublic) 1 else 0, m.price, authorized, if (m.supportsVision) 1 else 0, if (m.supportsAudio) 1 else 0, if (m.supportsVideo) 1 else 0, if (m.supportsTool) 1 else 0, m.weight, m.channelGroup
         )
         return lastInsertId()
     }
     fun updateModel(m: AiModel) {
         val authorized = kotlinx.serialization.json.Json.encodeToString(m.authorizedUsers)
         stmt(
-            "UPDATE models SET provider_id=?,model_id=?,display_name=?,is_default=?,sync_status=?,is_enabled=?,custom_alias=?,use_proxy=?,context_window=?,owner_id=?,is_public=?,price=?,authorized_users=?,supports_vision=?,supports_audio=?,supports_video=?,weight=?,channel_group=? WHERE id=?",
-            m.providerId, m.modelId, m.displayName, if (m.isDefault) 1 else 0, m.syncStatus, if (m.isEnabled) 1 else 0, m.customAlias, if (m.useProxy) 1 else 0, m.contextWindow, m.ownerId, if (m.isPublic) 1 else 0, m.price, authorized, if (m.supportsVision) 1 else 0, if (m.supportsAudio) 1 else 0, if (m.supportsVideo) 1 else 0, m.weight, m.channelGroup, m.id
+            "UPDATE models SET provider_id=?,model_id=?,display_name=?,is_default=?,sync_status=?,is_enabled=?,custom_alias=?,use_proxy=?,context_window=?,owner_id=?,is_public=?,price=?,authorized_users=?,supports_vision=?,supports_audio=?,supports_video=?,supports_tool=?,weight=?,channel_group=? WHERE id=?",
+            m.providerId, m.modelId, m.displayName, if (m.isDefault) 1 else 0, m.syncStatus, if (m.isEnabled) 1 else 0, m.customAlias, if (m.useProxy) 1 else 0, m.contextWindow, m.ownerId, if (m.isPublic) 1 else 0, m.price, authorized, if (m.supportsVision) 1 else 0, if (m.supportsAudio) 1 else 0, if (m.supportsVideo) 1 else 0, if (m.supportsTool) 1 else 0, m.weight, m.channelGroup, m.id
         )
     }
 
@@ -2739,11 +2741,14 @@ fun updateUserLogin(id: Long) {
         runCatching { stmt("ALTER TABLE models ADD COLUMN supports_audio INTEGER NOT NULL DEFAULT 0") }
         runCatching { stmt("ALTER TABLE models ADD COLUMN supports_video INTEGER NOT NULL DEFAULT 0") }
         runCatching { stmt("ALTER TABLE models ADD COLUMN weight INTEGER NOT NULL DEFAULT 50") }
+        // ★ v1.285 工具/函数调用通道：为旧库补列
+        runCatching { stmt("ALTER TABLE models ADD COLUMN supports_tool INTEGER NOT NULL DEFAULT 0") }
         // ★ v1.173 模型按用户隐藏表（启动即建，防首次访问 no such table）
         runCatching { stmt("CREATE TABLE IF NOT EXISTS model_hidden (user_id INTEGER NOT NULL, model_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, model_id))") }
     }
     fun seedUpdateLogsIfEmpty() {
  val logs = listOf(
+                                Triple("v1.285", "测速目标全生命周期 + 模型类型标记", "①新增工具通道 supportsTool：models 表加 supports_tool 列+旧库迁移，测速用 tools 探针（必调函数 get_time + tool_choice=auto）真实判定，非 2xx 判不通。②ChBit.TOOL=16，通道数=bitCount，测速排行/首页/机器人三处口径统一。③测速排行新增「类型」列（文本/图片/语音/视频/工具，绿=实测通过 红=声明不支持 灰=未测），模态列加 🛠。④测速排行行内 CRUD：测速/编辑/删除，顶部「➕添加测速目标」弹窗。⑤新增 POST /api/speedtest/targets（模型不存在自动入库再测=测速后自动添加该模型），/api/speedtest/one 支持 autoAdd。⑥speedtest_rank 工具输出带类型标记，机器人/智能体可直接答「哪些模型支持工具调用」。⑦新增 docs/测速排行与模型类型指南.md，DEV_GUIDE 同步。"),
                                 Triple("v1.276", "测速失败可见原因 + 推理模型不再误判", "①根因一：推理型模型（R1 类，如 sensenova）响应体只有 reasoning/reasoning_content 字段、没有 content，measureModel 与 parseDelta 只取 content 得到空串 → 一律判测速失败。已改为 content → reasoning_content → reasoning 逐级回退（非流式与流式同步）。②根因二：上游直接拒绝（如 OpenRouter 香港 IP 403「not available in your region」）时只显示笼统失败。新增 ModelHealth.failReason + classifyFailReason，识别地域限制/鉴权失败/余额不足/无权访问/模型不存在/限流/上游异常，写进缓存与接口。③前端三处同步展示人话原因：首页排行榜徽章、测速页状态列（含刷新后 lastFailReason）、批量/单模型测速结果与详情 title。④顺带补 /api/status healthCache 缺失的 channelCount/channelMask 字段。"),
                 Triple("v1.275", "重启不丢状态", "修复重启后测速排行显示自相矛盾（有通道图标却标未测速）：内存健康缓存为空时 lastHealthy/耗时/通道数全部回落落库历史，首页与测速页永久一致。"),
                 Triple("v1.274", "实测通道落库", "修复 speed_history 表无 channel_mask 列导致测速排行重启后丢失通道图标；新增字段+DDL+迁移+写入+读取，测速页与首页通道展示永久一致。"),

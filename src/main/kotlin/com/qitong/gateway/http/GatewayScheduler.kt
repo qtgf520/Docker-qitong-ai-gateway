@@ -63,6 +63,7 @@ object GatewayScheduler {
         const val VISION = 2
         const val AUDIO = 4
         const val VIDEO = 8
+        const val TOOL = 16   // ★ v1.285 工具/函数调用通道
     }
 
     val healthCache = mutableMapOf<String, ModelHealth>()
@@ -336,6 +337,45 @@ object GatewayScheduler {
     suspend fun probeModality(model: AiModel, provider: Provider, modality: String): Boolean = withContext(Dispatchers.IO) {
         val path = provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"
         val url = provider.resolvedBaseUrl.trimEnd('/') + path
+        // ★ v1.285 工具通道探针：声明一个必调函数，看上游是否接受 tools（不支持会 400/422）
+        if (modality == "tool") {
+            val tBody = JSONObject().apply {
+                put("model", model.modelId)
+                put("stream", false)
+                put("max_tokens", 32)
+                put("messages", org.json.JSONArray().apply {
+                    put(JSONObject().apply { put("role", "user"); put("content", "Call get_time now. Do not explain.") })
+                })
+                put("tools", org.json.JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("type", "function")
+                        put("function", JSONObject().apply {
+                            put("name", "get_time")
+                            put("description", "Get current time")
+                            put("parameters", JSONObject().apply {
+                                put("type", "object")
+                                put("properties", JSONObject().apply {
+                                    put("tz", JSONObject().apply { put("type", "string") })
+                                })
+                                put("required", org.json.JSONArray().put("tz"))
+                            })
+                        })
+                    })
+                })
+                put("tool_choice", "auto")
+            }.toString()
+            val tReq = okhttp3.Request.Builder()
+                .url(url)
+                .post(tBody.toRequestBody(JSON_TYPE))
+                .apply { if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}") }
+                .build()
+            return@withContext runCatching {
+                sharedClient.newCall(tReq).execute().use { r ->
+                    if (!r.isSuccessful) println("[Probe] tool ${provider.id}::${model.modelId} → HTTP ${r.code} （不支持函数调用）")
+                    r.isSuccessful
+                }
+            }.getOrDefault(false)
+        }
         val contentArray = when (modality) {
             "vision" -> org.json.JSONArray().apply {
                 put(JSONObject().apply { put("type", "text"); put("text", "hi") })
@@ -581,6 +621,7 @@ object GatewayScheduler {
                 if (model.supportsVision && runCatching { probeModality(model, provider, "vision") }.getOrDefault(false)) mask = mask or ChBit.VISION
                 if (model.supportsAudio && runCatching { probeModality(model, provider, "audio") }.getOrDefault(false)) mask = mask or ChBit.AUDIO
                 if (model.supportsVideo && runCatching { probeModality(model, provider, "video") }.getOrDefault(false)) mask = mask or ChBit.VIDEO
+                if (model.supportsTool && runCatching { probeModality(model, provider, "tool") }.getOrDefault(false)) mask = mask or ChBit.TOOL
                 // 通道数 = 位掩码中 1 的个数（只计真实测通的）
                 var chCount = Integer.bitCount(mask)
                 h = h.copy(isHealthy = h.isHealthy || chCount > 0, channelMask = mask)

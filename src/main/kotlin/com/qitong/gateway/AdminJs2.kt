@@ -31,7 +31,7 @@ loaders.models = function(){
      '<td>'+priceTxt+'</td><td>'+(m.isDefault?'<span class="badge green">默认</span>':'')+'</td><td style="font-size:12px">'+m.contextWindow+'</td>'+
      '<td style="font-size:11px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+auTxt+'</td>'+
      '<td class="md-health" style="min-width:90px"><span class="badge gray">未测</span></td>'+
-     '<td>'+(m.supportsVision?'<span title="支持图片理解">🖼</span> ':'')+(m.supportsAudio?'<span title="支持语音">🎤</span> ':'')+(m.supportsVideo?'<span title="支持视频">🎬</span> ':'')+enBtn+'</td>'+
+     '<td>'+(m.supportsVision?'<span title="支持图片理解">🖼</span> ':'')+(m.supportsAudio?'<span title="支持语音">🎤</span> ':'')+(m.supportsVideo?'<span title="支持视频">🎬</span> ':'')+(m.supportsTool?'<span title="支持工具/函数调用">🛠</span> ':'')+enBtn+'</td>'+
 '<td style="white-space:nowrap"><button class="btn-ghost btn-sm md-test-btn" onclick="testOneModel('+m.providerId+',\''+esc(m.modelId)+'\',\''+esc(key)+'\')">测速</button> '+
       '<button class="btn-ghost btn-sm" style="color:var(--cyan)" onclick="tryModel('+m.id+',\''+esc(m.modelId)+'\',\''+esc(m.displayName)+'\')">试用</button> '+
       '<button class="btn-ghost" onclick="editModel('+m.id+')">编辑</button> '+hideBtn+' <button class="btn-ghost" style="color:var(--red)" onclick="delModel('+m.id+')">删除</button></td></tr>';
@@ -245,7 +245,7 @@ window.mdBatch = function(action){
    else if(action === 'hide' || action === 'unhide') req = api('/api/models/hide', { method:'POST', body: { id: id, hidden: action === 'hide' } });
    else if(action === 'public') {
     var m = state.models.find(function(x){ return x.id===id; });
-    req = api('/api/models', { method:'POST', body: { id: id, providerId: m.providerId, modelId: m.modelId, displayName: m.displayName, isEnabled: m.isEnabled, isPublic: true, isDefault: m.isDefault, customAlias: m.customAlias, contextWindow: m.contextWindow, price: m.price, authorizedUsers: JSON.stringify(m.authorizedUsers||[]), supportsVision: m.supportsVision, supportsAudio: m.supportsAudio, supportsVideo: m.supportsVideo } });
+    req = api('/api/models', { method:'POST', body: { id: id, providerId: m.providerId, modelId: m.modelId, displayName: m.displayName, isEnabled: m.isEnabled, isPublic: true, isDefault: m.isDefault, customAlias: m.customAlias, contextWindow: m.contextWindow, price: m.price, authorizedUsers: JSON.stringify(m.authorizedUsers||[]), supportsVision: m.supportsVision, supportsAudio: m.supportsAudio, supportsVideo: m.supportsVideo, supportsTool: m.supportsTool } });
    }
    if(req) req.then(function(r){
     if(r.code === 0) ok++; else fail++;
@@ -296,16 +296,18 @@ window.editModel = function(id){
    '<div class="form-row"><label>单价（元/百万Token）</label><div style="display:flex;gap:6px;align-items:center"><input id="mdPrice" class="input" type="number" step="0.1" value="'+(Number(m.price)===0?0:(m.price||0))+'"><button class="btn-ghost btn-sm" type="button" onclick="$(&#39;mdPrice&#39;).value=-1;">永久免费 -1</button><button class="btn-ghost btn-sm" type="button" onclick="$(&#39;mdPrice&#39;).value=0;">按默认价 0</button><button class="btn-ghost btn-sm" type="button" onclick="$(&#39;mdPrice&#39;).value=1;">收费 1元/M</button></div><small style="color:var(--muted)">-1=永久免费（不扣余额、不套计费规则）；0=自动按内置价格表；正数=独立收费</small></div>',
    auRow,
    '<div class="form-row"><label><input type="checkbox" id="mdEnabled"'+(m.isEnabled!==false?' checked':'')+'>启用</label> <label style="margin-left:12px"><input type="checkbox" id="mdPublic"'+(m.isPublic?' checked':'')+'>公用（所有用户可见可用）</label> <label style="margin-left:12px"><input type="checkbox" id="mdDefault"'+(m.isDefault?' checked':'')+'>默认</label></div>'+
-   '<div class="form-row"><label style="font-size:12px;color:var(--muted)">多模态能力（影响自动切换：多模态请求优先选支持该能力的模型）</label><div>'+
+   '<div class="form-row"><label style="font-size:12px;color:var(--muted)">能力声明（影响自动切换与测速类型标记：图片/语音/视频/工具）</label><div>'+
    '<label style="margin-right:12px"><input type="checkbox" id="mdVision"'+(m.supportsVision?' checked':'')+'> 🖼 图片理解</label>'+
    '<label style="margin-right:12px"><input type="checkbox" id="mdAudio"'+(m.supportsAudio?' checked':'')+'> 🎤 语音</label>'+
-   '<label><input type="checkbox" id="mdVideo"'+(m.supportsVideo?' checked':'')+'> 🎬 视频</label></div></div>'
+   '<label style="margin-right:12px"><input type="checkbox" id="mdVideo"'+(m.supportsVideo?' checked':'')+'> 🎬 视频</label>'+
+   '<label><input type="checkbox" id="mdTool"'+(m.supportsTool?' checked':'')+'> 🛠 工具（函数调用）</label></div></div>'
   ].join('');
   openModal(id ? '编辑模型' : '添加模型', html, function(){
    var body = { id:id||0, providerId:parseInt($('mdProv').value)||0, modelId:$('mdId').value.trim(), displayName:$('mdName').value.trim()||$('mdId').value.trim(), customAlias:$('mdAlias').value.trim(), contextWindow:parseInt($('mdCtx').value)||4096, price:parseFloat($('mdPrice').value)||0, isEnabled:$('mdEnabled').checked, isPublic:$('mdPublic').checked, isDefault:$('mdDefault').checked, authorizedUsers: JSON.stringify(Array.from($('mdAu')?$('mdAu').selectedOptions:[]).map(function(o){ return parseInt(o.value); })),
     supportsVision: $('mdVision') ? $('mdVision').checked : false,
     supportsAudio: $('mdAudio') ? $('mdAudio').checked : false,
-    supportsVideo: $('mdVideo') ? $('mdVideo').checked : false };
+    supportsVideo: $('mdVideo') ? $('mdVideo').checked : false,
+    supportsTool: $('mdTool') ? $('mdTool').checked : false };
    if(!body.modelId){ toast('请填写模型ID', false); return; }
    api('/api/models', { method:'POST', body: body }).then(function(r){
     if(r.code === 0){ toast('保存成功', true); closeModal(); loaders.models(); } else toast(r.msg, false);
@@ -337,6 +339,7 @@ loaders.speedtest = function(){
     '<button class="btn" id="stRunBtn" onclick="runSpeedTest()">▶ 开始批量测速</button>' +
     '<button class="btn-ghost danger" id="stStopBtn" onclick="stopSpeedTest()" style="display:none">⏹ 停止测速</button>' +
     '<button class="btn" style="color:#fff;background:var(--green)" onclick="restoreUsableModels()" title="全量测速，测速通过的自动启用（修复误杀）">♻️ 一键恢复可用模型</button>' +
+    '<button class="btn" style="color:#fff;background:var(--cyan)" onclick="stAddTarget()" title="库里没有的模型填进来会自动入库并测速">➕ 添加测速目标</button>' +
     '<button class="btn-ghost" onclick="loadSpeedModels()">刷新列表</button>' +
     '<label style="color:var(--muted);font-size:13px;display:inline-flex;align-items:center;gap:4px;margin-left:6px"><input type="checkbox" id="stAutoClose" '+(autoClose?'checked':'')+' onchange="localStorage.setItem(\'stAutoClose\', this.checked?\'1\':\'0\')">失败自动停用</label>' +
     '<label style="color:var(--muted);font-size:13px;display:inline-flex;align-items:center;gap:4px;margin-left:6px"><input type="checkbox" id="stAutoEnable" '+(autoEnable?'checked':'')+' onchange="localStorage.setItem(\'stAutoEnable\', this.checked?\'1\':\'0\')">可用自动启用</label>' +
@@ -463,6 +466,9 @@ function loadSpeedModels(quiet){
                      : ((mk&4) ? '<span class="badge green" title="语音通道：实测通过">🎤</span>' : '<span class="badge red" title="语音通道：实测不通（声明支持但上游不接受）">🎤</span>');
       var modVideo = !m.supportsVideo ? '<span style="color:var(--muted)" title="该模型未声明视频能力">—</span>'
                      : ((mk&8) ? '<span class="badge green" title="视频通道：实测通过">🎬</span>' : '<span class="badge red" title="视频通道：实测不通（声明支持但上游不接受）">🎬</span>');
+      // ★ v1.285 工具通道（16）
+      var modTool = !m.supportsTool ? '<span style="color:var(--muted)" title="该模型未声明工具能力">—</span>'
+                     : ((mk&16) ? '<span class="badge green" title="工具通道：实测通过">🛠</span>' : '<span class="badge red" title="工具通道：实测不通（声明支持但上游不接受 tools）">🛠</span>');
       // ★ v1.270 通道数只认「真实测速通过」的结果（不再按能力声明虚算，避免测速失败还显示 N通道）
       var cc = (last && m.lastHealthy) ? (m.lastChannelCount||1) : 0;
       var modSummary = cc>0
@@ -476,7 +482,17 @@ function loadSpeedModels(quiet){
       if(!last) stateCell = '<span class="badge gray">未测速</span>';
       else if(usable) stateCell = '<span class="badge green">✅ 可用·'+cc+'通道</span>';
       else stateCell = '<span class="badge red" title="'+esc(m.lastFailReason||'全通道不可用')+'">❌ '+(m.lastFailReason?esc(m.lastFailReason):'测速失败')+'</span>';
-      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td class="st-rank">'+rankCell+'</td><td>'+esc(m.displayName||m.modelId)+(m.customAlias?' <span class="badge cyan" title="对外别名">'+esc(m.customAlias)+'</span>':'')+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+' '+modSummary+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td></tr>';
+      // ★ v1.285 类型标记（文本/图片/语音/视频/工具）：绿=实测通过，红=声明但实测不通，灰=未测
+      var typeCell = '<span class="badge '+(mk&1?'green':(last?'red':'gray'))+'" style="margin-right:3px">文本</span>'+
+        (m.supportsVision ? '<span class="badge '+((mk&2)?'green':'red')+'" style="margin-right:3px">图片</span>' : '')+
+        (m.supportsAudio ? '<span class="badge '+((mk&4)?'green':'red')+'" style="margin-right:3px">语音</span>' : '')+
+        (m.supportsVideo ? '<span class="badge '+((mk&8)?'green':'red')+'" style="margin-right:3px">视频</span>' : '')+
+        (m.supportsTool ? '<span class="badge '+((mk&16)?'green':'red')+'" style="margin-right:3px">工具</span>' : '');
+      // ★ v1.285 行内 CRUD：测速 / 编辑 / 删除
+      var actCell = '<button class="btn-ghost btn-sm" onclick="stTestOne('+m.providerId+',&#39;'+esc(m.modelId)+'&#39;)">测速</button>'+
+        '<button class="btn-ghost btn-sm" onclick="stEditTarget('+m.id+')" title="修改显示名/能力/单价">✏️</button>'+
+        '<button class="btn-ghost btn-sm" style="color:var(--red)" onclick="stDelTarget('+m.id+',&#39;'+esc(m.modelId)+'&#39;)" title="从模型库删除">🗑</button>';
+      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td class="st-rank">'+rankCell+'</td><td>'+esc(m.displayName||m.modelId)+(m.customAlias?' <span class="badge cyan" title="对外别名">'+esc(m.customAlias)+'</span>':'')+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+modTool+' '+modSummary+'</td><td style="white-space:nowrap">'+typeCell+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td><td style="white-space:nowrap">'+actCell+'</td></tr>';
     }).join('');
     // ★ v1.277 统计条（替代原来那句空 colspan，让人一眼知道这一屏是什么）
     var statHtml = '<div style="display:flex;flex-wrap:wrap;gap:14px;padding:6px 2px 10px;font-size:13px;color:var(--muted)">' +
@@ -490,8 +506,8 @@ function loadSpeedModels(quiet){
     var emptyMsg = scope === 'ranked'
       ? '暂无测速成绩。点「▶ 开始批量测速」跑一次，或切到「📋 全部模型」查看/启用模型'
       : '暂无模型，请先在模型页启用或添加';
-    $('stCard').innerHTML = statHtml + '<div class="table-wrap"><table><thead><tr><th>#</th><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th></tr></thead><tbody>' +
-      (rows || '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px">' + emptyMsg + '</td></tr>') +
+    $('stCard').innerHTML = statHtml + '<div class="table-wrap"><table><thead><tr><th>#</th><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>类型</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>操作</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:24px">' + emptyMsg + '</td></tr>') +
       '</tbody></table></div>';
   });
 }
@@ -502,6 +518,53 @@ window.speedToggleModel = function(id, curEnabled){
   api('/api/models/toggle', { method:'POST', body:{ id:id, enabled:target } }).then(function(r){
     if(r.code === 0){ toast(target?'已启用':'已停用', true); loadSpeedModels(); }
     else toast(r.msg||'操作失败', false);
+  });
+};
+// ★ v1.285 测速目标 CRUD：添加（不存在自动入库）/ 修改 / 删除 / 单条测速
+window.stAddTarget = function(){
+  api('/api/providers').then(function(r){
+    var provs = (r && r.data) || [];
+    var opts = provs.map(function(p){ return '<option value="'+p.id+'">'+esc(p.name)+'（P'+p.id+'）</option>'; }).join('');
+    var html = [
+      '<div class="form-row"><label>服务商 *</label><select id="stProv" class="input">'+(opts||'<option value="0">请先添加服务商</option>')+'</select></div>',
+      '<div class="form-row"><label>模型ID *</label><input id="stModelId" class="input" placeholder="如 deepseek-chat"></div>',
+      '<div class="form-row"><label>显示名</label><input id="stModelName" class="input" placeholder="留空=模型ID"></div>',
+      '<div class="form-row"><label style="font-size:12px;color:var(--muted)">类型标记（勾了测速会真实探针该通道）</label><div>'+
+        '<label style="margin-right:12px"><input type="checkbox" id="stTVision"> 🖼 图片</label>'+
+        '<label style="margin-right:12px"><input type="checkbox" id="stTAudio"> 🎤 语音</label>'+
+        '<label style="margin-right:12px"><input type="checkbox" id="stTVideo"> 🎬 视频</label>'+
+        '<label><input type="checkbox" id="stTTool"> 🛠 工具</label></div></div>',
+      '<div class="form-row"><label><input type="checkbox" id="stTAutoTest" checked> 添加后立即测速（模型不存在会自动入库）</label></div>'
+    ].join('');
+    openModal('➕ 添加测速目标', html, function(){
+      var body = {
+        providerId: parseInt($('stProv').value)||0,
+        modelId: ($('stModelId').value||'').trim(),
+        displayName: ($('stModelName').value||'').trim(),
+        supportsVision: $('stTVision').checked, supportsAudio: $('stTAudio').checked,
+        supportsVideo: $('stTVideo').checked, supportsTool: $('stTTool').checked,
+        autoTest: $('stTAutoTest').checked
+      };
+      if(!body.modelId){ toast('请填写模型ID', false); return; }
+      api('/api/speedtest/targets', { method:'POST', body: body }).then(function(rr){
+        if(rr.code === 0){ toast(rr.msg||'已添加', true); closeModal(); loadSpeedModels(); }
+        else toast(rr.msg||'添加失败', false);
+      });
+    });
+  });
+};
+window.stEditTarget = function(id){ editModel(id); };
+window.stDelTarget = function(id, name){
+  if(!confirm('确定从模型库删除 '+(name||'该模型')+' ？删除后不再出现在测速排行')) return;
+  api('/api/models/'+id, { method:'DELETE' }).then(function(r){
+    if(r.code === 0){ toast('已删除', true); loadSpeedModels(); } else toast(r.msg||'删除失败', false);
+  });
+};
+window.stTestOne = function(providerId, modelId){
+  toast('正在测速 '+modelId+' …', true);
+  api('/api/speedtest/one', { method:'POST', body:{ providerId: providerId, modelId: modelId, autoAdd: true } }).then(function(r){
+    if(r.code === 0 && r.data){ toast(r.data.msg||'测速完成', r.data.isHealthy === true); loadSpeedModels(); }
+    else toast(r.msg||'测速失败', false);
   });
 };
 // 渲染进度条 + 轮询后台任务结果
