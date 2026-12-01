@@ -224,6 +224,14 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.287
+**QQ 机器人修复 + 测速排行优化 + 强制池防死锁**
+- 🐛 **QQ 机器人 ignoreSelf 修正**：改用 `bot.botOpenid` 比较（原 v1.218 误用 `bot.appid`，AppID 与 openid 语义不同永远不相等 → @机器人不回复）
+- 🎨 **测速排行通道显示不隐藏**：全部按实测结果展示（绿=通/红=不通/灰=未测），不再因 `!supportsVision` 等声明隐藏
+- 🗑 **测速排行删除「类型」列**：与模态通道列信息重复，精简列宽
+- ⚡ **AdminApi.speedTestOneModel 全通道测速**：不再依赖 `model.supportsVision/Audio/Video/Tool` 声明，全部 5 通道都测
+- 🔒 **GatewayProxy.buildAttemptModels 强制池重试上限 10 次**：超出后跳出强制池，追加测速排行兜底，避免强制池内模型全挂时无限循环卡死
+
 ### v1.286
 **断链监控归因：agent_runs 落库 end_reason + 真断链率口径修正**
 - **根因定位**：v2 引擎灰度后 `agent_runs` 断链率虚高 87.5%，实为统计口径问题——正常闲聊无工具（COMPLETED 路径）被误计入断链，与 `qq_logs` 交叉验证 8 条样本全部是正常闲聊回复（`type=ai` 自然对话），非模型调用失败。
