@@ -448,9 +448,10 @@ object QqBotManager {
 
     private fun handleGroup(bot: QqBot, msg: QqGroupMessage) {
         val isNewGroup = db.getQqGroupConfig(msg.groupOpenid) == null
-        // ★ v1.218 唤醒设置：忽略自己发送的消息（ignoreSelf）
+        // ★ v1.287 修复 ignoreSelf：改用 bot.botOpenid 比较（原 v1.218 误用 bot.appid，AppID 与 openid 语义不同永远不相等）
         val ps0 = db.getPlatformSettings("qq")
-        if ((ps0["ignoreSelf"] as? Boolean) == true && msg.memberOpenid.isNotBlank() && msg.memberOpenid == bot.appid) return
+        val selfOpenid = bot.botOpenid.ifBlank { bot.appid } // 兜底：若 botOpenid 未持久化则退化为 appid（保守）
+        if ((ps0["ignoreSelf"] as? Boolean) == true && msg.memberOpenid.isNotBlank() && msg.memberOpenid == selfOpenid) return
         db.touchQqGroup(msg.groupOpenid, bot.appid)
         // ★ 群隔离：用户按群登记（群内成员独立管理，私聊另算）
         db.touchQqUser(msg.memberOpenid, msg.groupOpenid, stripAt(msg.content).trim().take(20))

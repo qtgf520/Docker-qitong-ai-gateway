@@ -296,9 +296,18 @@ class GatewayProxy(private val database: Database) {
         if (isQtaiSj) {
             // ★ v1.262 池内模型必须全是已启用的（forcedModels 已按 available=isEnabled 过滤）；
             //   若池内全都停用导致空 → 自动回退"全部已启用模型按测速排行"，绝不返回空池导致全失败
+            // ★ v1.287 强制池重试上限 10 次：超出后跳出强制池，追加测速排行兜底
+            //   避免强制池内模型全部挂掉时无限循环卡死用户；对齐綦桐语义「强制列表重试超过10次
+            //   从第一个到最后一个，超过10次可以跳出强制去找测速排行里面的」
             if (forcedModels.isNotEmpty()) {
-                println("[Gateway] qtai-sj 走强制池 ${forcedModels.size} 个: ${forcedModels.joinToString(",") { "${it.providerId}::${it.modelId}" }}")
-                return forcedModels
+                val pool = forcedModels.take(10) // ★ v1.287 最多循环 10 次
+                val poolKeys = pool.map { it.providerId to it.modelId }.toSet()
+                val fallback = available
+                    .filter { m -> (m.providerId to m.modelId) !in poolKeys }
+                    .let { GatewayScheduler.getSortedModels(it) }
+                val combined = (pool + fallback).distinctBy { it.providerId to it.modelId }
+                println("[Gateway] qtai-sj 走强制池 ${pool.size} 个（上限10）+ 测速排行兜底 ${fallback.size} 个")
+                return combined
             }
             // 池空/池内全停用：当前解析模型置首 + 测速排行兜底
             val primary = available.firstOrNull { m -> m.modelId == modelId && (providerId == null || m.providerId == providerId) }

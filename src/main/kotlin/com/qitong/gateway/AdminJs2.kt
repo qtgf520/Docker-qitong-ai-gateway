@@ -456,19 +456,14 @@ function loadSpeedModels(quiet){
       } else {
         lastSt = '<span class="badge gray">未测过</span>';
       }
-      // ★ v1.262 模态标记；★v1.273 改为「按实测结果打勾」：只有真实测通的通道才亮，未测/未通显示暗灰
-      //   mask 位：1=文本 2=图片 4=语音 8=视频（后端 healthCache.channelMask）
+      // ★ v1.287 通道显示不隐藏：全部按实测结果（绿=通/红=不通/灰=未测），不再因 !supportsVision 等显示 —
+      //   mask 位：1=文本 2=图片 4=语音 8=视频 16=工具（后端 healthCache.channelMask）
       var mk = (last && m.lastHealthy) ? (m.lastChannelMask||0) : 0;
       var modText  = (mk&1) ? '<span class="badge green" title="文本通道：实测通过">📝</span>' : (last ? '<span class="badge red" title="文本通道：实测失败">📝</span>' : '<span style="color:var(--muted)" title="文本通道：未测">📝</span>');
-      var modImg   = !m.supportsVision ? '<span style="color:var(--muted)" title="该模型未声明图片能力">—</span>'
-                     : ((mk&2) ? '<span class="badge green" title="图片通道：实测通过">🖼</span>' : '<span class="badge red" title="图片通道：实测不通（声明支持但上游不接受）">🖼</span>');
-      var modAudio = !m.supportsAudio ? '<span style="color:var(--muted)" title="该模型未声明语音能力">—</span>'
-                     : ((mk&4) ? '<span class="badge green" title="语音通道：实测通过">🎤</span>' : '<span class="badge red" title="语音通道：实测不通（声明支持但上游不接受）">🎤</span>');
-      var modVideo = !m.supportsVideo ? '<span style="color:var(--muted)" title="该模型未声明视频能力">—</span>'
-                     : ((mk&8) ? '<span class="badge green" title="视频通道：实测通过">🎬</span>' : '<span class="badge red" title="视频通道：实测不通（声明支持但上游不接受）">🎬</span>');
-      // ★ v1.285 工具通道（16）
-      var modTool = !m.supportsTool ? '<span style="color:var(--muted)" title="该模型未声明工具能力">—</span>'
-                     : ((mk&16) ? '<span class="badge green" title="工具通道：实测通过">🛠</span>' : '<span class="badge red" title="工具通道：实测不通（声明支持但上游不接受 tools）">🛠</span>');
+      var modImg   = (mk&2) ? '<span class="badge green" title="图片通道：实测通过">🖼</span>' : (last ? '<span class="badge red" title="图片通道：实测不通">🖼</span>' : '<span style="color:var(--muted)" title="图片通道：未测">🖼</span>');
+      var modAudio = (mk&4) ? '<span class="badge green" title="语音通道：实测通过">🎤</span>' : (last ? '<span class="badge red" title="语音通道：实测不通">🎤</span>' : '<span style="color:var(--muted)" title="语音通道：未测">🎤</span>');
+      var modVideo = (mk&8) ? '<span class="badge green" title="视频通道：实测通过">🎬</span>' : (last ? '<span class="badge red" title="视频通道：实测不通">🎬</span>' : '<span style="color:var(--muted)" title="视频通道：未测">🎬</span>');
+      var modTool  = (mk&16) ? '<span class="badge green" title="工具通道：实测通过">🛠</span>' : (last ? '<span class="badge red" title="工具通道：实测不通">🛠</span>' : '<span style="color:var(--muted)" title="工具通道：未测">🛠</span>');
       // ★ v1.270 通道数只认「真实测速通过」的结果（不再按能力声明虚算，避免测速失败还显示 N通道）
       var cc = (last && m.lastHealthy) ? (m.lastChannelCount||1) : 0;
       var modSummary = cc>0
@@ -482,17 +477,12 @@ function loadSpeedModels(quiet){
       if(!last) stateCell = '<span class="badge gray">未测速</span>';
       else if(usable) stateCell = '<span class="badge green">✅ 可用·'+cc+'通道</span>';
       else stateCell = '<span class="badge red" title="'+esc(m.lastFailReason||'全通道不可用')+'">❌ '+(m.lastFailReason?esc(m.lastFailReason):'测速失败')+'</span>';
-      // ★ v1.285 类型标记（文本/图片/语音/视频/工具）：绿=实测通过，红=声明但实测不通，灰=未测
-      var typeCell = '<span class="badge '+(mk&1?'green':(last?'red':'gray'))+'" style="margin-right:3px">文本</span>'+
-        (m.supportsVision ? '<span class="badge '+((mk&2)?'green':'red')+'" style="margin-right:3px">图片</span>' : '')+
-        (m.supportsAudio ? '<span class="badge '+((mk&4)?'green':'red')+'" style="margin-right:3px">语音</span>' : '')+
-        (m.supportsVideo ? '<span class="badge '+((mk&8)?'green':'red')+'" style="margin-right:3px">视频</span>' : '')+
-        (m.supportsTool ? '<span class="badge '+((mk&16)?'green':'red')+'" style="margin-right:3px">工具</span>' : '');
+      // ★ v1.287 删除「类型」列（与模态通道列信息重复，用户反馈多出来的）
       // ★ v1.285 行内 CRUD：测速 / 编辑 / 删除
       var actCell = '<button class="btn-ghost btn-sm" onclick="stTestOne('+m.providerId+',&#39;'+esc(m.modelId)+'&#39;)">测速</button>'+
         '<button class="btn-ghost btn-sm" onclick="stEditTarget('+m.id+')" title="修改显示名/能力/单价">✏️</button>'+
         '<button class="btn-ghost btn-sm" style="color:var(--red)" onclick="stDelTarget('+m.id+',&#39;'+esc(m.modelId)+'&#39;)" title="从模型库删除">🗑</button>';
-      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td class="st-rank">'+rankCell+'</td><td>'+esc(m.displayName||m.modelId)+(m.customAlias?' <span class="badge cyan" title="对外别名">'+esc(m.customAlias)+'</span>':'')+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+modTool+' '+modSummary+'</td><td style="white-space:nowrap">'+typeCell+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td><td style="white-space:nowrap">'+actCell+'</td></tr>';
+      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td class="st-rank">'+rankCell+'</td><td>'+esc(m.displayName||m.modelId)+(m.customAlias?' <span class="badge cyan" title="对外别名">'+esc(m.customAlias)+'</span>':'')+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+modTool+' '+modSummary+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td><td style="white-space:nowrap">'+actCell+'</td></tr>';
     }).join('');
     // ★ v1.277 统计条（替代原来那句空 colspan，让人一眼知道这一屏是什么）
     var statHtml = '<div style="display:flex;flex-wrap:wrap;gap:14px;padding:6px 2px 10px;font-size:13px;color:var(--muted)">' +
@@ -506,7 +496,7 @@ function loadSpeedModels(quiet){
     var emptyMsg = scope === 'ranked'
       ? '暂无测速成绩。点「▶ 开始批量测速」跑一次，或切到「📋 全部模型」查看/启用模型'
       : '暂无模型，请先在模型页启用或添加';
-    $('stCard').innerHTML = statHtml + '<div class="table-wrap"><table><thead><tr><th>#</th><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>类型</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>操作</th></tr></thead><tbody>' +
+    $('stCard').innerHTML = statHtml + '<div class="table-wrap"><table><thead><tr><th>#</th><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>操作</th></tr></thead><tbody>' +
       (rows || '<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:24px">' + emptyMsg + '</td></tr>') +
       '</tbody></table></div>';
   });

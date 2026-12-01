@@ -532,25 +532,17 @@ private fun providerToMap(p: Provider) = mapOf(
                 if (attempt < 2) kotlinx.coroutines.delay(400)
             }
             channelResults["text"] = textHealth.isHealthy
-            // ★ 多模态通道补测（仅当模型声明支持时）：用最小图片/音频/视频探针验证通道是否真通
-            //   ★ v1.273 文本通了也照测，保证测速页/首页能显示真实测通的模态图标
-            if (model.supportsVision) {
-                visionOk = runCatching { GatewayScheduler.probeModality(model, provider, "vision") }.getOrDefault(false)
-                channelResults["vision"] = visionOk
-            }
-            if (model.supportsAudio) {
-                audioOk = runCatching { GatewayScheduler.probeModality(model, provider, "audio") }.getOrDefault(false)
-                channelResults["audio"] = audioOk
-            }
-            if (model.supportsVideo) {
-                videoOk = runCatching { GatewayScheduler.probeModality(model, provider, "video") }.getOrDefault(false)
-                channelResults["video"] = videoOk
-            }
-            // ★ v1.285 工具通道（声明支持才测，避免无谓请求）
-            if (model.supportsTool) {
-                toolOk = runCatching { GatewayScheduler.probeModality(model, provider, "tool") }.getOrDefault(false)
-                channelResults["tool"] = toolOk
-            }
+            // ★ v1.287 全通道测速（用户要求：单个模型通道要全部测，不只文本）：
+            //   不再依赖 model.supportsVision/Audio/Video/Tool 声明，全部 5 通道都测；
+            //   探针失败=该通道不通（红），成功=通（绿），未测=灰（last=false 时）。
+            visionOk = runCatching { GatewayScheduler.probeModality(model, provider, "vision") }.getOrDefault(false)
+            channelResults["vision"] = visionOk
+            audioOk = runCatching { GatewayScheduler.probeModality(model, provider, "audio") }.getOrDefault(false)
+            channelResults["audio"] = audioOk
+            videoOk = runCatching { GatewayScheduler.probeModality(model, provider, "video") }.getOrDefault(false)
+            channelResults["video"] = videoOk
+            toolOk = runCatching { GatewayScheduler.probeModality(model, provider, "tool") }.getOrDefault(false)
+            channelResults["tool"] = toolOk
         }
         // ★ v1.270 通道汇总修正：通道数 = 真实通过的通道个数（文本失败不再硬算 1 通道）
         //   文本通道也算一个通道；任一通道通 = 模型可用
