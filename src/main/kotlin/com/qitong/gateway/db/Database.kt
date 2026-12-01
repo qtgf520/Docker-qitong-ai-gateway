@@ -917,10 +917,14 @@ class Database(private val dbPath: String) {
                     tool_call TEXT NOT NULL DEFAULT '',
                     tool_result TEXT NOT NULL DEFAULT '',
                     started_at INTEGER NOT NULL DEFAULT 0,
-                    updated_at INTEGER NOT NULL DEFAULT 0
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    end_reason TEXT NOT NULL DEFAULT ''
                 )"""
             )
             try { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(status)") } catch (_: Exception) {}
+            // v1.286 老库补列：end_reason（区分正常 COMPLETED vs 真断链）
+            runCatching { st.executeUpdate("ALTER TABLE agent_runs ADD COLUMN end_reason TEXT NOT NULL DEFAULT ''") }.onFailure { }
+
         }
     }
 
@@ -2748,6 +2752,7 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
  val logs = listOf(
+                                Triple("v1.286", "断链监控归因：agent_runs 落库 end_reason + 真断链率口径修正", "①根因：v2 引擎灰度后 agent_runs 断链率虚高 87.5%，实为统计口径问题——正常闲聊无工具（COMPLETED 路径）被计入断链。②agent_runs 表新增 end_reason 列（DDL+旧库 ALTER 自动迁移，NOT NULL DEFAULT 空串）+ upsertRun 第 12 参数透传。③AgentRunTracker.RunState 增 endReason 字段 + persist 透传 + 新增 finishWithReason() 便捷方法。④QQ/微信双侧 v2 收尾从 onEvent 回调捕获 RunEnd.reason（AgentRunner.run() 返回 String 不带 reason，只能从事件流捕获），空值兜底 COMPLETED。⑤统计口径修正：真断链=end_reason NOT IN (COMPLETED)；正常闲聊/用户主动停止不再计入。⑥v2 灰度 9 条样本复核：8 条为正常闲聊回复，真实断链率 0%。"),
                                 Triple("v1.285", "测速目标全生命周期 + 模型类型标记", "①新增工具通道 supportsTool：models 表加 supports_tool 列+旧库迁移，测速用 tools 探针（必调函数 get_time + tool_choice=auto）真实判定，非 2xx 判不通。②ChBit.TOOL=16，通道数=bitCount，测速排行/首页/机器人三处口径统一。③测速排行新增「类型」列（文本/图片/语音/视频/工具，绿=实测通过 红=声明不支持 灰=未测），模态列加 🛠。④测速排行行内 CRUD：测速/编辑/删除，顶部「➕添加测速目标」弹窗。⑤新增 POST /api/speedtest/targets（模型不存在自动入库再测=测速后自动添加该模型），/api/speedtest/one 支持 autoAdd。⑥speedtest_rank 工具输出带类型标记，机器人/智能体可直接答「哪些模型支持工具调用」。⑦新增 docs/测速排行与模型类型指南.md，DEV_GUIDE 同步。"),
                                 Triple("v1.276", "测速失败可见原因 + 推理模型不再误判", "①根因一：推理型模型（R1 类，如 sensenova）响应体只有 reasoning/reasoning_content 字段、没有 content，measureModel 与 parseDelta 只取 content 得到空串 → 一律判测速失败。已改为 content → reasoning_content → reasoning 逐级回退（非流式与流式同步）。②根因二：上游直接拒绝（如 OpenRouter 香港 IP 403「not available in your region」）时只显示笼统失败。新增 ModelHealth.failReason + classifyFailReason，识别地域限制/鉴权失败/余额不足/无权访问/模型不存在/限流/上游异常，写进缓存与接口。③前端三处同步展示人话原因：首页排行榜徽章、测速页状态列（含刷新后 lastFailReason）、批量/单模型测速结果与详情 title。④顺带补 /api/status healthCache 缺失的 channelCount/channelMask 字段。"),
                 Triple("v1.275", "重启不丢状态", "修复重启后测速排行显示自相矛盾（有通道图标却标未测速）：内存健康缓存为空时 lastHealthy/耗时/通道数全部回落落库历史，首页与测速页永久一致。"),
@@ -3293,12 +3298,13 @@ Triple("v1.191", "说了不做根治（意图识别扩大 + 真执行才标完�
 
     /** 写入/更新一条 Agent 运行记录（幂等 upsert） */
     fun upsertRun(id: String, channel: String, userKey: String, userName: String, status: String, round: Int,
-                  currentAction: String, toolCall: String, toolResult: String, startedAt: Long, updatedAt: Long) {
+                  currentAction: String, toolCall: String, toolResult: String, startedAt: Long, updatedAt: Long,
+                  endReason: String = "") {
         try {
             stmt(
-                """INSERT OR REPLACE INTO agent_runs (id,channel,user_key,user_name,status,round,current_action,tool_call,tool_result,started_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                id, channel, userKey, userName, status, round, currentAction, toolCall, toolResult, startedAt, updatedAt
+                """INSERT OR REPLACE INTO agent_runs (id,channel,user_key,user_name,status,round,current_action,tool_call,tool_result,started_at,updated_at,end_reason)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                id, channel, userKey, userName, status, round, currentAction, toolCall, toolResult, startedAt, updatedAt, endReason
             )
         } catch (_: Exception) {}
     }

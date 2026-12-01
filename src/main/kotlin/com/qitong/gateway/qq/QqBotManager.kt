@@ -2900,6 +2900,7 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
         }
 
         // ---- 能力槽 3：事件推送（AgentEvent → QQ 实际消息） ----
+        var capturedEndReason = ""
         val onEvent: (com.qitong.gateway.agent.AgentEvent) -> Unit = { ev ->
             when (ev) {
                 is com.qitong.gateway.agent.AgentEvent.HumanLine -> {
@@ -2930,6 +2931,9 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
                     com.qitong.gateway.http.AgentRunTracker.modelReply(agentRunId, ev.content)
                 is com.qitong.gateway.agent.AgentEvent.Warning ->
                     System.err.println("[QQBot-v2] ${ev.message}")
+                is com.qitong.gateway.agent.AgentEvent.RunEnd -> {
+                    capturedEndReason = ev.reason.name
+                }
                 is com.qitong.gateway.agent.AgentEvent.Error ->
                     System.err.println("[QQBot-v2] ${ev.message} ${ev.cause}")
                 else -> Unit
@@ -2966,8 +2970,10 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
             com.qitong.gateway.http.AgentRunTracker.update(agentRunId, action = "承诺兜底：派子 Agent 真执行")
             content = promiseFallback(userText, userOpenid, groupOpenid, effUserId, "qq", smartSend)
         }
-        com.qitong.gateway.http.AgentRunTracker.finish(
-            agentRunId, "done", if (executedCalls) "✅ 任务完成" else "⏹ 已结束（本轮未执行真实工具）"
+        com.qitong.gateway.http.AgentRunTracker.finishWithReason(
+            agentRunId, "done",
+            if (executedCalls) "✅ 任务完成" else "⏹ 已结束（本轮未执行真实工具）",
+            capturedEndReason.ifBlank { "COMPLETED" }
         )
         // 记忆沉淀（与 v1 同一套场景隔离规则）
         if (userText.length >= 4) {

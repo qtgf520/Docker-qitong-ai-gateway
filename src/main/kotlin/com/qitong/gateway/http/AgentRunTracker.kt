@@ -24,7 +24,8 @@ object AgentRunTracker {
         var currentAction: String = "思考中…", // 当前动作描述
         var toolCall: String = "",             // 正在调用的工具
         var toolResult: String = "",           // 最近工具结果摘要
-        var messagePreview: String = ""        // 用户消息摘要
+        var messagePreview: String = "",        // 用户消息摘要
+        var endReason: String = ""             // v1.286 结束原因（AgentEndReason 枚举名，区分正常 COMPLETED vs 真断链）
     )
 
     private val runs = ConcurrentHashMap<String, RunState>()
@@ -55,7 +56,7 @@ object AgentRunTracker {
             try {
                 d.upsertRun(
                     r.id, r.channel, r.userKey, r.userName, r.status, r.round,
-                    r.currentAction, r.toolCall, r.toolResult, r.startedAt, r.updatedAt
+                    r.currentAction, r.toolCall, r.toolResult, r.startedAt, r.updatedAt, r.endReason
                 )
             } catch (e: Exception) {
                 println("[AgentRunTracker] 持久化失败(忽略): ${e.message}")
@@ -125,6 +126,16 @@ object AgentRunTracker {
         if (action.isNotBlank()) r.currentAction = action
         r.updatedAt = System.currentTimeMillis()
         persist(r) // ★ v1.232 P0-B
+    }
+
+    /** v1.286 收尾并记录结束原因（AgentEndReason 枚举名，区分正常 COMPLETED vs 真断链） */
+    fun finishWithReason(id: String, status: String = "done", action: String = "", reason: String = "") {
+        val r = runs[id] ?: return
+        r.status = status
+        if (action.isNotBlank()) r.currentAction = action
+        if (reason.isNotBlank()) r.endReason = reason
+        r.updatedAt = System.currentTimeMillis()
+        persist(r)
     }
 
     /** 当前运行列表（按用户隔离；userId=0 管理看全部；★v1.232 P0-B includeInterrupted=true 时合并库里 interrupted 历史） */

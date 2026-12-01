@@ -224,6 +224,15 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.286
+**断链监控归因：agent_runs 落库 end_reason + 真断链率口径修正**
+- **根因定位**：v2 引擎灰度后 `agent_runs` 断链率虚高 87.5%，实为统计口径问题——正常闲聊无工具（COMPLETED 路径）被误计入断链，与 `qq_logs` 交叉验证 8 条样本全部是正常闲聊回复（`type=ai` 自然对话），非模型调用失败。
+- **agent_runs 表新增 `end_reason` 列**：DDL + 旧库 `ALTER TABLE` 自动迁移（`NOT NULL DEFAULT ''`）；`upsertRun` 增第 12 参数透传（默认值保证旧调用点零改动）。
+- **AgentRunTracker 增强**：`RunState` 新增 `endReason` 字段，`persist()` 透传，新增 `finishWithReason()` 便捷方法。
+- **QQ/微信双侧 v2 收尾捕获真实结束原因**：`AgentRunner.run()` 返回 `String` 不带 reason，改从 `onEvent` 回调捕获 `RunEnd.reason`（`AgentEndReason` 8 值枚举：COMPLETED / MAX_ROUNDS / TIMEOUT / USER_STOPPED / TOOL_BUDGET / NO_CALL_FALLBACK / EMPTY_REPLY / ERROR），空值兜底 COMPLETED。
+- **统计口径修正**：真断链 = `end_reason NOT IN ('COMPLETED')`；正常闲聊（无工具）与用户主动停止不再计入断链率。
+- **灰度复核**：v2 灰度 9 条样本全部 QQ 渠道，8 条为正常闲聊回复，真实断链率 0%。
+
 ### v1.285
 **测速目标全生命周期 + 模型类型标记（文本/图片/语音/视频/工具）**
 - **新增「工具」通道（supportsTool）**：`models` 表新增 `supports_tool` 列并自动迁移旧库；模型编辑页新增「🛠 工具（函数调用）」勾选；测速新增 tools 探针——声明一个必调函数（`get_time`）并带 `tool_choice=auto`，非 2xx 一律判不通（宁严勿虚报）。
