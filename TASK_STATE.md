@@ -1,3 +1,14 @@
+## ✅ v1.287（QQ 机器人 ignoreSelf 修正 + 测速排行通道显示 + 强制池防死锁 · 已构建/已推送/已 Release/✅ 已部署上线）
+> 记录时间：2026-12-02 / 部署完成：线上 103.23.149.10 双端口 version=1.287（health 18889 / api/status 18080 均 ok，models_count=40，uptime≈72871s）
+- **QQ 机器人 ignoreSelf 修正**：`QqBotManager` 改用 `bot.botOpenid` 比较（原用 userId 导致机器人回复自己消息）
+- **测速排行通道显示**：AdminJs2.kt 全部按实测结果渲染（绿=通/红=不通/灰=未测），不再因 `!supportsVision` 等能力声明隐藏通道图标；`var mk = (last && m.lastHealthy) ? (m.lastChannelMask||0) : 0` 一行控制全部 5 个通道
+- **AdminApi.speedTestOneModel 全通道测速**：不再依赖 `model.supportsVision/Audio/Video/Tool` 声明，每次测速跑全部 5 个通道探针（文本/图片/语音/视频/工具），结果写入 channelMask 与 channelCount
+- **GatewayProxy.buildAttemptModels 强制池 10 次上限**：`forcedModels.take(10)`，超出后跳出并追加 `GatewayScheduler.getSortedModels` 测速排行兜底，防止强制池内模型全挂时无限循环卡死
+- **版本号 6 处同步 1.287**：build.gradle.kts / Models.kt / Main.kt(启动横幅+health返回) / WebUi.kt
+- **文档**：README 更新日志段落（v1.287）；CHANGELOG 已由 commit b01e0d7 更新
+- **Git**：commit 1d171f2（代码修复）/ tag v1.287 / commit b01e0d7（CHANGELOG）/ HEAD=b01e0d7 origin/master 同步 / git status 干净
+- **验证**：线上 health 返回 version=1.287、models_count=40、running=true；admin 页面可达
+
 ## ✅ v1.285（测速目标全生命周期 + 模型类型标记 · 已构建/已部署上线）
 > 记录时间：2026-12-01 12:2x / 部署完成：2026-12-01 20:5x（香港 103.23.149.10）
 - **工具通道**：`AiModel.supportsTool` + `models.supports_tool`（DDL/迁移/CRUD 全链路），`ChBit.TOOL=16`
