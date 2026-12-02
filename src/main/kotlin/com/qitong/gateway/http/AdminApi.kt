@@ -138,7 +138,10 @@ private fun providerToMap(p: Provider) = mapOf(
         "customAlias" to m.customAlias, "useProxy" to m.useProxy,
         "contextWindow" to m.contextWindow, "ownerId" to m.ownerId,
         "isPublic" to m.isPublic, "price" to m.price,
-        "authorizedUsers" to m.authorizedUsers
+        "authorizedUsers" to m.authorizedUsers,
+        // ★ v1.288 实测通道回写：编辑弹窗 checkbox 勾选状态依赖这四个字段
+        "supportsVision" to m.supportsVision, "supportsAudio" to m.supportsAudio,
+        "supportsVideo" to m.supportsVideo, "supportsTool" to m.supportsTool
     )
 
     private fun apiKeyToMap(k: ApiKeyEntry) = mapOf(
@@ -596,6 +599,18 @@ private fun providerToMap(p: Provider) = mapOf(
         } else if (anyChannelOk) {
             runCatching { database.setConfig("model_fail_streak_$providerId::$modelId", "0") }
         }
+        // ★ v1.288 实测通道回写：把本次测速通过的通道写回 AiModel.supports* 字段，
+        //   使模型编辑页 checkbox 勾选状态与实测结果一致（用户要求：没打✓的打上）
+        if (model.supportsVision != visionOk || model.supportsAudio != audioOk ||
+            model.supportsVideo != videoOk || model.supportsTool != toolOk) {
+            runCatching {
+                database.updateModel(model.copy(
+                    supportsVision = visionOk, supportsAudio = audioOk,
+                    supportsVideo = videoOk, supportsTool = toolOk
+                ))
+                println("[SpeedTest] ${providerId}::$modelId 回写实测通道 → vision=$visionOk audio=$audioOk video=$videoOk tool=$toolOk")
+            }
+        }
         return mapOf(
             "id" to model.id,
             "modelId" to model.modelId,
@@ -610,6 +625,10 @@ private fun providerToMap(p: Provider) = mapOf(
             "channelMask" to channelMask,
             "channelDetail" to channelResults,
             "enabled" to finalEnabled,
+            "supportsVision" to visionOk,
+            "supportsAudio" to audioOk,
+            "supportsVideo" to videoOk,
+            "supportsTool" to toolOk,
             "failReason" to textHealth.failReason,
             "msg" to (if (anyChannelOk) "测速通过（${channelCount} 通道）"
                 else if (textHealth.failReason.isNotEmpty()) "不可用：${textHealth.failReason}"

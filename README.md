@@ -224,6 +224,13 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.288
+**实测通道回写：checkbox 勾选状态与测速结果对齐**
+- **AdminApi.providerToMap 补 supportsVision/Audio/Video/Tool 四字段**：编辑弹窗 checkbox 勾选状态依赖此四字段渲染，此前缺少导致勾选状态丢失。
+- **测速结果回写 AiModel.supports\***：测速逻辑末尾将本次实测通过的通道写回 `database.updateModel(model.copy(supportsVision = visionOk, supportsAudio = audioOk, supportsVideo = videoOk, supportsTool = toolOk))`，仅当任一字段与实测不一致时才更新，避免无谓写入。
+- **日志**：回写时打印 `[SpeedTest] 回写实测通道` 便于排查。
+- **验证**：`gradle compileKotlin` PASS；产出 `qitong-gateway-server-1.288.jar`。
+
 ### v1.287
 **QQ 机器人修复 + 测速排行优化 + 强制池防死锁**
 - 🐛 **QQ 机器人 ignoreSelf 修正**：改用 `bot.botOpenid` 比较（原 v1.218 误用 `bot.appid`，AppID 与 openid 语义不同永远不相等 → @机器人不回复）
