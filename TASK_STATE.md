@@ -1,3 +1,11 @@
+## ✅ v1.288（实测通道回写：checkbox 勾选状态与测速结果对齐 · 已构建/已推送/已 Release/✅ 已部署上线）
+> 记录时间：2026-12-02 / 部署完成：线上 103.23.149.10 双端口 version=1.288（health 18889 / api/status 18080 均 ok，models_count=40）
+- **AdminApi.providerToMap 补四字段**：`supportsVision/Audio/Video/Tool` 输出给前端，模型编辑弹窗 checkbox 勾选状态不再丢失
+- **测速结果回写 AiModel.supports\***：`speedTestOneModel` 末尾将实测通过通道 `database.updateModel(model.copy(supportsVision = visionOk, ...))`，仅任一字段与实测不一致才写，日志 `[SpeedTest] 回写实测通道`
+- **版本号 7 处同步 1.288**：build.gradle.kts / Models.kt / Main.kt(横幅+health+backup导出+api/status) / WebUi.kt VER / README changelog / Database.kt seedUpdateLogs
+- **Git**：commit cb2c3c1 / tag v1.288 / origin/master 已推；GitHub Release 已建（https://github.com/qtgf520/Docker-qitong-ai-gateway/releases/tag/v1.288）；gitcode 镜像仓库 403 只读跳过
+- **验证**：线上 health version=1.288、models_count=40、running=true；服务器内存治理（旧 jar 备份留 1 + image prune 回收 41MB）
+
 ## ✅ v1.287（QQ 机器人 ignoreSelf 修正 + 测速排行通道显示 + 强制池防死锁 · 已构建/已推送/已 Release/✅ 已部署上线）
 > 记录时间：2026-12-02 / 部署完成：线上 103.23.149.10 双端口 version=1.287（health 18889 / api/status 18080 均 ok，models_count=40，uptime≈72871s）
 - **QQ 机器人 ignoreSelf 修正**：`QqBotManager` 改用 `bot.botOpenid` 比较（原用 userId 导致机器人回复自己消息）
