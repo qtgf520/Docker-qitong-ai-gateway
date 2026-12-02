@@ -1,3 +1,13 @@
+## ✅ v1.289（紧急安全修复：关闭开放注册 + 收紧管理接口权限 · 已构建/已推送/已 Release/✅ 已部署上线）
+> 记录时间：2026-12-03 01:50 / 部署完成：线上 103.23.149.10 双端口 version=1.289（health 18889 / api/status 18080 均 ok，models_count=40）
+- **攻击背景**：2026-12-03 00:31-01:01 攻击者 183.226.141.72 批量注册 probe\* 账号后经 `/api/linux/exec` 开 proot shell，还留下 `proot -R /data/qitong/linux/alpine /bin/sh -c head` 进程。
+- **V1 关闭公开注册**：`/api/auth/register` 默认拒绝开放注册，仅邀请码或管理员 `allow_public_register=true` 可注册，杜绝「注册即得 shell」。
+- **V2 Linux 接口仅管理员**：`/api/linux/distros|create|exec|sessions|delete` 全部加 `role=="admin"` 校验，普通用户无法再经 proot 开 shell。
+- **V3 配置接口仅管理员**：`/api/config` GET 加 admin 校验，普通用户不再能读到服务商/密钥/余额等全局配置。
+- **版本号 5 处同步 1.289**：build.gradle.kts / Models.kt / Main.kt(文件头+health+backup导出+api/status 4处) / WebUi.kt VER
+- **Git**：commit b79974f / tag v1.289 / origin/master 已推；GitHub Release 已建（releases/tag/v1.289）
+- **验证**：线上 health version=1.289、models_count=40；公开注册返回「系统已关闭公开注册」；/api/config 未登录返回「请先登录」；服务器磁盘 71%（15G 空闲）健康
+
 ## ✅ v1.288（实测通道回写：checkbox 勾选状态与测速结果对齐 · 已构建/已推送/已 Release/✅ 已部署上线）
 > 记录时间：2026-12-02 / 部署完成：线上 103.23.149.10 双端口 version=1.288（health 18889 / api/status 18080 均 ok，models_count=40）
 - **AdminApi.providerToMap 补四字段**：`supportsVision/Audio/Video/Tool` 输出给前端，模型编辑弹窗 checkbox 勾选状态不再丢失
