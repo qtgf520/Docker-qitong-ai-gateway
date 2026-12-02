@@ -224,6 +224,13 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.289（紧急安全修复：关闭开放注册 + 收紧管理接口权限）
+> 2026-12-03 检测到攻击（183.226.141.72 批量注册 probe\* 账号后经 `/api/linux/exec` 开 shell），本版紧急止血。
+- 🔒 **关闭公开注册（V1）**：`/api/auth/register` 默认拒绝开放注册，仅邀请码或管理员配置 `allow_public_register=true` 可注册，杜绝「注册即得 shell」。
+- 🛡 **Linux 系统接口收紧为仅管理员（V2）**：`/api/linux/distros` / `create` / `exec` / `sessions` / `delete` 全部加 `role=="admin"` 校验，普通用户无法再经 proot 开 shell。
+- 🔐 **网关配置接口仅管理员（V3）**：`/api/config` GET 加 admin 校验，普通用户不再能读到服务商/密钥/余额等全局配置。
+- ✅ **验证**：`gradle compileKotlin` PASS；线上 health version=1.289；公开注册返回「系统已关闭公开注册」。
+
 ### v1.288
 **实测通道回写：checkbox 勾选状态与测速结果对齐**
 - **AdminApi.providerToMap 补 supportsVision/Audio/Video/Tool 四字段**：编辑弹窗 checkbox 勾选状态依赖此四字段渲染，此前缺少导致勾选状态丢失。

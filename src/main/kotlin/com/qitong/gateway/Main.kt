@@ -119,7 +119,7 @@ object SpeedTaskRunner {
 }
 
 /**
- * 綦桐AI网关 · Docker 服务器版 v1.288
+ * 綦桐AI网关 · Docker 服务器版 v1.289
  * Web后台(18080) + 网关API(18889)
  */
 fun main(args: Array<String>) {
@@ -255,7 +255,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.288"))
+                put("version", JsonPrimitive("1.289"))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -784,12 +784,21 @@ fun Application.moduleWeb(database: Database) {
         post("/api/auth/register") {
             val body = call.receive<JsonObject>()
             val uname = body["username"]?.jsonPrimitive?.content ?: ""
+            // ★ v1.289 安全修复：公开注册默认关闭（防任何人注册后直接用 /api/linux/* 开 shell）
+            //   管理员可后台 setConfig allow_public_register=true 临时开启（需配合邀请码）
+            val allowReg = database.getConfig("allow_public_register", "false").equals("true", ignoreCase = true)
+            val invite = body["inviteCode"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val isInvited = invite.isNotBlank() && database.getUserByInviteCode(invite.trim()) != null
+            if (!allowReg && !isInvited) {
+                AdminApi.fail(call, "系统已关闭公开注册，请使用管理员分发的邀请码，或联系管理员开通", 403)
+                return@post
+            }
             val result = AuthManager.register(
                 database,
                 uname,
                 body["password"]?.jsonPrimitive?.content ?: "",
                 body["displayName"]?.jsonPrimitive?.content ?: "",
-                body["inviteCode"]?.jsonPrimitive?.content ?: ""
+                invite
             )
             if (result.isSuccess) {
                 // 新用户注册通知管理员（钉钉/邮箱）- 异步线程
@@ -1310,7 +1319,11 @@ fun Application.moduleWeb(database: Database) {
         }
 
         // 配置
-        get("/api/config") { val u = call.requireAuth(database) ?: return@get; AdminApi.ok(call, AdminApi.getAllConfig(database)) }
+        get("/api/config") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员可查看网关配置", 403); return@get }
+            AdminApi.ok(call, AdminApi.getAllConfig(database))
+        }
         // ★ v85 更新历史（前端/QQ/微信/qtai-sj 都能查更新了啥）
         get("/api/update-logs") {
             val u = call.requireAuth(database) ?: return@get
@@ -2638,6 +2651,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.174 Linux 系统安装状态（面板轮询进度）
         get("/api/linux/distros") {
             val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@get }
             AdminApi.ok(call, com.qitong.gateway.http.LinuxSystemManager.allInstallStates(), "ok")
         }
         post("/api/linux/install") {
@@ -2656,13 +2670,15 @@ fun Application.moduleWeb(database: Database) {
             val (okd, msg) = com.qitong.gateway.http.LinuxSystemManager.remove(distroId)
             if (okd) AdminApi.ok(call, null, msg) else AdminApi.fail(call, msg, 400)
         }
-        // Linux 会话管理（创建/列表/执行/删除/设置永久；按用户隔离）
+        // Linux 会话管理（创建/列表/执行/删除/设置永久；仅管理员，防普通用户开 shell）
         get("/api/linux/sessions") {
             val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@get }
             AdminApi.ok(call, com.qitong.gateway.http.LinuxSystemManager.linuxSessionsJson(if (u.role == "admin") 0L else u.id), "ok")
         }
         post("/api/linux/create") {
             val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
             val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
             val distroId = body["distroId"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (distroId.isBlank()) { AdminApi.fail(call, "请选择系统（如 alpine/debian）", 400); return@post }
@@ -2672,6 +2688,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/linux/exec") {
             val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
             val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
             val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
             val cmd = body["cmd"]?.jsonPrimitive?.content.orEmpty()
@@ -2682,6 +2699,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/linux/delete") {
             val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
             val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
             val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (id.isBlank()) { AdminApi.fail(call, "会话ID无效", 400); return@post }
@@ -3826,7 +3844,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                    put("version", JsonPrimitive("1.288"))
+                    put("version", JsonPrimitive("1.289"))
                     put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4670,7 +4688,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.288"))
+                    put("version", JsonPrimitive("1.289"))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running
