@@ -39,3 +39,7 @@ ui-assets/
 qitong-gateway-*-all.jar
 *.tgz
 backup/
+
+# deploy keys (never commit)
+.deploy_key*
+*.deploy_key*
