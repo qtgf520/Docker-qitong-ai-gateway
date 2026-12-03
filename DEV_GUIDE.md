@@ -494,3 +494,65 @@ NO_CALL_FALLBACK / EMPTY_REPLY / ERROR
 - 单条测速：`POST /api/speedtest/one` `{providerId, modelId, autoAdd?}`。
 
 > 注意：`supports*` 是**声明**，测速结果才是**事实**。声明了但实测红，说明上游不接受该模态内容块（常见于中转站只代理文本）。
+
+---
+
+## 17. v1.290 变更记录（2026-12-03）：安全统一层 + 真实时终端 + 智能体工作模式
+
+### 17.1 SecurityGuard 使用规范（**新增路由必须遵守**）
+
+文件：`src/main/kotlin/com/qitong/gateway/security/SecurityGuard.kt`（object，纯内存，零 DB）。
+
+| 能力 | 调用方式 | 适用场景 |
+|---|---|---|
+| IP 限流 | `SecurityGuard.allowRate(ip, perMinute, scope)` → false 时回 429 | 任何可被匿名/低成本触发的路由 |
+| 登录锁定 | `checkLoginBlocked(ip)` / `recordLoginFail(ip)` / `recordLoginSuccess(ip)` | 所有凭据校验入口 |
+| SSRF 校验 | `validateOutboundUrl(url)` → null=通过，非 null=拒因 | **服务器代用户发请求**的一切场景 |
+| 入站 token | `checkInboundToken(secret, token, channelId)`（常量时间比较） | 渠道回调/webhook |
+
+铁律：
+1. **新路由只要「能被外部触发且产生成本」（LLM 调用、外发 HTTP、磁盘写入），必须挂 `allowRate`**。
+2. **凡是 URL 由用户提供、由服务器去 fetch 的功能，必须先过 `validateOutboundUrl`，并且 `followRedirects(false)`**（否则 302 到内网绕过校验）；响应体必须设上限。
+3. 失败一律 fail-closed（抛异常时按拒绝处理），绝不「catch 后放行」。
+4. IP 一律取 `call.request.local.remoteHost`；若将来上反向代理，需改为可信 `X-Forwarded-For` 首段，**不能直接信任整串**（可伪造）。
+5. 内存表都有上限（IP 桶 20000），新增缓存表必须同样设上限 + 惰性清理。
+
+### 17.2 实时终端（v1.290 起标准用法）
+
+后端接口（全部 admin 权限）：
+
+| 接口 | 用途 |
+|---|---|
+| `POST /api/terminal/run-async` `{cmd}` | 启动长命令，返回 `{taskId}`，立即返回不等执行 |
+| `GET /api/terminal/stream?id=&offset=&token=` | SSE 增量流，300ms 一帧，`type: meta/out/ping/end` |
+| `GET /api/terminal/async-status?id=` | 结构化轮询兜底（SSE 不可用时） |
+| `GET /api/terminal/async-list` | 任务清单（排查） |
+| `POST /api/terminal/async-stop` `{id}` | 主动中止（SIGTERM → 1.5s 后 SIGKILL） |
+
+前端要点（踩坑已踩）：
+- **SSE 必须把 token 放 query**：浏览器原生 `EventSource` 无法设置 `Authorization` 头，后端因此额外接受 `?token=`。不加 → 必然 401 → 静默降级成轮询（看似能用，实则没实时性）。
+- SSE 必须设 `X-Accel-Buffering: no`，否则 nginx 反代会攒满缓冲区才吐，实时性归零。
+- 每 20 个空帧发一次 `ping`，防中间代理 30s 空闲断连；服务端另加 30 分钟硬上限防连接永久占用。
+- `EventSource.onerror` 必须降级为轮询，不能只 toast 报错（网络中断/鉴权失败都会触发）。
+
+### 17.3 AgentWorkMode 灰度说明
+
+`AgentEvent.kt` 的 `AgentWorkMode(planFirst, selfHeal, reflectEvery, maxPlanNudges)`：
+
+| 预设 | 用于 | 说明 |
+|---|---|---|
+| `standard` | QQ / 微信 | 全开：规划 + 每 4 轮自检 + 自愈 + 2 次追问 |
+| `planFirst=false, reflectEvery=0, maxPlanNudges=0` | 内置聊天 | 只保 selfHeal，避免首响变慢 |
+
+**调参注意**：
+- `reflectEvery` 太小（如 2）会显著增加 token 消耗与响应时长；建议 4~6。
+- `maxPlanNudges` 每加 1 就多一轮模型调用，配合 `looksFinished()` 双判使用；**不要去掉 `looksFinished()` 直接无限追问**（会自嗨循环）。
+- 失败重试按「工具签名」限次（`AgentTurn.retriedSigs`，每签名 1 次），**任何新增重试逻辑都必须带签名去重**，否则同一失败会被无限重试。
+- 新增/修改 `AgentRunner` 循环时，改动后**必须**用 `looksFinished()` 与无进展检测双重约束，防止模型陷入「同工具同参数反复调」的死循环。
+
+### 17.4 本版踩坑（写给未来的自己）
+
+1. **AdminJs raw string 里嵌套引号是死亡陷阱**：`"""..."""` 内的 `\'` 与 `\\\'` 层数极易错，`node --check` 才会暴露，编译器不报。→ **改 AdminJs 后必须提取 JS 跑 `node --check`（全量拼接校验，不是单文件）**。本版 `docker ps --format '\t...'` 就因此把 JS 打坏，且首次 edit 还漏了一个 `}` 造成函数嵌套。
+2. **编辑工具返回的 diff 会错位显示**：实际文件仍需 `read_file_part` 复核括号闭合，不能只信 diff。
+3. **`cleanupAsync` 用 `startedAt` 计时是错的**：长任务刚结束就被清理 → 前端 404；应用 `lastOutputAt`。
+4. 异步任务表没有容量护栏时，前端从未调用清理 → 长期运行必 OOM；现加 60/200 两档护栏。

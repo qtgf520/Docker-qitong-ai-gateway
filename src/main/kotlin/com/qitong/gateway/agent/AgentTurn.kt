@@ -31,6 +31,13 @@ class AgentTurn(
     /** 本次运行已执行过的工具签名（跨轮去重） */
     private val executedSigs = mutableSetOf<String>()
 
+    /** ★ v1.290 已失败过的签名 → 重试次数（失败后允许换参数重试，不无限重试） */
+    private val retriedSigs = mutableMapOf<String, Int>()
+
+    /** ★ v1.290 计划追问已用次数 */
+    var planNudges: Int = 0
+        private set
+
     /** 运行开始时间 */
     private val startedAt: Long = clock()
 
@@ -53,6 +60,9 @@ class AgentTurn(
     var lastToolName: String = ""
         private set
     var lastToolOutput: String = ""
+        private set
+    /** ★ v1.290 最后一次工具调用的签名（判断是否该放行重试用） */
+    var lastToolSig: String = ""
         private set
 
     /** 跨轮累计的工具结果摘要（超时/兜底时给用户看阶段结果） */
@@ -81,6 +91,28 @@ class AgentTurn(
     /** 该工具签名是否已执行过（防重复执行） */
     fun isDuplicate(call: AgentToolCall): Boolean = executedSigs.contains(call.signature)
 
+    /**
+     * ★ v1.290 该签名是否可以再试一次。
+     * 语义：只对「上次执行失败」的签名放行重试，且每个签名最多重试 1 次，
+     * 防止模型失败后无限照抄同一个调用死循环；成功过的签名仍然严格去重。
+     */
+    fun canRetry(call: AgentToolCall): Boolean {
+        if (lastToolFailed && lastToolSig == call.signature) {
+            return (retriedSigs[call.signature] ?: 0) < 1
+        }
+        return false
+    }
+
+    /** 登记一次重试（真正放行执行时调用） */
+    fun bumpRetry(call: AgentToolCall) {
+        retriedSigs[call.signature] = (retriedSigs[call.signature] ?: 0) + 1
+    }
+
+    /** ★ v1.290 登记一次计划追问 */
+    fun bumpPlanNudge() {
+        planNudges++
+    }
+
     /** 登记一次成功发起（无论成败都记签名，防模型下一轮照抄重试死循环） */
     fun recordToolStart(call: AgentToolCall) {
         executedSigs.add(call.signature)
@@ -91,6 +123,7 @@ class AgentTurn(
     /** 登记工具执行结果 */
     fun recordToolResult(result: AgentToolResult) {
         lastToolName = result.call.name
+        lastToolSig = result.call.signature
         lastToolOutput = result.output
         if (!result.success) {
             lastToolFailed = true

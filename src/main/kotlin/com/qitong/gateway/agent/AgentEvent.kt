@@ -30,6 +30,32 @@ enum class AgentChannel(val id: String) {
 }
 
 /**
+ * ★ v1.290 智能体工作模式（进化层配置）
+ *
+ * 为什么单独抽出来：v1.282~v1.289 的 AgentRunner 只有「一轮一轮调模型 → 有工具就执行」，
+ * 缺三样让智能体「像人干活」的东西：
+ *   1. 干之前不想清楚（没有计划，长任务跑着跑着就漂移）
+ *   2. 失败了不换路（工具一次失败就放弃，或原地照抄重试被去重挡掉）
+ *   3. 干到一半不自省（不知道自己做到哪了，容易自嗨空转）
+ * 本配置把这三样做成开关，默认全开但可单独关，便于排查与灰度。
+ */
+data class AgentWorkMode(
+    /** 复杂需求先产出执行计划（多一步模型调用，换来长任务不跑偏） */
+    val planFirst: Boolean = true,
+    /** 工具失败后允许换参数重试 + 结构化回灌失败原因 */
+    val selfHeal: Boolean = true,
+    /** 每隔几轮注入一次自检提示（0=关闭） */
+    val reflectEvery: Int = 4,
+    /** 计划未完成时最多追问几次（防止提前收工） */
+    val maxPlanNudges: Int = 2
+) {
+    companion object {
+        val off = AgentWorkMode(planFirst = false, selfHeal = false, reflectEvery = 0, maxPlanNudges = 0)
+        val standard = AgentWorkMode()
+    }
+}
+
+/**
  * 一次 Agent 运行的配置。由调用方（渠道）构造后交给 AgentRunner，
  * 循环本体不再出现任何渠道判断分支（这是 v1.281 之前最大的耦合源）。
  */
@@ -50,25 +76,32 @@ data class AgentChannelConfig(
     /** 假调用引导最大次数（模型说要做但没输出标签，最多纠正几次） */
     val maxNoCallGuides: Int = 2,
     /** 是否启用工具（内置聊天 v1.281 前是简化版，可能不需要） */
-    val toolEnabled: Boolean = true
+    val toolEnabled: Boolean = true,
+    /** ★ v1.290 工作模式（计划/自愈/自检） */
+    val workMode: AgentWorkMode = AgentWorkMode.standard
 ) {
     companion object {
         fun forQq() = AgentChannelConfig(
             channel = AgentChannel.QQ,
             maxRounds = 30,
-            maxMillis = 900_000L
+            maxMillis = 900_000L,
+            // ★ v1.290 工作模式：QQ 长任务多，计划+自愈+自检全开
+            workMode = AgentWorkMode.standard
         )
 
         fun forWx() = AgentChannelConfig(
             channel = AgentChannel.WX,
             maxRounds = 30,
-            maxMillis = 900_000L
+            maxMillis = 900_000L,
+            workMode = AgentWorkMode.standard
         )
 
         fun forChat() = AgentChannelConfig(
             channel = AgentChannel.CHAT,
             maxRounds = 8,
-            maxMillis = 600_000L
+            maxMillis = 600_000L,
+            // 内置聊天轮数少，关掉规划（多一步调用不划算），保留自愈
+            workMode = AgentWorkMode(planFirst = false, selfHeal = true, reflectEvery = 0, maxPlanNudges = 0)
         )
     }
 }

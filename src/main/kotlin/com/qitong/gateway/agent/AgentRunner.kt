@@ -75,7 +75,30 @@ class AgentRunner(
         var finalText = ""
         var endReason: AgentEndReason? = null
 
+        // ★ v1.290 工作模式运行时状态
+        val mode = config.workMode
+        var plan = ""
+        var noProgressStreak = 0
+        var lastSigs: Set<String> = emptySet()
+
         try {
+            // ★ v1.290 计划先行：复杂需求先让模型出步骤清单（失败不影响主流程，纯增强）
+            if (mode.planFirst && userText.length > 12) {
+                val planRaw = runCatching {
+                    callModel(
+                        listOf(AgentMessage.user(
+                            "开始执行前，请先把下面的需求拆成最多6步可执行计划，每步一行、带编号，只输出计划本身，不要解释也不要调用工具：\n\n$userText"
+                        )),
+                        "你是任务规划器。只输出编号步骤清单，不复述需求，不寒暄。"
+                    )
+                }.getOrNull()
+                if (!planRaw.isNullOrBlank()) {
+                    plan = stripTags(planRaw).take(1200)
+                    emit(AgentEvent.HumanLine("📋 执行计划：\n$plan"))
+                    messages.add(AgentMessage.user("【执行计划｜每轮请对照检查进度】\n$plan"))
+                }
+            }
+
             while (true) {
                 // ---- a. 统一停止判定（v1.281 的看门狗 + 3 处 break 全部收敛到这里）----
                 val stop = turn.checkContinue()
@@ -98,6 +121,17 @@ class AgentRunner(
                     )
                 }
 
+                // ---- b2. ★ v1.290 阶段自检：每隔 N 轮强制对齐计划，防长任务漂移 ----
+                if (mode.reflectEvery > 0 && plan.isNotBlank() && round > 1 &&
+                    (round - 1) % mode.reflectEvery == 0
+                ) {
+                    messages.add(AgentMessage.user(
+                        "【自检】对照上面的执行计划，先用一两句说明 ①已完成哪几步 ②还差哪几步 ③下一步做什么，" +
+                            "然后立刻继续执行（要输出工具调用标签），不要停在这里等我回复。"
+                    ))
+                    emit(AgentEvent.HumanLine("🔍 第 $round 轮自检"))
+                }
+
                 // ---- c. 调模型 ----
                 val raw = callModel(messages, systemPrompt)
                 if (raw.isNullOrBlank()) {
@@ -111,7 +145,12 @@ class AgentRunner(
 
                 // ---- d. 解析工具调用（去重 + 单轮预算）----
                 val parsed = ToolTagParser.parse(raw)
-                val fresh = parsed.filterNot { turn.isDuplicate(it) }
+                // ★ v1.290 自愈：上次失败的签名允许换参数重试一次（原实现在此一律去重，导致失败任务直接放弃）
+                val fresh = parsed.filterNot { call ->
+                    if (!turn.isDuplicate(call)) false
+                    else if (mode.selfHeal && turn.canRetry(call)) { turn.bumpRetry(call); emit(AgentEvent.HumanLine("🔁 重试 ${call.name}（换参数）")); false }
+                    else true
+                }
                 val calls = if (fresh.size > config.maxToolsPerRound) {
                     emit(
                         AgentEvent.Warning(
@@ -148,6 +187,19 @@ class AgentRunner(
                         break
                     }
 
+                    // ★ v1.290 收敛增强：有计划但明显没做完时，追问一次再收工（原实现直接结束，任务半途而废）
+                    if (mode.maxPlanNudges > 0 && plan.isNotBlank() && turn.hasExecutedTools &&
+                        turn.planNudges < mode.maxPlanNudges && !looksFinished(raw)
+                    ) {
+                        turn.bumpPlanNudge()
+                        messages.add(AgentMessage.user(
+                            "【继续】任务还没完成。请直接执行下一步并输出工具调用标签；" +
+                                "已做过的事不要重复，也不要说「已完成」。"
+                        ))
+                        emit(AgentEvent.HumanLine("↩️ 还有未完成步骤，继续推进"))
+                        continue
+                    }
+
                     endReason = AgentEndReason.COMPLETED
                     finalText = stripTags(raw)
                     break
@@ -176,10 +228,29 @@ class AgentRunner(
                 }
 
                 // ---- g. 工具结果回灌，进入下一轮 ----
-                val feed = results.joinToString("\n") { r ->
-                    "工具执行结果[${r.call.name}]：" + (if (r.success) r.output else "失败：" + r.output)
+                // ★ v1.290 自愈：成功/失败分开描述，失败时明确告知「可换参数重试」，而不是丢一句"失败："就让模型自己猜
+                val feed = results.joinToString("\n\n") { r ->
+                    if (r.success) "✅ [${r.call.name}] 结果：\n" + r.output.take(3000)
+                    else "❌ [${r.call.name}] 失败 参数=${r.call.args}\n原因：${r.output.take(800)}\n" +
+                        "→ 请分析原因，修正参数或换调用方式重试（同函数允许再试一次，但参数必须变化）。"
                 }
                 messages.add(AgentMessage.tool(feed))
+
+                // ★ v1.290 无进展检测：连续两轮同样调用且无新结果 → 提示换思路，避免原地空转烧额度
+                val sigs = results.map { it.call.signature }.toSet()
+                if (sigs.isNotEmpty() && sigs == lastSigs) {
+                    noProgressStreak++
+                    if (noProgressStreak >= 2 && mode.selfHeal) {
+                        messages.add(AgentMessage.user(
+                            "【换思路】你连续重复了相同的调用且没有新进展。请换一种方法（换工具/换参数/先读更多上下文）再试。"
+                        ))
+                        emit(AgentEvent.HumanLine("🔄 检测到原地打转，提示换思路"))
+                        noProgressStreak = 0
+                    }
+                } else {
+                    noProgressStreak = 0
+                }
+                lastSigs = sigs
             }
         } catch (e: Exception) {
             // 致命异常也必须给出产物，绝不抛给调用方（v1.281 偶发整轮无回复的根因之一）
@@ -214,6 +285,20 @@ class AgentRunner(
     /** 从模型输出里剥掉工具标签，得到给用户看的人话 */
     private fun stripTags(text: String): String =
         text.replace(Regex("\\[\\[\\s*沙盒\\s*:[^\\]]*\\]\\]"), "").trim()
+
+    /**
+     * ★ v1.290 判断模型这段话是否表达了「事情已经全部做完」。
+     * 用途：有计划时区分「真的收工」与「半途自嗨说完了」，后者要追问继续。
+     * 逻辑：出现完成类词且不出现待办类词 → 视为做完。
+     */
+    private fun looksFinished(text: String): Boolean {
+        if (text.isBlank()) return false
+        val doneWords = listOf("完成", "搞定", "已全部", "都做完", "全部结束", "已完成", "处理完毕", "done", "finished")
+        val todoWords = listOf("接下来", "下一步", "还需要", "再试", "继续", "还没", "稍后", "仍然", "似乎")
+        val hasDone = doneWords.any { text.contains(it, ignoreCase = true) }
+        val hasTodo = todoWords.any { text.contains(it, ignoreCase = true) }
+        return hasDone && !hasTodo
+    }
 }
 
 /** 统一消息结构，避免 AgentRunner 依赖任何 HTTP 层的 message 类 */

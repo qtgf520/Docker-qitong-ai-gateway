@@ -561,8 +561,30 @@ box.innerHTML = '<div class="action-bar">'+
   '<button class="btn-ghost" onclick="termSsh()">🔌 SSH 远程</button>'+
   '<button class="btn-ghost" onclick="loaders.terminal()">刷新</button>'+
   '<button class="btn-ghost danger" onclick="termCloseAll()">关闭全部</button>'+
-  '<span style="font-size:12px;color:var(--muted)">临时会话：默认30分钟无操作自动清理；可设永久（ttl=0）</span></div>'+
-  '<div id="termList"><div style="color:var(--muted);padding:20px">加载中…</div></div>';
+   '<span style="font-size:12px;color:var(--muted)">临时会话：默认30分钟无操作自动清理；可设永久（ttl=0）</span></div>'+
+   // ★ v1.290 实时终端面板：长命令后台跑 + 输出像真实终端一样实时滚动
+   '<div class="card" style="margin-bottom:12px">'+
+    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">'+
+     '<b style="font-size:14px">📡 实时终端</b>'+
+     '<span id="termAsyncState" style="font-size:12px;color:var(--muted)">空闲</span>'+
+     '<span style="font-size:12px;color:var(--muted)">长命令（apt/yum/tar/docker pull/日志跟踪）后台执行，输出实时滚动，不阻塞页面</span>'+
+     '<span style="flex:1"></span>'+
+     '<button class="btn-ghost btn-sm" onclick="termQuick(\'df -h\')">磁盘</button>'+
+     '<button class="btn-ghost btn-sm" onclick="termQuick(\'free -m\')">内存</button>'+
+     '<button class="btn-ghost btn-sm" onclick="termQuick(\'docker ps -a\')">容器</button>'+
+     '<button class="btn-ghost btn-sm" onclick="termQuick(\'uptime\')">负载</button>'+
+     '<button class="btn-ghost btn-sm" onclick="termQuick(\'ps aux --sort=-%cpu | head -15\')">进程</button>'+
+     '<button class="btn-ghost btn-sm" onclick="termAsyncSpeed()">测网速</button>'+
+    '</div>'+
+    '<div class="form-row" style="margin-bottom:8px">'+
+     '<input class="input" id="termAsyncCmd" placeholder="输入任意 Linux 命令，Enter 立即执行，如：apt-get update && apt-get install -y vim" style="font-family:ui-monospace,monospace" onkeydown="if(event.key===\'Enter\')termRunAsync()">'+
+     '<button class="btn" onclick="termRunAsync()" style="color:#fff;margin-left:8px">▶ 执行</button>'+
+     '<button class="btn-ghost btn-sm" onclick="termAsyncStop()" style="margin-left:6px">■ 停止/清屏</button>'+
+    '</div>'+
+    '<div id="termAsyncOut" style="background:#0b1120;color:#d1fae5;border:1px solid var(--border);border-radius:6px;padding:10px;font-family:ui-monospace,monospace;font-size:12px;height:320px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;line-height:1.5">(等待命令…)</div>'+
+   '</div>'+
+   '<div style="font-size:13px;font-weight:600;margin:10px 0 6px">🗂 交互式终端会话</div>'+
+   '<div id="termList"><div style="color:var(--muted);padding:20px">加载中…</div></div>';
  termLoad();
 };
 // ===== ★ v1.174 实时沙盒：QQ/微信/内置聊天 正在跑的 Agent 步骤可视化 =====
@@ -924,6 +946,73 @@ function termExec(){
    $('termCmd').value='';
   } else toast(r.msg,false);
  });
+}
+// ★ v1.290 实时终端：长命令后台跑 + SSE 滚动输出（对齐真实终端的观感）
+var termStream=null, termTask=null;
+function termRunAsync(){
+ var inp=$('termAsyncCmd'); if(!inp) return;
+ var c=inp.value.trim(); if(!c) return;
+ if(termStream){ try{termStream.close();}catch(e){} termStream=null; }
+ var box=$('termAsyncOut');
+ if(box) box.textContent='$ '+c+'\n\n（启动中…）';
+ api('/api/terminal/run-async',{method:'POST',body:{cmd:c}}).then(function(r){
+  if(r.code!==0){ toast(r.msg||'启动失败',false); return; }
+  termTask=r.data.taskId;
+  var st=$('termAsyncState');
+  if(st) st.textContent='运行中 · '+termTask;
+  termAttachStream(termTask);
+ });
+}
+function termAttachStream(taskId){
+ var box=$('termAsyncOut');
+ var tk=localStorage.getItem('qt_token')||'';
+ // ★ v1.290 关键修正：EventSource 无法带 Authorization 头，必须把 token 放 query 里
+ var url='/api/terminal/stream?id='+encodeURIComponent(taskId)+'&offset=0'+(tk?'&token='+encodeURIComponent(tk):'');
+ try{ termStream=new EventSource(url); }catch(e){ termStream=null; }
+ if(!termStream){ termPollFallback(taskId); return; }
+ termStream.onmessage=function(ev){
+  var d; try{ d=JSON.parse(ev.data); }catch(e){ return; }
+  if(d.type==='out'&&d.chunk&&box){ box.textContent+=d.chunk; box.scrollTop=box.scrollHeight; }
+  if(d.type==='end'){
+   var st=$('termAsyncState'); if(st) st.textContent='✅ 已完成 · '+taskId;
+   try{termStream.close();}catch(e){} termStream=null;
+  }
+ };
+ termStream.onerror=function(){
+  // SSE 不可用（如反代缓冲/鉴权头限制）→ 自动降级为轮询，保证功能不丢
+  try{termStream.close();}catch(e){} termStream=null;
+  termPollFallback(taskId);
+ };
+}
+function termPollFallback(taskId){
+ var box=$('termAsyncOut'); var timer=setInterval(function(){
+  api('/api/terminal/async-status?id='+encodeURIComponent(taskId)).then(function(r){
+   if(r.code!==0){ clearInterval(timer); var st0=$('termAsyncState'); if(st0) st0.textContent='⚠️ 任务已失效（重启或过期） · '+taskId; return; }
+   var d=r.data||{};
+   if(box&&d.output){ box.textContent=d.output; box.scrollTop=box.scrollHeight; }
+   var st=$('termAsyncState');
+   if(st){
+    var tag = d.done ? (d.ok?'✅ 已完成':'❌ 结束(退出码'+d.exitCode+')') : ('⏳ 运行中 '+(d.elapsedSec||0)+'s'+(d.idleSec>=3?' · '+(d.idleSec)+'s无输出':''));
+    st.textContent=tag+' · '+taskId+' · '+(d.bytes||0)+' 字节';
+   }
+   if(d.done){ clearInterval(timer); }
+  });
+ },800);
+}
+function termAsyncStop(){
+ if(termStream){ try{termStream.close();}catch(e){} termStream=null; }
+ if(!termTask){ var b=$('termAsyncOut'); if(b) b.textContent='(已清屏)'; var s=$('termAsyncState'); if(s) s.textContent='空闲'; return; }
+ api('/api/terminal/async-stop',{method:'POST',body:{id:termTask}}).then(function(r){
+  toast(r.msg||'已停止', r.code===0);
+  var s=$('termAsyncState'); if(s) s.textContent='⛔ 已停止 · '+termTask;
+ });
+}
+function termAsyncSpeed(){
+ // 单行输出，故意不用 \n 转义（raw string 里多层转义易错）
+ termQuick('curl -s -o /dev/null -w "下载速度: %{speed_download} B/s | 连接: %{time_connect}s | 总计: %{time_total}s" --max-time 15 https://speed.cloudflare.com/__down?bytes=10000000 || echo 测速失败（无外网或未装 curl）');
+}
+function termQuick(cmd){
+ var inp=$('termAsyncCmd'); if(!inp) return; inp.value=cmd; termRunAsync();
 }
 function termClose(id){
  if(!confirm('关闭该终端会话？')) return;

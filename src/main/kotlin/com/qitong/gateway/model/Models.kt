@@ -2,6 +2,20 @@ package com.qitong.gateway.model
 
 import kotlinx.serialization.Serializable
 
+/**
+ * ★ v1.290 单一版本源（Single Source of Truth）
+ *
+ * 历史问题：版本号原本散落在 7~8 处（Models/GatewayStatus、build.gradle.kts、启动 Banner、
+ * Main.kt 多处 version 输出、WebUi 静态资源版本串等），每次发版靠人工 grep 替换，
+ * v1.290 实测发现启动 Banner 从 v1.228 起就一直漏改（硬编码），线上/日志看到的版本是错的。
+ *
+ * 现约定：**所有对外输出的版本号都必须读 AppInfo.version**，
+ * 新增版本输出点时禁止再写字面量。发版只需改这一行（+ build.gradle.kts 的 version 用于产物命名）。
+ */
+object AppInfo {
+    const val version: String = "1.290"
+}
+
 /** 服务商实体（对齐原APP providers 表） */
 @Serializable
 data class Provider(
@@ -197,7 +211,7 @@ data class GatewayConfig(
 data class GatewayStatus(
     val status: String = "ok",
     val service: String = "qitong-ai-gateway-docker",
-    val version: String = "1.289",
+    val version: String = AppInfo.version,
     val running: Boolean = true,
     val port: Int,
     val failover: Boolean,

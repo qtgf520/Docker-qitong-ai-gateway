@@ -119,23 +119,27 @@ object SpeedTaskRunner {
 }
 
 /**
- * 綦桐AI网关 · Docker 服务器版 v1.289
+ * 綦桐AI网关 · Docker 服务器版 v1.290
  * Web后台(18080) + 网关API(18889)
  */
 fun main(args: Array<String>) {
     val webPort = System.getenv("WEB_PORT")?.toIntOrNull() ?: 18080
     val gatewayPort = System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889
-    val dbPath = System.getenv("DB_PATH") ?: "/data/qitong/gateway.db"
+    // ★ v1.290 修正：DB 路径原本默认写死 /data/qitong/gateway.db，与 DATA_DIR 脱钩。
+    //   一旦 DATA_DIR 指向别的持久化卷，数据库仍留在 /data/qitong → 数据分家、备份漏库。
+    //   现优先级：DB_PATH 显式指定 > DATA_DIR 下 gateway.db > 默认 /data/qitong/gateway.db
+    val dataDir = System.getenv("DATA_DIR")?.trim()?.takeIf { it.isNotBlank() } ?: "/data/qitong"
+    val dbPath = System.getenv("DB_PATH")?.trim()?.takeIf { it.isNotBlank() } ?: "$dataDir/gateway.db"
 
     File(dbPath).parentFile?.mkdirs()
 
     println("""
-        ╔══════════════════════════════════════════╗
-        ║   綦桐AI网关 · Docker Server v1.228   ║
-        ╠══════════════════════════════════════════╣
+        ╔══════════════════════════════════════════════╗
+        ║   綦桐AI网关 · Docker Server v${com.qitong.gateway.model.AppInfo.version}
+        ╠══════════════════════════════════════════════╣
         ║  Web后台 : :$webPort  |  网关API : :$gatewayPort  ║
         ║  数据库  : $dbPath
-        ╚══════════════════════════════════════════╝
+        ╚══════════════════════════════════════════════╝
     """.trimIndent())
 
     val database = Database(dbPath)
@@ -255,7 +259,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.289"))
+                put("version", JsonPrimitive(com.qitong.gateway.model.AppInfo.version))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -814,6 +818,12 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/auth/login") {
             val body = call.receive<JsonObject>()
+            // ★ v1.290 安全加固：登录防爆破（v1.289 之前只在第 5 次失败发告警，但不锁定 → 可无限尝试）
+            //   现同一 IP 连续 5 次失败锁定 15 分钟，且在校验密码前就拦截，避免无谓的密码哈希开销。
+            val clientIp = call.request.local.remoteHost
+            com.qitong.gateway.security.SecurityGuard.checkLoginBlocked(clientIp)?.let {
+                AdminApi.fail(call, it, 429); return@post
+            }
             val result = AuthManager.loginWithTotp(
                 database,
                 body["username"]?.jsonPrimitive?.content ?: "",
@@ -824,8 +834,9 @@ fun Application.moduleWeb(database: Database) {
                 // ★ v1.166 2FA：密码正确但需动态码，前端弹验证码输入
                 AdminApi.ok(call, mapOf("needTotp" to true), "请输入两步验证码")
             } else if (result.token != null) {
+                com.qitong.gateway.security.SecurityGuard.recordLoginSuccess(clientIp)
                 val user = AuthManager.getUserByToken(database, result.token)
-                val loginIp = call.request.local.remoteHost
+                val loginIp = clientIp
                 if (user != null) {
                     database.addOpLog(user.id, user.username, "登录", "后台登录成功", loginIp)
                     database.addLoginLog(user.id, user.username, true, loginIp, "登录成功")
@@ -836,29 +847,32 @@ fun Application.moduleWeb(database: Database) {
                 ), "登录成功")
             } else {
                 // 记录失败登录日志（宝塔风格：失败 + IP + 原因）
-                val failIp = call.request.local.remoteHost
+                val failIp = clientIp
                 val failUser = body["username"]?.jsonPrimitive?.content ?: ""
                 // 尝试匹配用户名对应的用户ID
                 val failUserId = database.getUserByUsername(failUser)?.id ?: 0L
                 database.addLoginLog(failUserId, failUser, false, failIp, "密码错误或用户不存在")
                 database.addOpLog(failUserId, failUser, "登录失败", "密码错误或用户不存在", failIp)
-                // ★ P1 暴力破解告警：同 IP 5 次失败触发钉钉/邮箱
-                val failCount = loginFailCount.computeIfAbsent(failIp) { 0 }.let { c ->
-                    loginFailCount[failIp] = c + 1; c + 1
-                }
+                // ★ v1.290 失败计数 + 自动锁定；原 v1.289 的 loginFailCount 仅用于告警，现已并入 SecurityGuard
+                val failCount = com.qitong.gateway.security.SecurityGuard.recordLoginFail(failIp)
+                loginFailCount.computeIfAbsent(failIp) { 0 }.let { loginFailCount[failIp] = it + 1 }
                 if (failCount == 5) {
                     Thread {
                         try { kotlinx.coroutines.runBlocking {
                             com.qitong.gateway.notify.NotificationManager.notify(
-                                database, "🚨 疑似暴力破解",
-                                "IP ${failIp} 连续 5 次登录失败，请检查是否有人尝试破解后台"
+                                database, "🚨 疑似暴力破解（已自动锁定）",
+                                "IP ${failIp} 连续 5 次登录失败，已自动锁定该 IP 15 分钟。请检查是否有人尝试破解后台。"
                             )
                         } } catch (_: Exception) {}
                     }.start()
                 } else if (failCount > 20) {
                     loginFailCount.remove(failIp)  // 计数重置，避免无限告警
                 }
-                AdminApi.fail(call, result.error ?: "登录失败", 401)
+                if (failCount >= 5) {
+                    AdminApi.fail(call, "密码错误，且该 IP 因多次失败已被锁定 15 分钟", 429)
+                } else {
+                    AdminApi.fail(call, (result.error ?: "登录失败") + "（还可尝试 ${5 - failCount} 次）", 401)
+                }
             }
         }
         post("/api/auth/logout") {
@@ -2037,12 +2051,22 @@ fun Application.moduleWeb(database: Database) {
             AdminApi.ok(call, results, "群发完成：成功 $okCount / ${results.size}")
         }
         // 入站回调（无需登录，靠 token 鉴权；飞书 URL 校验 challenge 也走这里）
+        // ★ v1.290 安全修复 V4：原逻辑 `if (secret.isNotBlank() && token != secret)` 在 secret 为空时直接放行，
+        //   攻击者可找到未配 secret 的渠道免鉴权 POST → 触发 ChannelManager.reply → 消耗用户 LLM 余额（烧钱攻击）。
+        //   现统一走 SecurityGuard.checkInboundToken：未配 secret 时必须提供渠道派生令牌，且常量时间比较；
+        //   同时按 IP 限流（每 IP 每分钟 60 次），阻断批量刷入。
         get("/api/channels/{id}/inbound") {
             val id = call.parameters["id"]?.toLongOrNull() ?: 0L
             val ch = database.getChannelById(id) ?: run { AdminApi.fail(call, "渠道不存在", 404); return@get }
-            val token = call.queryParameters["token"] ?: ""
+            val clientIp = call.request.local.remoteHost
+            if (!com.qitong.gateway.security.SecurityGuard.allowRate(clientIp, 60, "inbound")) {
+                AdminApi.fail(call, "请求过于频繁，请稍后再试", 429); return@get
+            }
+            val token = call.queryParameters["token"] ?: (call.request.headers["X-Channel-Token"] ?: "")
             val secret = (ch["secret"] as? String).orEmpty()
-            if (secret.isNotBlank() && token != secret) { AdminApi.fail(call, "token 校验失败", 403); return@get }
+            com.qitong.gateway.security.SecurityGuard.checkInboundToken(secret, token, id)?.let {
+                AdminApi.fail(call, it, 403); return@get
+            }
             val challenge = call.queryParameters["challenge"] ?: ""
             if (challenge.isNotBlank()) { call.respondText(org.json.JSONObject().put("challenge", challenge).toString(), contentType = io.ktor.http.ContentType.Application.Json); return@get }
             AdminApi.ok(call, mapOf("channel" to ch["name"], "type" to ch["type"]), "入站地址正常，请用 POST 发送消息")
@@ -2050,9 +2074,15 @@ fun Application.moduleWeb(database: Database) {
         post("/api/channels/{id}/inbound") {
             val id = call.parameters["id"]?.toLongOrNull() ?: 0L
             val ch = database.getChannelById(id) ?: run { AdminApi.fail(call, "渠道不存在", 404); return@post }
+            val clientIp = call.request.local.remoteHost
+            if (!com.qitong.gateway.security.SecurityGuard.allowRate(clientIp, 60, "inbound")) {
+                AdminApi.fail(call, "请求过于频繁，请稍后再试", 429); return@post
+            }
             val token = call.queryParameters["token"] ?: (call.request.headers["X-Channel-Token"] ?: "")
             val secret = (ch["secret"] as? String).orEmpty()
-            if (secret.isNotBlank() && token != secret) { AdminApi.fail(call, "token 校验失败", 403); return@post }
+            com.qitong.gateway.security.SecurityGuard.checkInboundToken(secret, token, id)?.let {
+                AdminApi.fail(call, it, 403); return@post
+            }
             val raw = call.receiveText()
             val challenge = runCatching { Json.parseToJsonElement(raw) }.getOrNull()?.jsonObject?.get("challenge")?.jsonPrimitive?.contentOrNull
             if (!challenge.isNullOrBlank()) { call.respondText(org.json.JSONObject().put("challenge", challenge).toString(), contentType = io.ktor.http.ContentType.Application.Json); return@post }
@@ -2777,6 +2807,111 @@ fun Application.moduleWeb(database: Database) {
                 else if (!com.qitong.gateway.http.TerminalManager.canAccess(id, u.id)) { AdminApi.fail(call, "无权操作该终端", 403); return@post }
                 else com.qitong.gateway.http.TerminalManager.close(id)
             AdminApi.ok(call, null, if (closed) "终端已关闭" else "会话不存在")
+        }
+        // ===== ★ v1.290 实时终端（真实时滚动日志，对齐 OpenClaw 那套终端体感） =====
+        // 1) 启动长命令（后台跑，立即返回 taskId；输出边走边存，不等结束）
+        post("/api/terminal/run-async") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val cmd = body["cmd"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (cmd.isBlank()) { AdminApi.fail(call, "命令为空", 400); return@post }
+            val msg = com.qitong.gateway.http.TerminalManager.startAsync(cmd)
+            if (!msg.startsWith("✅")) { AdminApi.fail(call, msg, 400); return@post }
+            val taskId = msg.lineSequence().firstOrNull { it.contains("ID:") }?.substringAfter("ID:")?.trim().orEmpty()
+            database.addOpLog(u.id, u.username, "终端", "异步执行: ${cmd.take(120)}", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("taskId" to taskId, "cmd" to cmd, "msg" to msg), "已启动（输出实时可查）")
+        }
+        // 2) 实时流（SSE）：?id=task-xxxx&offset=0 ，每 300ms 推新增输出，任务结束自动关闭
+        //    ★ v1.290 鉴权修正：浏览器原生 EventSource 无法携带 Authorization 头，
+        //      因此这里额外接受 ?token=xxx（与 Bearer 等价），否则前端 SSE 一律 401。
+        get("/api/terminal/stream") {
+            val qToken = call.request.queryParameters["token"]?.trim()?.takeIf { it.isNotBlank() }
+            val qUser = qToken?.let { com.qitong.gateway.auth.AuthManager.getUserByToken(database, it) }
+            val u = qUser ?: call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@get }
+            if (!com.qitong.gateway.security.SecurityGuard.allowRate(call.request.local.remoteHost, 120, "term-stream")) {
+                AdminApi.fail(call, "请求过于频繁，请稍后再试", 429); return@get
+            }
+            val id = call.request.queryParameters["id"]?.trim().orEmpty()
+            if (id.isBlank()) { AdminApi.fail(call, "缺少 id", 400); return@get }
+            if (com.qitong.gateway.http.TerminalManager.asyncStatusData(id) == null) {
+                AdminApi.fail(call, "任务不存在（$id）", 404); return@get
+            }
+            var offset = call.request.queryParameters["offset"]?.toIntOrNull() ?: 0
+            call.response.headers.append("Cache-Control", "no-cache")
+            call.response.headers.append("X-Accel-Buffering", "no") // 关 nginx 缓冲，保证真流式
+            try {
+                call.respondBytesWriter(ContentType.Text.EventStream, HttpStatusCode.OK) {
+                    val enc = Charsets.UTF_8
+                    // 首帧：任务元信息
+                    val meta = com.qitong.gateway.http.TerminalManager.asyncStatusData(id)
+                    runCatching {
+                        val mb = "data: ${org.json.JSONObject(meta ?: emptyMap<String, Any?>()).put("type", "meta").toString()}\n\n".toByteArray(enc)
+                        writeFully(mb, 0, mb.size); flush()
+                    }
+                    var idleTicks = 0
+                    // ★ v1.290 硬上限：单条 SSE 最多挂 30 分钟，防连接被永久占用拖垮线程池
+                    val deadLine = System.currentTimeMillis() + 30 * 60 * 1000L
+                    while (System.currentTimeMillis() < deadLine) {
+                        val delta = com.qitong.gateway.http.TerminalManager.asyncDelta(id, offset) ?: break
+                        val (done, chunk, next) = delta
+                        if (chunk.isNotEmpty()) {
+                            offset = next
+                            idleTicks = 0
+                            // 多行输出按 SSE 规范逐行 data:
+                            val payload = org.json.JSONObject()
+                                .put("type", "out").put("chunk", chunk).put("offset", offset).put("done", done)
+                                .toString()
+                            val bytes = "data: $payload\n\n".toByteArray(enc)
+                            runCatching { writeFully(bytes, 0, bytes.size); flush() }
+                        } else {
+                            idleTicks++
+                            // 心跳，防中间代理 30s 断连
+                            if (idleTicks % 20 == 0) {
+                                val hb = "data: {\"type\":\"ping\"}\n\n".toByteArray(enc)
+                                runCatching { writeFully(hb, 0, hb.size); flush() }
+                            }
+                        }
+                        if (done && chunk.isEmpty()) {
+                            val end = "data: {\"type\":\"end\",\"offset\":$offset,\"ok\":true}\n\n".toByteArray(enc)
+                            runCatching { writeFully(end, 0, end.size); flush() }
+                            break
+                        }
+                        Thread.sleep(300)
+                    }
+                }
+            } catch (_: Exception) {
+                // 客户端断开是常态（用户关页面），不当作错误
+            }
+        }
+        // 3) 结构化状态（前端轮询兜底，SSE 不可用时用这个）
+        get("/api/terminal/async-status") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@get }
+            val id = call.request.queryParameters["id"]?.trim().orEmpty()
+            if (id.isBlank()) { AdminApi.fail(call, "缺少 id", 400); return@get }
+            val data = com.qitong.gateway.http.TerminalManager.asyncStatusData(id)
+                ?: run { AdminApi.fail(call, "任务不存在或已过期", 404); return@get }
+            AdminApi.ok(call, data, "ok")
+        }
+        // 4) 异步任务列表（排查用）
+        get("/api/terminal/async-list") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@get }
+            AdminApi.ok(call, com.qitong.gateway.http.TerminalManager.listAsync(), "ok")
+        }
+        // 5) ★ v1.290 中止异步任务（长命令打断，不用干等 5 分钟超时）
+        post("/api/terminal/async-stop") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (id.isBlank()) { AdminApi.fail(call, "缺少 id", 400); return@post }
+            val (found, msg) = com.qitong.gateway.http.TerminalManager.stopAsync(id)
+            if (!found) { AdminApi.fail(call, msg, 404); return@post }
+            database.addOpLog(u.id, u.username, "终端", "中止异步任务: $id", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("id" to id), msg)
         }
         // ===== ★ v1.104 终端文件管理（真实服务器目录，即容器挂载卷） =====
         get("/api/terminal/files") {
@@ -3844,7 +3979,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                    put("version", JsonPrimitive("1.289"))
+                    put("version", JsonPrimitive(com.qitong.gateway.model.AppInfo.version))
                     put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4133,17 +4268,36 @@ fun Application.moduleWeb(database: Database) {
             val body = call.receive<JsonObject>()
             val url = body["url"]?.jsonPrimitive?.content ?: ""
             if (url.isBlank()) { AdminApi.fail(call, "请输入技能URL", 400); return@post }
+            // ★ v1.290 安全修复 V5（SSRF）：v1.289 之前任意登录用户可让服务器请求任意地址，
+            //   可探测内网（192.168.2.105:3000 Gitea / 127.0.0.1 元数据 / 169.254.169.254 云元数据）。
+            //   现强制：协议白名单 + 内网/回环/保留地址拒绝 + 单用户频率限制 + 响应体大小上限。
+            com.qitong.gateway.security.SecurityGuard.validateOutboundUrl(url)?.let {
+                AdminApi.fail(call, "URL 被拒绝：$it", 400); return@post
+            }
+            val clientIp = call.request.local.remoteHost
+            if (!com.qitong.gateway.security.SecurityGuard.allowRate(clientIp, 20, "skills-import")) {
+                AdminApi.fail(call, "导入过于频繁（每分钟限 20 次），请稍后再试", 429); return@post
+            }
             // 请求远程技能文件
             var imported = 0
             try {
                 val client = okhttp3.OkHttpClient.Builder()
                     .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                    // ★ 禁止自动跟随到内网地址的重定向（防 302 绕过 SSRF 检查）
+                    .followRedirects(false)
+                    .followSslRedirects(false)
                     .build()
                 val req = okhttp3.Request.Builder().url(url).header("User-Agent", "qitong-gateway").build()
                 val resp = client.newCall(req).execute()
-                val text = resp.body?.string() ?: ""
+                // 响应体上限 2MB，防内存打爆
+                val text = resp.body?.let { b ->
+                    val src = b.source()
+                    src.request(2L * 1024 * 1024)
+                    src.buffer.snapshot().utf8()
+                } ?: ""
                 resp.close()
+                if (resp.code in 300..399) { AdminApi.fail(call, "不允许重定向的 URL（安全策略）", 400); return@post }
                 if (text.isBlank()) { AdminApi.fail(call, "远程内容为空", 400); return@post }
                 // 解析 JSON（数组或对象）
                 val parsed = try { kotlinx.serialization.json.Json.parseToJsonElement(text) } catch (_: Exception) { null }
@@ -4688,7 +4842,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.289"))
+                    put("version", JsonPrimitive(com.qitong.gateway.model.AppInfo.version))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running

@@ -9,7 +9,8 @@ package com.qitong.gateway
  */
 object WebUi {
 
-    private const val VER = "v1.289"
+    /** ★ v1.290 版本号唯一来源：model.AppInfo.version（禁止写死字面量） */
+    private val VER = "v" + com.qitong.gateway.model.AppInfo.version
 
     /** ★ v1.166 官网首页（未登录访问 / 显示；已登录自动跳 /admin） */
     fun landingHtml(): String = """<!DOCTYPE html>

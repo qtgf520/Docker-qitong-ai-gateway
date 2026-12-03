@@ -83,66 +83,223 @@ object TerminalManager {
     fun get(id: String): TermSession? = sessions[id]
 
     // ★ v65 异步任务：长命令后台跑，大模型可轮询 terminal_status 拿结果（自主 Agent 式等待）
+    // ★ v1.290 实时化改造：原实现只在 finally 一次性赋值 t.output，
+    //   用户/前端在任务跑的过程中完全看不到输出，只能干等 → 体验像"卡死"。
+    //   现改为「增量缓冲」：读线程每读到一块就 append 到同一个线程安全缓冲区，
+    //   asyncStatus / SSE 端点随时可取当前快照，前端就能看到滚动输出（真实时终端）。
     data class AsyncTask(
         val id: String,
         val cmd: String,
         val startedAt: Long,
-        var done: Boolean = false,
-        var output: String = "",
-        var ok: Boolean = true
-    )
+        @Volatile var done: Boolean = false,
+        @Volatile var ok: Boolean = true,
+        @Volatile var exitCode: Int = -1,
+        /** 已读到的字节总数（用于前端判断是否有新输出） */
+        @Volatile var totalBytes: Long = 0L,
+        /** 最后一次输出时间（用于前端显示"仍在输出"还是"静默中"） */
+        @Volatile var lastOutputAt: Long = 0L,
+        /** 是否因超时/超限被强制终止（前端显示不同提示） */
+        @Volatile var terminated: Boolean = false,
+        /** ★ v1.290 进程句柄：支持前端/管理员主动中止长命令（原来只能干等 5 分钟超时） */
+        @Volatile var proc: Process? = null
+    ) {
+        /** 增量缓冲（线程安全，读线程写、请求线程读） */
+        private val buf = StringBuilder()
+        /** 输出字节上限（超出截断，防内存爆） */
+        private val hardLimit = 512 * 1024
+
+        /** 追加一块输出（读线程调用） */
+        fun append(chunk: String) {
+            if (chunk.isEmpty()) return
+            synchronized(buf) {
+                if (buf.length >= hardLimit) return
+                val room = hardLimit - buf.length
+                buf.append(if (chunk.length <= room) chunk else chunk.substring(0, room))
+            }
+            totalBytes += chunk.length.toLong()
+            lastOutputAt = System.currentTimeMillis()
+        }
+
+        /** 追加收尾提示（超时/截断等，不占用正常输出区） */
+        fun appendTail(note: String) {
+            synchronized(buf) { if (buf.length < hardLimit) buf.append(note) }
+            lastOutputAt = System.currentTimeMillis()
+        }
+
+        /** 取当前已产生的全部输出（快照，随时可调用，任务未结束也能取到部分输出） */
+        fun snapshot(): String = synchronized(buf) { buf.toString() }
+
+        /** 取自 fromOffset 之后的新增输出，返回 (增量文本, 新offset) —— SSE 增量推送用 */
+        fun deltaFrom(fromOffset: Int): Pair<String, Int> = synchronized(buf) {
+            if (fromOffset >= buf.length) "" to buf.length
+            else {
+                val start = fromOffset.coerceAtLeast(0)
+                buf.substring(start) to buf.length
+            }
+        }
+    }
     private val asyncTasks = ConcurrentHashMap<String, AsyncTask>()
     private val asyncSeq = AtomicLong(2000)
 
-    /** 启动异步任务（后台线程跑，不阻塞；适合长命令/大输出） */
+    /** 启动异步任务（后台线程跑，不阻塞；适合长命令/大输出）。输出实时可查，不必等结束。 */
     fun startAsync(cmd: String): String {
         if (cmd.isBlank()) return "任务命令为空"
         if (cmd.length > 1000) return "⚠️ 命令太长（限1000字符）"
         if (dangerous.any { cmd.contains(it) }) return "⛔ 危险命令已拦截"
+        // ★ v1.290 防止任务表无限膨胀（原来只靠 cleanupAsync 手动调用，前端从没调 → 长跑必爆内存）
+        if (asyncTasks.size > 60) cleanupAsync()
+        if (asyncTasks.size > 200) return "⛔ 并发异步任务过多（>200），请先等待或清理旧任务"
         val id = "task-" + asyncSeq.incrementAndGet()
         val t = AsyncTask(id, cmd, System.currentTimeMillis())
         asyncTasks[id] = t
-        Thread {
+        // ★ 守护线程：不阻止 JVM 退出；命名便于 jstack 排查
+        val th = Thread({
             try {
                 val proc = ProcessBuilder("/bin/sh", "-c", cmd).redirectErrorStream(true).start()
-                // 读输出（限 200KB 防内存爆）
-                val sb = StringBuilder()
+                t.proc = proc
+                t.lastOutputAt = System.currentTimeMillis()
                 val reader = proc.inputStream.bufferedReader()
                 val buf = CharArray(4096)
-                var total = 0
+                var total = 0L
                 while (true) {
                     val n = reader.read(buf)
                     if (n <= 0) break
                     total += n
-                    if (total > 200_000) { proc.destroyForcibly(); sb.append("\n…输出超200KB已截断…"); break }
-                    sb.append(buf, 0, n)
+                    // ★ 实时：每读到一块立即进缓冲，外部立刻可见（这就是"真实时"的关键）
+                    t.append(String(buf, 0, n))
+                    if (total > 512_000L) {
+                        proc.destroyForcibly()
+                        t.terminated = true
+                        t.appendTail("\n…输出超 512KB 已截断并终止进程…")
+                        break
+                    }
                 }
                 val waitOk = proc.waitFor(5, TimeUnit.MINUTES)
-                if (!waitOk) { proc.destroyForcibly(); t.output = sb.toString().take(100_000) + "\n⚠️ 任务超时（5分钟）已终止"; t.ok = false }
-                else { t.output = sb.toString().take(100_000).ifBlank { "(无输出)" }; t.ok = proc.exitValue() == 0 }
+                if (!waitOk) {
+                    proc.destroyForcibly()
+                    t.terminated = true
+                    t.appendTail("\n⚠️ 任务超时（5分钟）已终止")
+                    t.ok = false
+                } else {
+                    t.exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    t.ok = t.exitCode == 0
+                    if (t.snapshot().isBlank()) t.appendTail("(无输出)")
+                }
             } catch (e: Exception) {
-                t.output = "❌ 执行失败：${e.message}"
-                t.ok = false
+                // ★ v1.290 若已主动中止/已判定失败，别再补一条"Bad file descriptor"之类的噪音错误
+                if (!t.terminated) {
+                    t.appendTail("❌ 执行失败：${e.message}")
+                    t.ok = false
+                }
             } finally {
                 t.done = true
+                t.proc = null   // ★ 及时释放句柄，避免长期持有已结束进程
             }
-        }.start()
-        return "✅ 异步任务已启动\n🆔 ID: $id\n📋 命令: $cmd\n\n稍后发 terminal_status(id=$id) 查询执行结果"
+        }, "qt-term-$id")
+        th.isDaemon = true
+        th.start()
+        return "✅ 异步任务已启动（输出实时可查）\n🆔 ID: $id\n📋 命令: $cmd\n\n" +
+            "· 模型侧：terminal_status(id=$id) 随时查当前进度\n" +
+            "· 前端侧：/api/terminal/stream?id=$id 可实时滚动看日志"
     }
 
-    /** 查询异步任务状态 */
+    /** 查询异步任务状态（★ v1.290：运行中也返回已产生的部分输出，不再是"请等待"空话） */
     fun asyncStatus(id: String): String {
         val t = asyncTasks[id] ?: return "❌ 任务不存在或已过期（task-xxx）"
+        val secs = (System.currentTimeMillis() - t.startedAt) / 1000
+        val snap = t.snapshot()
         return if (!t.done) {
-            "⏳ 任务运行中…（已执行 ${(System.currentTimeMillis() - t.startedAt) / 1000} 秒）\n📋 命令: ${t.cmd}\n\n请等待几秒后再查"
+            val idle = (System.currentTimeMillis() - t.lastOutputAt) / 1000
+            buildString {
+                append("⏳ 任务运行中…（已执行 ${secs} 秒")
+                if (idle >= 3) append("，已 ${idle} 秒无新输出")
+                append("）\n📋 命令: ${t.cmd}\n")
+                if (snap.isNotBlank()) {
+                    append("📤 当前输出（实时，共 ${t.totalBytes} 字节）：\n")
+                    append(snap.takeLast(4000))
+                    append("\n\n…仍在运行，稍后再查可看到更多")
+                } else {
+                    append("📤 暂无输出（进程可能还在启动或静默执行中）")
+                }
+            }
         } else {
-            "✅ 任务完成\n📋 命令: ${t.cmd}\n⏱ 耗时: ${(System.currentTimeMillis() - t.startedAt) / 1000} 秒\n📤 输出:\n${t.output}"
+            buildString {
+                append(if (t.ok) "✅ 任务完成" else "❌ 任务结束（退出码 ${t.exitCode}）")
+                append("\n📋 命令: ${t.cmd}\n⏱ 耗时: ${secs} 秒\n📤 输出:\n")
+                append(snap.take(100_000).ifBlank { "(无输出)" })
+            }
         }
     }
+
+    /** ★ v1.290 供前端轮询/SSE 用的结构化状态 */
+    fun asyncStatusData(id: String): Map<String, Any?>? {
+        val t = asyncTasks[id] ?: return null
+        return mapOf(
+            "id" to t.id,
+            "cmd" to t.cmd,
+            "done" to t.done,
+            "ok" to t.ok,
+            "exitCode" to t.exitCode,
+            "running" to !t.done,
+            "elapsedSec" to (System.currentTimeMillis() - t.startedAt) / 1000,
+            "idleSec" to (System.currentTimeMillis() - t.lastOutputAt) / 1000,
+            "bytes" to t.totalBytes,
+            "output" to t.snapshot()
+        )
+    }
+
+    /** ★ v1.290 SSE 增量：取 id 任务自 offset 之后的新输出 */
+    fun asyncDelta(id: String, offset: Int): Triple<Boolean, String, Int>? {
+        val t = asyncTasks[id] ?: return null
+        val (delta, next) = t.deltaFrom(offset)
+        return Triple(t.done, delta, next)
+    }
+
+    /** ★ v1.290 供前端/Agent 直接启动任务（返回 AsyncTask 供 SSE 使用） */
+    fun startAsyncTask(cmd: String): AsyncTask? {
+        val msg = startAsync(cmd)
+        if (!msg.startsWith("✅")) return null
+        return asyncTasks.values.lastOrNull { it.cmd == cmd }
+    }
+
+    /** 列出所有异步任务（管理员排查用，只给摘要不给全量输出） */
+    fun listAsync(): List<Map<String, Any?>> = asyncTasks.values.sortedByDescending { it.startedAt }.map {
+        mapOf(
+            "id" to it.id, "cmd" to it.cmd.take(200), "done" to it.done, "ok" to it.ok,
+            "exitCode" to it.exitCode, "bytes" to it.totalBytes,
+            "elapsedSec" to (System.currentTimeMillis() - it.startedAt) / 1000
+        )
+    }
+
     /** 清理过期异步任务（完成超过10分钟移除） */
     fun cleanupAsync() {
         val now = System.currentTimeMillis()
-        asyncTasks.entries.removeIf { (_, t) -> t.done && now - t.startedAt > 10 * 60 * 1000L }
+        // ★ v1.290 修正口径：原来用 startedAt 判断，"跑了 11 分钟才结束"的任务会被立刻清掉，
+        //   导致前端刚拿到结束状态再查就 404。改用 lastOutputAt（无输出则用 startedAt）计时。
+        asyncTasks.entries.removeIf { (_, t) ->
+            t.done && now - (if (t.lastOutputAt > 0) t.lastOutputAt else t.startedAt) > 10 * 60 * 1000L
+        }
+    }
+
+    /**
+     * ★ v1.290 主动中止异步任务（原来只能等 5 分钟超时，长命令如 docker pull 完全无法打断）
+     * 返回 (是否找到任务, 提示语)
+     */
+    fun stopAsync(id: String): Pair<Boolean, String> {
+        val t = asyncTasks[id] ?: return false to "任务不存在或已过期"
+        if (t.done) return true to "任务已结束，无需中止"
+        val p = t.proc
+        if (p == null) return true to "任务正在启动中，请稍后再试"
+        return try {
+            p.destroy()                                  // SIGTERM，先礼
+            if (!p.waitFor(1500, TimeUnit.MILLISECONDS)) p.destroyForcibly()  // 再兵
+            t.terminated = true
+            t.ok = false
+            t.appendTail("\n⛔ 已被手动中止")
+            true to "已中止任务 $id"
+        } catch (e: Exception) {
+            false to "中止失败：${e.message}"
+        }
     }
 
     /** 一次性执行命令（不建会话，用于工作流/技能；危险拦截+超时） */
