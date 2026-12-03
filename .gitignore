@@ -47,3 +47,6 @@ backup/
 # 本地私有（内网/凭据，不进任何远程）
 DEV_GUIDE.local.md
 *.local.md
+
+# 内网推送脚本（含私钥路径/端口，仅本地）
+push_to_qitong.sh
