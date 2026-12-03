@@ -50,3 +50,4 @@ DEV_GUIDE.local.md
 
 # 内网推送脚本（含私钥路径/端口，仅本地）
 push_to_qitong.sh
+.internal_env_notes.md
