@@ -232,6 +232,11 @@ git push origin master
 
 ### 7.1 本地自建 Gitea（内网开发协作仓库，与工程师协作专用）
 
+> **仓库分工（2026-12-04 修正，别搞错）**
+> - **Docker 服务器版** → `qitong-Docker-1/qitong-Docker-xs`（本项目，remote 名 `gitea-docker`）
+> - **Android APP 版** → `qitong-Docker-1/qitong-app-1`（remote 名 `gitea-app`）
+
+
 **⚠️ 铁律（用户 2026-12-03 明确）：本地 Gitea 与线上仓库严格隔离**
 
 | 仓库 | 定位 | 敏感信息 |
@@ -248,7 +253,7 @@ git push origin master
 # <地址见 DEV_GUIDE.local.md>
 # 私钥：/root/.ssh/<见 local>
 
-cd 工作区 && bash push_to_qitong.sh     # 一键推本地 Gitea
+cd 工作区 && bash push_to_gitea.sh     # 一键推本地 Gitea（master+internal）
 ```
 
 - remote 名：`qitong`；默认分支：`master`
