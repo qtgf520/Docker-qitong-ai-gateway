@@ -43,3 +43,7 @@ backup/
 # deploy keys (never commit)
 .deploy_key*
 *.deploy_key*
+
+# 本地私有（内网/凭据，不进任何远程）
+DEV_GUIDE.local.md
+*.local.md

@@ -236,7 +236,7 @@ git push origin master
 
 | 仓库 | 定位 | 敏感信息 |
 |---|---|---|
-| **本地 Gitea**（`qitong.pve.qtvpn.com:30280`）| 内网开发协作、和工程师一起开发 | **可以放任何密码、密钥、重要文件、.bashrc、db 配置、私钥等**，不脱敏 |
+| **本地 Gitea**（地址见 `DEV_GUIDE.local.md`）| 内网开发协作、和工程师一起开发 | **可以放任何密码、密钥、重要文件、.bashrc、db 配置、私钥等**，不脱敏 |
 | **线上 GitHub / GitCode** | 公开发布区 | **严禁任何敏感信息**（token/jks/密码/内网 IP/账号），只放脱敏代码 |
 
 - 同一份代码可同时推两边，但**推线上前必须过一遍脱敏检查**（git status + grep token/password）。
@@ -244,9 +244,9 @@ git push origin master
 
 **连接配置（已完成，直接用）**
 ```bash
-# 仓库地址（Gitea SSH 端口是 30222，不是 22；公网 22 不通）
-# ssh://gitea@qitong.pve.qtvpn.com:30222/qitong-Docker-1/qitong-app-1.git
-# 私钥：/root/.ssh/qitong_app1_deploy（ed25519，chmod 600，已加进仓库 Deploy Keys「Operit部署开发1」）
+# 仓库地址（SSH 端口见 local，公网 22 不通）
+# <地址见 DEV_GUIDE.local.md>
+# 私钥：/root/.ssh/<见 local>
 
 cd 工作区 && bash push_to_qitong.sh     # 一键推本地 Gitea
 ```
@@ -254,8 +254,7 @@ cd 工作区 && bash push_to_qitong.sh     # 一键推本地 Gitea
 - remote 名：`qitong`；默认分支：`master`
 - 推送成功标志：`* [new branch] master -> master` 或 `xxx..yyy master -> master`
 - 私钥放 `/root/.ssh/`（工作区外），`.gitignore` 已屏蔽 `.deploy_key*`
-- 内网 PVE 宿主 IP：`192.168.2.105`（8006 PVE 管理口、30280 Gitea HTTP、30222 Gitea SSH）
-- 从 kali 跳板（`ssh -p 30028 root@qitong.pve.qtvpn.com`）可内网访问 192.168.2.105
+- ⚠️ **内网 IP / 具体端口 / 私钥路径 / 跳板信息全部写在 `DEV_GUIDE.local.md`（已 gitignore，不进任何远程）**，本文档保持脱敏可安全推线上
 
 ---
 
