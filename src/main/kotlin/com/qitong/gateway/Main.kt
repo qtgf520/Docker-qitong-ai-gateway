@@ -179,6 +179,8 @@ fun main(args: Array<String>) {
         }
     }
     runCatching { database.seedUpdateLogsIfEmpty() }
+    // ★ v1.294 启动时扫描过期订阅（plan 降回 free）
+    runCatching { database.sweepExpiredSubs() }
     // ★ v1.166 免费用户额度补全（老库 plan='free' 且 quota_limit=0 的用户补 10 万，与新注册逻辑对齐）
     runCatching {
         val fixed = database.fixFreeUserQuotas()

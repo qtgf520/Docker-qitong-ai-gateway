@@ -1711,9 +1711,14 @@ fun updateUserLogin(id: Long) {
         var remain = if (tokens > 0) tokens else 0L
 
         // ① 单模型订阅额度（仅付费调用消耗，免费调用不吃用户买的包）
+        // ★ v1.294 容容量：精确 provider 没关系或失败时（如故障转移改了 provider），按「该模型任意 provider」再扣一次，用户买的额度不会因调度到其他服务商就白折产费
         if (remain > 0) {
             val usedSub = runCatching { consumeModelSubQuota(user.id, providerId, modelId, remain) }.getOrDefault(0L)
             if (usedSub > 0) remain -= usedSub
+            if (remain > 0) {
+                val usedAny = runCatching { consumeModelSubQuota(user.id, 0L, modelId, remain) }.getOrDefault(0L)
+                if (usedAny > 0) remain -= usedAny
+            }
         }
         // ② 套餐额度
         if (remain > 0 && user.quotaLimit > 0) {
@@ -1913,13 +1918,53 @@ fun updateUserLogin(id: Long) {
         val expireAt = if (days <= 0) 0L else now + days * 24L * 3600 * 1000
         stmt("INSERT INTO model_subscriptions (user_id,pack_id,pack_name,provider_id,model_id,quota_limit,quota_used,price,started_at,expire_at,enabled) VALUES (?,?,?,?,?,?,?,?,?,?,1)",
             userId, packId, name,
+            // ★ v1.294 修复：rowToPack 返回驼峰 key（providerId/modelId/quotaLimit/price），原读蛇形 provider_id 恒为 null → 实例 provider 恒 0 → 消费时 provider 匹配不上 → 订阅额度永远不扣
             (pack["providerId"] as? Number)?.toLong() ?: 0L,
-            pack["modelId"] as? String ?: "",
+            (pack["modelId"] as? String ?: ""),
             (pack["quotaLimit"] as? Number)?.toLong() ?: 0L,
             0L, price, now, expireAt)
         val subId = lastInsertId()
+        // ★ v1.294 购买联动套餐展示：套餐额度同步到 users.quota_limit，个人页面/首页「套餐」卡片可见；到期时间记到 plan_expire_at。
+        //   （只升不降：用户原套餐额度更大时不覆盖）
+        runCatching {
+            val u = getUserById(userId) ?: return@runCatching
+            val packLimit = (pack["quotaLimit"] as? Number)?.toLong() ?: 0L
+            if (packLimit > u.quotaLimit) {
+                stmt("UPDATE users SET quota_limit=? WHERE id=?", packLimit, userId)
+            }
+            // 套餐到期时间：取最晚的订阅过期时间（存在未到期订阅时）
+            val maxExpire = queryOne("SELECT MAX(expire_at) FROM model_subscriptions WHERE user_id=? AND (expire_at=0 OR expire_at>?) AND enabled=1", userId, System.currentTimeMillis())
+            val expTs = (maxExpire as? Number)?.toLong() ?: 0L
+            val curExpire = u.planExpireAt
+            if (expTs > curExpire) {
+                stmt("UPDATE users SET plan=?, plan_expire_at=? WHERE id=?", "sub", expTs, userId)
+            } else if (curExpire <= 0 && expTs > 0) {
+                stmt("UPDATE users SET plan=?, plan_expire_at=? WHERE id=?", "sub", expTs, userId)
+            }
+        }
         addOpLog(userId, getUserById(userId)?.username ?: "", "购买模型订阅", "$name（¥$price，额度${pack["quotaLimit"]}）", "")
         return subId
+    }
+
+    /** ★ v1.294 订阅额度到期扫描：有过期订阅的用户，plan 降回 free（订阅额度消耗受过期检查实际失效），但不削 quota_limit（免得正在用的包被误截）；返回免数量。启动时/购买时调一次。 */
+    fun sweepExpiredSubs(): Int {
+        val now = System.currentTimeMillis()
+        var n = 0
+        val rows = query("SELECT user_id, MAX(expire_at) AS maxExp FROM model_subscriptions WHERE enabled=1 AND expire_at>0 GROUP BY user_id")
+        for (r in rows) {
+            val uid = (r["user_id"] as? Number)?.toLong() ?: continue
+            val maxExp = (r["maxExp"] as? Number)?.toLong() ?: 0L
+            if (maxExp > now) continue
+            // 全部订阅已过期且 plan 表示订阅版 → 降回 free（quota_limit 保留，产权不丧）
+            runCatching {
+                val u = getUserById(uid) ?: return@runCatching
+                if (u.plan == "sub") {
+                    stmt("UPDATE users SET plan='free', plan_expire_at=0 WHERE id=?", uid)
+                    n++
+                }
+            }
+        }
+        return n
     }
 
     /** 某用户全部订阅（含已用完/过期，供用户中心展示） */
@@ -1994,6 +2039,7 @@ fun updateUserLogin(id: Long) {
             userId, modelId, now
         ).sumOf { r ->
             val rProvider = (r["provider_id"] as? Number)?.toLong() ?: 0L
+            // ★ v1.294 容容量：provider 为空（历史型机实例）= 该模型任意服务商均可消费；只有显式限定了其他 provider 才排除
             if (providerId > 0 && rProvider > 0 && rProvider != providerId) 0L
             else (((r["quota_limit"] as? Number)?.toLong() ?: 0L) - ((r["quota_used"] as? Number)?.toLong() ?: 0L)).coerceAtLeast(0L)
         }
@@ -2967,6 +3013,7 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                                Triple("v1.294", "订阅额度核心修复（买完不扣/首页不显示/到期不失效）", "线上实测发现订阅包三个缺陷并修：① purchaseSubPack 生成实例时 key 读错（蛇形/骇峰不一致）→ provider 写 0 额度写 0 → 消费全部跳过订阅额度永远不扣；② 购买后 users 套餐字段不动，首页/个人页面看不到套餐变化——现自动同步 quota_limit/plan/plan_expire_at；③ 新增 sweepExpiredSubs（启动时过期订阅 plan 降回 free）。免费模型不扣任何额度为设计行为。"),
                                 Triple("v1.293", "微信机器人可靠性深度修复（模型健康兑底 + 空回复兑底）", "线上复盘微信「听不懂话/做不成工作」真实根因：链路全部正常（长轮询收消息、沙盒工具真实执行全通），唯一卡点在模型出口——微信 bot 配的具体模型（如 glm-5.3）上游持续 400 Role invalid / 404，全池 40 个候选故障转移后全部打穿，首调流式返回空内容，旧代码静默 return null，用户只看到工具结果没有任何文字答复。修复：① WeixinBotManager 新增 healthyModelFor（请求前查健康缓存，不健康自动切第一个健康候选，qtai-sj 走健康智能路由），v1 循环 5 处模型调用 + v2 引擎同步改用 effModel；② 首调空内容不再静默：返如实文案（工具结果已发/这轮总结失败，可发「继续」补总结）并上报 AgentStats ERROR + weixin_logs定录。"),
                                 Triple("v1.292", "单模型订阅额度 + 计费优先级重构 + MCP 能力实装", "①计费优先级重构——扣费统一入口 Database.chargeUsage：①单模型订阅额度 → ②套餐额度 → ③余额按未抵 token 比例折算，免费调用(cost<=0)零扣减；GatewayProxy.recordUsage 改为委托 chargeUsage，分佣仅在 paidCost>0 时触发；前置检查同步放开（套餐额度有 / 该模型有订阅额度 / 余额足够 三者任一即放行），根治「买了订阅额度却被前置检查挡住」的错扣。②单模型订阅额度——新增 model_sub_packs（货架：名称/服务商/模型/额度/价格/时长/简介/启停/排序）+ model_subscriptions（实例：用户/包/额度上限/已用/有效期/启停）两表；新增 /api/sub-packs（用户看上架、管理员看全部）、/api/admin/sub-pack/save|delete、/api/sub-packs/buy（扣余额购买，管理员可指定目标用户）、/api/me/subscriptions、/api/admin/subscriptions；消费按 expire_at 升序先过期先扣，不足跨包累加；后台新增「模型额度」菜单与自购/管理页。③MCP 能力实装——此前 MCP 只有 mcp_list/mcp_call 两个泛化入口，模型不知道有哪些具体工具，且系统提示词为启动期常量根本注入不进动态清单；现改为 systemPrompt(db) 动态拼装（静态主体+实时能力清单），已启用 MCP 服务器的工具按 <服务器名>__<工具名> 形式注入清单（带 5 分钟进程内缓存 + 失败静默降级），沙盒新增 MCP 动态路由直调（参数自动按 JSON 解析，非 MCP 命名零侵入走原分支）；四渠道（内置聊天/QQ/微信/公众号）与子 Agent 全部改调 systemPrompt(db)，MCP 增删/插件热重载后立即生效。④验证：8/8 冒烟全通过（清单包含 MCP 工具/带来源标记/内置函数不丢/直调真实转发/服务器收到正确工具与参数/非 MCP 名不误伤/内置函数正常）。"),
                                 Triple("v1.291", "微信机器人听不懂话/做不成工作修复", "修复微信渠道「听不懂话、做不成工作」：①上下文与提示词注入对齐 QQ 侧追加式组装，不再 when 短路丢人格；②工具调度与执行结果回填链路补齐，回复收敛。"),

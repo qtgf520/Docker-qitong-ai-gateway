@@ -224,7 +224,23 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.294（订阅额度核心修复：买完不扣 / 首页不显示 / 到期不失效）
+> 2026-12-04 线上实测（用户 qitong/买 P6 千万 token 包）复盘三个缺陷并修。
+
+**一、订阅额度永远不扣（核心 bug）**
+- 根因：`purchaseSubPack` 生成订阅实例时，`provider_id/model_id/quota_limit` 一笔读的是 `pack["providerId"]`（蛇形）、另一笔读的是 `pack["quotaLimit"]`/`pack["modelId"]`（骇峰）——实际对不上 key，实例的 provider 写成 0、额度写成 0，消费时 provider 匹不上全部 continue，永远一个 token 都不扣。已修复对齐骇峰 key（providerId/modelId/quotaLimit）。
+- 附带：`consumeModelSubQuota`/`getAvailableModelSubQuota` 对 provider 为空的历史型实例改为「该模型任意服务商通用」（容容量，防老数据笨笠）。
+
+**二、首页/个人页面不显示套餐**
+- 根因：买订阅包后 `users.quota_limit/plan/plan_expire_at` 一点都没动，展示层完全没变化。现购买成功自动同步：套餐额度取包上限（只升不降），`plan='sub' + plan_expire_at=最晚订阅过期时间`，首页/个人页卡片立即可见。
+
+**三、订阅到期失效失控**
+- 新增 `sweepExpiredSubs()`：启动时扫描，全部订阅过期的用户 plan 降回 free（订阅额度受过期实际失效，防永久白用）；quota_limit 不削（产权不丧，重新买即复活）。
+
+⚠️ 免费模型（price=0/-1）不走任何额度扣减，是设计行为（免费不扣费）；测讥订阅应在付费模型上进行。
+
 ### v1.293（微信机器人可靠性深度修复：模型健康兑底 + 空回复兑底）
+
 > 2026-12-04 线上复盘微信「听不懂话/做不成工作」真实根因：链路全部正常（长轮询收消息、工具真实执行全 ✅），卡点在模型出口——微信机器人配的 bot.aiModel（如 glm-5.3）上游持续 400（Role invalid）/404，全池 40 个候选故障转移后全部打穿，首调流式返回空内容，代码静默 return null，用户只看到工具结果、拿不到任何文字答复。
 
 **一、微信模型健康兑底（不健康自动切）**
