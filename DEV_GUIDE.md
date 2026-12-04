@@ -321,6 +321,9 @@ cd 工作区 && bash push_to_gitea.sh     # 一键推本地 Gitea（master+inter
 | 52 | **批量删测试数据误杀真实用户数据（v1.297 严重事故）** | 清理自测 API key 时用 `delete from api_keys where key like 'sk-qt-%'`，把系统自动生成的用户 key（同前缀）24 条真实生产 key 一并删除，14+ 用户瞬间无法调用 | **铁律：禁止用 LIKE 模糊条件删业务数据表**。清理测试数据必须枚举精确 key 白名单（如 `key in ('sk-qt-reg1.297',...)`）；删除前先 `select` 打印将删记录人工核对条数与 label；批量删除前必须先 `cp gateway.db` 快照。误删恢复路径：服务器 `data/gateway.db.bak_v1285_*` 等历史备份按主键 `insert or replace` 补回（表结构须先比对一致） |
 | 53 | **SSE 响应漏 `data: ` 前缀客户端显示空白** | 额度耗尽提示的流式分支直接 write 裸 JSON，客户端按 SSE 协议解析不到内容 → 用户看到空白 | 任何 SSE 下发必须 `writeFully(("data: " + json + "\n\n").toByteArray())`，结尾补 `data: [DONE]`；改流式响应后务必用真实 stream:true 请求验证解析出的文本非空 |
 | 54 | **数值 0 被当「未配置」导致无法关闭功能** | 免费额度 `quota_limit=0` 被 `if (limit > 0) ... else 默认值` 回填成 10 万，管理员想彻底关闭免费额度做不到 | 「值可合法为 0」的配置必须用独立 `inited` 标记区分「从未初始化」与「显式设为 0」，不能靠 `>0` 判断；写入侧同步打 inited 标记 |
+| 55 | **点灯把模型置顶顶掉池首（v1.299）** | 用户语义「点灯=立即切到这个模型，但池顺序不变」，原实现 `list.remove+add(0)` 放到池首，导致故障转移第一优先被篡改 | 已在池内：只写 `active_model_key`，顺序零改动；不在池内：`list.add(modelKey)` 追加尾部。**任何"切换"类操作都不得隐式改池顺序** |
+| 56 | **新页面渲染完成后仍显示「加载中」，误判为 JS 坏** | v1.299 调度大脑卡片快照里显示"加载中..."，实际 `sdBody.innerHTML` 已有 53K 字符——是**旧页面实例的缓存快照** | 排查"渲染没出来"先取 `document.getElementById(x).innerHTML.length` 看真实 DOM，别只信 snapshot 文本；比较长度>0 即已渲染，再强制硬刷新确认 |
+| 57 | **大模型决策类集成必须带「候选白名单校验 + 超时 + 缓存 + 兜底」四件套** | SmartDispatcher 若直接采信大脑返回的任意 key，大脑幻觉一个不存在的模型会导致请求彻底失败 | ①返回 key 必须 `in candidates` 才采用；②`withTimeoutOrNull(14s)`；③结果缓存 20s 省 token；④任何异常/超时返回 null 走原有排序。**接入 LLM 决策的功能一律按此四件套实现** |
 
 ---
 
@@ -559,3 +562,37 @@ NO_CALL_FALLBACK / EMPTY_REPLY / ERROR
 2. **编辑工具返回的 diff 会错位显示**：实际文件仍需 `read_file_part` 复核括号闭合，不能只信 diff。
 3. **`cleanupAsync` 用 `startedAt` 计时是错的**：长任务刚结束就被清理 → 前端 404；应用 `lastOutputAt`。
 4. 异步任务表没有容量护栏时，前端从未调用清理 → 长期运行必 OOM；现加 60/200 两档护栏。
+
+## 18. v1.299 变更记录（2026-12-05）：智能调度大脑 + 模型额度卡密 + 订单可改删 + 套餐实时人数 + 服务商高级配置
+
+### 18.1 新增文件
+
+| 文件 | 职责 |
+|---|---|
+| `http/SmartDispatcher.kt` | qtai-sj 智能调度大脑。`isEnabled(db,uid)` / `brainModelKey(db,uid)` / `decide(db,uid,candidates)`。缓存 20s、超时 14s、候选白名单校验、失败返 null 走原排序 |
+
+### 18.2 新增/变更数据表字段
+
+| 表 | 新增字段 | 说明 |
+|---|---|---|
+| `providers` | `context_len` / `max_context_len` / `gen_params` / `rate_limit_rpm` / `max_concurrency` / `key_pool_enabled` / `key_pool` | 前 2 个单位 token（前端按 k 输入 ×1000）；`gen_params` 为 JSON 字符串 `{"max_tokens":{"enabled":true,"value":4096},...}`；`key_pool` 换行分隔 |
+| `recharge_cards` | `kind` / `model_id` / `provider_id` / `quota_tokens` / `valid_days` | `kind` ∈ `balance` / `model_quota` |
+
+迁移约定：一律 `ALTER TABLE ... ADD COLUMN`，执行前用 pragma 检查列是否已存在，重复执行安全。
+
+### 18.3 新增接口
+
+| 接口 | 权限 | 用途 |
+|---|---|---|
+| `GET/POST /api/qtai/dispatch` | 登录 | 查询 / 保存智能调度开关与大脑模型 |
+| `POST /api/admin/subscription/update` | admin | 管理员修改订阅订单 |
+| `POST /api/admin/subscription/delete` | admin | 单条/批量删除订阅订单 |
+| `POST /api/admin/cards/delete` | admin | 多选删除卡密（body `{codes:[...]}`） |
+| `POST /api/admin/cards/gen` | admin | 扩展支持 `kind/modelId/providerId/quotaTokens/validDays` |
+
+### 18.4 关键语义（不可回退）
+
+- **点灯不置顶**：`userForceModel` 只在不在池时 `add` 到尾，存在时只改 `active_model_key`。管理员分支同此。
+- **卡密兑换模型额度卡**：写 `model_subscriptions`，`pack_name="卡密开通·<modelId>"`，**不动余额**。
+- **`getPlanDefs` 实时统计**：`userCount` 按 `users.plan = code` 数，结果降序。
+- **生成参数只注入含 `messages` 的请求**，`max_tokens` 受 `max_context_len` 收缩，避免影响 embedding/图片等接口。

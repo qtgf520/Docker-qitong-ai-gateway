@@ -194,6 +194,14 @@ class Database(private val dbPath: String) {
             // 兼容旧库：补齐 owner_id（0=系统资源，>0=用户私有）与权限列
             try { st.executeUpdate("ALTER TABLE providers ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE providers ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            // ★ v1.299 服务商级高级配置
+            try { st.executeUpdate("ALTER TABLE providers ADD COLUMN context_len INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE providers ADD COLUMN max_context_len INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE providers ADD COLUMN gen_params TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE providers ADD COLUMN rate_limit_rpm INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE providers ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE providers ADD COLUMN key_pool_enabled INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE providers ADD COLUMN key_pool TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE models ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE models ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE models ADD COLUMN price REAL NOT NULL DEFAULT 0") } catch (_: Exception) {}
@@ -230,6 +238,12 @@ class Database(private val dbPath: String) {
                     created_at INTEGER NOT NULL
                 )"""
             )
+            // ★ v1.299 卡密支持「模型额度卡」类型：kind=balance(充值) | model_quota(模型额度)
+            try { st.executeUpdate("ALTER TABLE recharge_cards ADD COLUMN kind TEXT NOT NULL DEFAULT 'balance'") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE recharge_cards ADD COLUMN model_id TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE recharge_cards ADD COLUMN provider_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE recharge_cards ADD COLUMN quota_tokens INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE recharge_cards ADD COLUMN valid_days INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE token_usage ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE token_usage ADD COLUMN cost REAL NOT NULL DEFAULT 0") } catch (_: Exception) {}
 
@@ -1022,7 +1036,14 @@ class Database(private val dbPath: String) {
         supportsSystemRole = (r["supports_system_role"] as? Number)?.toInt() == 1,
         customId = r["custom_id"] as? String ?: "",
         ownerId = (r["owner_id"] as? Number)?.toLong() ?: 0,
-        isPublic = (r["is_public"] as? Number)?.toInt() == 1
+        isPublic = (r["is_public"] as? Number)?.toInt() == 1,
+        contextLen = (r["context_len"] as? Number)?.toLong() ?: 0,
+        maxContextLen = (r["max_context_len"] as? Number)?.toLong() ?: 0,
+        genParams = r["gen_params"] as? String ?: "",
+        rateLimitRpm = (r["rate_limit_rpm"] as? Number)?.toInt() ?: 0,
+        maxConcurrency = (r["max_concurrency"] as? Number)?.toInt() ?: 0,
+        keyPoolEnabled = (r["key_pool_enabled"] as? Number)?.toInt() == 1,
+        keyPool = r["key_pool"] as? String ?: ""
     )
 
     private fun rowToModel(r: Map<String, Any?>) = AiModel(
@@ -1075,16 +1096,18 @@ class Database(private val dbPath: String) {
 
     fun addProvider(p: Provider): Long {
         stmt(
-            "INSERT INTO providers (name,type,base_url,port,api_key,is_enabled,order_index,chat_path,supports_system_role,custom_id,owner_id,is_public) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            p.name, p.type, p.baseUrl, p.port, p.apiKey, if (p.isEnabled) 1 else 0, p.orderIndex, p.chatPath, if (p.supportsSystemRole) 1 else 0, p.customId, p.ownerId, if (p.isPublic) 1 else 0
+            "INSERT INTO providers (name,type,base_url,port,api_key,is_enabled,order_index,chat_path,supports_system_role,custom_id,owner_id,is_public,context_len,max_context_len,gen_params,rate_limit_rpm,max_concurrency,key_pool_enabled,key_pool) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            p.name, p.type, p.baseUrl, p.port, p.apiKey, if (p.isEnabled) 1 else 0, p.orderIndex, p.chatPath, if (p.supportsSystemRole) 1 else 0, p.customId, p.ownerId, if (p.isPublic) 1 else 0,
+            p.contextLen, p.maxContextLen, p.genParams, p.rateLimitRpm, p.maxConcurrency, if (p.keyPoolEnabled) 1 else 0, p.keyPool
         )
         return lastInsertId()
     }
 
     fun updateProvider(p: Provider) {
         stmt(
-            "UPDATE providers SET name=?,type=?,base_url=?,port=?,api_key=?,is_enabled=?,order_index=?,chat_path=?,supports_system_role=?,custom_id=?,owner_id=?,is_public=? WHERE id=?",
-            p.name, p.type, p.baseUrl, p.port, p.apiKey, if (p.isEnabled) 1 else 0, p.orderIndex, p.chatPath, if (p.supportsSystemRole) 1 else 0, p.customId, p.ownerId, if (p.isPublic) 1 else 0, p.id
+            "UPDATE providers SET name=?,type=?,base_url=?,port=?,api_key=?,is_enabled=?,order_index=?,chat_path=?,supports_system_role=?,custom_id=?,owner_id=?,is_public=?,context_len=?,max_context_len=?,gen_params=?,rate_limit_rpm=?,max_concurrency=?,key_pool_enabled=?,key_pool=? WHERE id=?",
+            p.name, p.type, p.baseUrl, p.port, p.apiKey, if (p.isEnabled) 1 else 0, p.orderIndex, p.chatPath, if (p.supportsSystemRole) 1 else 0, p.customId, p.ownerId, if (p.isPublic) 1 else 0,
+            p.contextLen, p.maxContextLen, p.genParams, p.rateLimitRpm, p.maxConcurrency, if (p.keyPoolEnabled) 1 else 0, p.keyPool, p.id
         )
     }
 
@@ -1920,8 +1943,11 @@ fun updateUserLogin(id: Long) {
     fun getUserBalance(userId: Long): Double = getUserById(userId)?.balance ?: 0.0
 
     // ============ v1.143 充值卡密 ============
-    /** 批量生成卡密（返回生成的明文卡密列表） */
-    fun genRechargeCards(amount: Double, count: Int, batch: String, createdBy: Long): List<String> {
+    /** 批量生成卡密（返回生成的明文卡密列表）
+     *  ★ v1.299 kind=balance（余额卡，用 amount）/ model_quota（模型额度卡，用 modelId+quotaTokens+validDays） */
+    fun genRechargeCards(amount: Double, count: Int, batch: String, createdBy: Long,
+                         kind: String = "balance", modelId: String = "", providerId: Long = 0L,
+                         quotaTokens: Long = 0L, validDays: Int = 0): List<String> {
         val list = mutableListOf<String>()
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         val rnd = java.util.Random()
@@ -1930,8 +1956,8 @@ fun updateUserLogin(id: Long) {
             for (j in 1..16) sb.append(chars[rnd.nextInt(chars.length)])
             val code = "QT" + sb.toString()
             try {
-                stmt("INSERT INTO recharge_cards (code,amount,batch,created_by,created_at) VALUES (?,?,?,?,?)",
-                    code, amount, batch, createdBy, System.currentTimeMillis())
+                stmt("INSERT INTO recharge_cards (code,amount,batch,created_by,created_at,kind,model_id,provider_id,quota_tokens,valid_days) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    code, amount, batch, createdBy, System.currentTimeMillis(), kind, modelId, providerId, quotaTokens, validDays)
                 list.add(code)
             } catch (_: Exception) {}
         }
@@ -1949,35 +1975,83 @@ fun updateUserLogin(id: Long) {
                 "batch" to (row["batch"] as? String ?: ""),
                 "usedBy" to ((row["used_by"] as? Number)?.toLong() ?: 0L),
                 "usedAt" to ((row["used_at"] as? Number)?.toLong() ?: 0L),
-                "createdAt" to ((row["created_at"] as? Number)?.toLong() ?: 0L)
+                "createdAt" to ((row["created_at"] as? Number)?.toLong() ?: 0L),
+                "kind" to ((row["kind"] as? String) ?: "balance"),
+                "modelId" to ((row["model_id"] as? String) ?: ""),
+                "providerId" to ((row["provider_id"] as? Number)?.toLong() ?: 0L),
+                "quotaTokens" to ((row["quota_tokens"] as? Number)?.toLong() ?: 0L),
+                "validDays" to ((row["valid_days"] as? Number)?.toInt() ?: 0)
             )
         }
     }
-    /** 兑换卡密：成功返回充值金额，失败返回 null（无效/已用） */
-    fun redeemRechargeCard(code: String, userId: Long): Double? {
+    /** ★ v1.299 删除卡密（支持批量；已用的也可删） */
+    fun deleteRechargeCards(codes: List<String>): Int {
+        if (codes.isEmpty()) return 0
+        var n = 0
+        codes.forEach { c ->
+            val code = c.trim()
+            if (code.isNotEmpty()) {
+                try { stmt("DELETE FROM recharge_cards WHERE code=?", code); n++ } catch (_: Exception) {}
+            }
+        }
+        return n
+    }
+    /** 兑换卡密：成功返回充值金额，失败返回 null（无效/已用）
+     *  ★ v1.299 对于 model_quota 类型卡密，直接为用户开通对应模型额度包，返回值 0.0（不增加余额） */
+    fun redeemRechargeCard(code: String, userId: Long): Double? =
+        redeemRechargeCardEx(code, userId)?.first
+
+    /** ★ v1.299 兑换卡密扩展：返回 (金额, 提示语)。model_quota 卡直接开通模型额度，金额记 0 */
+    fun redeemRechargeCardEx(code: String, userId: Long): Pair<Double, String>? {
         val c = code.trim().uppercase()
         val rows = query("SELECT * FROM recharge_cards WHERE code=?", c)
         val row = rows.firstOrNull() ?: return null
         val usedBy = (row["used_by"] as? Number)?.toLong() ?: 0L
         if (usedBy > 0) return null
-        val amount = (row["amount"] as? Number)?.toDouble() ?: return null
+        val kind = (row["kind"] as? String) ?: "balance"
+        val amount = (row["amount"] as? Number)?.toDouble() ?: 0.0
+        // 占位兑换（防并发）
         stmt("UPDATE recharge_cards SET used_by=?, used_at=? WHERE code=? AND used_by=0",
             userId, System.currentTimeMillis(), c)
-        // 复核：确认本次更新生效（防并发重复兑换）
         val after = query("SELECT used_by FROM recharge_cards WHERE code=?", c).firstOrNull()
         if ((after?.get("used_by") as? Number)?.toLong() != userId) return null
+
+        if (kind == "model_quota") {
+            val modelId = (row["model_id"] as? String) ?: ""
+            val providerId = (row["provider_id"] as? Number)?.toLong() ?: 0L
+            val quotaTokens = (row["quota_tokens"] as? Number)?.toLong() ?: 0L
+            val validDays = (row["valid_days"] as? Number)?.toInt() ?: 0
+            if (modelId.isNotBlank() && quotaTokens > 0) {
+                val now = System.currentTimeMillis()
+                val expireAt = if (validDays > 0) now + validDays * 86400_000L else 0L
+                try {
+                    stmt("INSERT INTO model_subscriptions (user_id,pack_id,pack_name,provider_id,model_id,quota_limit,quota_used,price,started_at,expire_at,enabled) VALUES (?,0,?,?,?,?,0,0,?,?,1)",
+                        userId, "卡密开通·$modelId", providerId, modelId, quotaTokens, now, expireAt)
+                } catch (_: Exception) {}
+                addBalanceLog(userId, "card", 0.0, "卡密开通模型额度 $modelId ${quotaTokens} tokens（$c）")
+                return 0.0 to "已开通 $modelId 额度 ${quotaTokens} tokens"
+            }
+            return 0.0 to "模型额度卡配置异常，请联系管理员"
+        }
         rechargeBalance(userId, amount)
         addBalanceLog(userId, "card", amount, "卡密充值 " + c)
-        return amount
+        return amount to "充值 ¥${"%.2f".format(amount)} 成功"
     }
 
     // ============ v1.146 套餐定义（管理员可自定义增删改） ============
     fun getPlanDefs(onlyEnabled: Boolean = false): List<Map<String, Any?>> {
         val sql = if (onlyEnabled) "SELECT * FROM plan_defs WHERE enabled=1 ORDER BY sort ASC, price ASC"
                   else "SELECT * FROM plan_defs ORDER BY sort ASC, price ASC"
+        // ★ v1.299 套餐用户数实时同步：按 users.plan 统计（仅真实套餐 code 计入；脏标识不计）
+        val planCounts = runCatching {
+            query("SELECT plan, COUNT(*) AS c FROM users GROUP BY plan").associate {
+                ((it["plan"] as? String) ?: "") to ((it["c"] as? Number)?.toInt() ?: 0)
+            }
+        }.getOrElse { emptyMap() }
         return query(sql).map { row ->
+            val code = row["code"] as? String ?: ""
             mapOf(
-                "code" to (row["code"] as? String ?: ""),
+                "code" to code,
                 "name" to (row["name"] as? String ?: ""),
                 "price" to ((row["price"] as? Number)?.toDouble() ?: 0.0),
                 "months" to ((row["months"] as? Number)?.toInt() ?: 1),
@@ -1987,7 +2061,9 @@ fun updateUserLogin(id: Long) {
                 "intro" to (row["intro"] as? String ?: ""),
                 "sort" to ((row["sort"] as? Number)?.toInt() ?: 0),
                 "enabled" to (((row["enabled"] as? Number)?.toInt() ?: 1) == 1),
-                "builtin" to (((row["builtin"] as? Number)?.toInt() ?: 0) == 1)
+                "builtin" to (((row["builtin"] as? Number)?.toInt() ?: 0) == 1),
+                // ★ v1.299 该套餐当前用户数（前端套餐管理显示/排序用）
+                "userCount" to (planCounts[code] ?: 0)
             )
         }
     }
@@ -2111,6 +2187,44 @@ fun updateUserLogin(id: Long) {
                 "expireAt" to ((row["expire_at"] as? Number)?.toLong() ?: 0L)
             )
         }
+
+    // ============ ★ v1.299 管理员管理用户订阅订单（改/删） ============
+
+    /** 管理员修改某条订阅订单（额度上限 / 已用 / 到期时间 / 模型 / 启用状态） */
+    fun updateSubscription(subId: Long, patch: Map<String, Any?>): Boolean {
+        if (subId <= 0) return false
+        val exists = query("SELECT id FROM model_subscriptions WHERE id=?", subId).isNotEmpty()
+        if (!exists) return false
+        val sets = mutableListOf<String>()
+        val args = mutableListOf<Any?>()
+        (patch["quotaLimit"] as? Number)?.let { sets.add("quota_limit=?"); args.add(it.toLong().coerceAtLeast(0L)) }
+        (patch["quotaUsed"] as? Number)?.let { sets.add("quota_used=?"); args.add(it.toLong().coerceAtLeast(0L)) }
+        (patch["expireAt"] as? Number)?.let { sets.add("expire_at=?"); args.add(it.toLong()) }
+        (patch["modelId"] as? String)?.takeIf { it.isNotBlank() }?.let { sets.add("model_id=?"); args.add(it) }
+        (patch["providerId"] as? Number)?.let { sets.add("provider_id=?"); args.add(it.toLong()) }
+        (patch["enabled"])?.let { sets.add("enabled=?"); args.add(if (it == true || it == "true" || it == 1) 1 else 0) }
+        (patch["packName"] as? String)?.takeIf { it.isNotBlank() }?.let { sets.add("pack_name=?"); args.add(it) }
+        if (sets.isEmpty()) return false
+        args.add(subId)
+        stmt("UPDATE model_subscriptions SET ${sets.joinToString(",")} WHERE id=?", *args.toTypedArray())
+        return true
+    }
+
+    /** 管理员删除某条订阅订单 */
+    fun deleteSubscription(subId: Long): Boolean {
+        if (subId <= 0) return false
+        if (query("SELECT id FROM model_subscriptions WHERE id=?", subId).isEmpty()) return false
+        stmt("DELETE FROM model_subscriptions WHERE id=?", subId)
+        return true
+    }
+
+    /** 管理员批量删除订阅订单 */
+    fun deleteSubscriptions(ids: List<Long>): Int {
+        if (ids.isEmpty()) return 0
+        var n = 0
+        ids.forEach { if (it > 0 && deleteSubscription(it)) n++ }
+        return n
+    }
 
     /** 扣某用户在该模型上的订阅额度，返回实际扣掉（消耗）的 token 数；无可用订阅返回 0 */
     fun consumeModelSubQuota(userId: Long, providerId: Long, modelId: String, tokens: Long): Long {

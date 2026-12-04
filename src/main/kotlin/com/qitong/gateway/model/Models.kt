@@ -13,7 +13,7 @@ import kotlinx.serialization.Serializable
  * 新增版本输出点时禁止再写字面量。发版只需改这一行（+ build.gradle.kts 的 version 用于产物命名）。
  */
 object AppInfo {
-    const val version: String = "1.298"
+    const val version: String = "1.299"
 }
 
 /** 服务商实体（对齐原APP providers 表） */
@@ -31,7 +31,15 @@ data class Provider(
     val supportsSystemRole: Boolean = false,
     val customId: String = "",             // pID 自定义ID
     val ownerId: Long = 0,                 // 0=系统资源, >0=用户私有
-    val isPublic: Boolean = false           // 是否公用（公用=所有人可见可用）
+    val isPublic: Boolean = false,          // 是否公用（公用=所有人可见可用）
+    // ★ v1.299 服务商级高级配置（上下文 / 生成参数 / 请求队列 / 上游密钥池）
+    val contextLen: Long = 0,              // 上下文长度（k tokens 存储为原始 token）
+    val maxContextLen: Long = 0,           // 最大上下文长度（k tokens 存储为原始 token）
+    val genParams: String = "",            // 生成参数 JSON：{temperature,top_p,...,enabled:{}}
+    val rateLimitRpm: Int = 0,             // 每分钟请求次数（0=不限）
+    val maxConcurrency: Int = 0,           // 最大并发请求数（0=不限）
+    val keyPoolEnabled: Boolean = false,   // 是否启用上游 API 密钥池
+    val keyPool: String = ""               // 密钥池（逗号分隔/每行一个）
 ) {
     /** 合并端口后的完整 Base URL */
     val resolvedBaseUrl: String

@@ -138,6 +138,42 @@ function globalSearch(){
  if(hit.length){ switchView(hit[0][1]); if($('globalSearch')) $('globalSearch').value=''; }
  else toast('未找到页面: ' + q, false);
 }
+// ★ v1.299 智能调度大脑卡片渲染 + 保存
+function renderSmartDispatch(){
+ var el = $('sdBody'); if(!el) return;
+ api('/api/qtai/dispatch').then(function(r){
+  var d = (r && r.data) || {};
+  var en = !!d.enabled;
+  var isAdmin = !!d.isAdmin;
+  var brain = d.brain || '';
+  // 拉模型列表供绑定
+  api('/api/models').then(function(mr){
+   var models = (mr && mr.data) || [];
+   var opts = '<option value="">（不绑定 / 关闭）</option>' + models.map(function(m){
+    var key = (m.providerId||0)+'::'+m.modelId;
+    var sel = (brain === key) ? ' selected' : '';
+    return '<option value="'+esc(key)+'"'+sel+'>'+esc(m.displayName||m.modelId)+'（P'+(m.providerId||0)+'）</option>';
+   }).join('');
+   el.innerHTML =
+    '<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">' +
+     '<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="sdEnabled"'+(en?' checked':'')+'> <b>开启智能调度</b></label>' +
+     '<div style="flex:1;min-width:220px"><label style="font-size:12px;color:var(--muted)">调度大脑模型</label><select id="sdBrain" class="input" style="margin-top:4px">'+opts+'</select></div>' +
+     '<button class="btn" style="width:auto;padding:8px 18px;margin-top:0" onclick="saveSmartDispatch()">保存调度</button>' +
+     '<button class="btn-ghost" style="padding:8px 14px" onclick="renderSmartDispatch()">刷新</button>' +
+    '</div>' +
+    '<div style="font-size:12px;color:var(--muted);margin-top:8px;line-height:1.7">开启后：qtai-sj 的每次请求，会先把强制池内所有模型的实时数据（TTFT/TPS/健康/冷却/通道）交给绑定的大模型分析，由它自主决定<b>本次实时切到哪个模型</b>。<br>决策结果缓存 20 秒（省 token），决策失败/超时自动回退到原有测速排序，绝不影响可用性。<br>「点灯」语义：立即切到该模型实时输出，<b>但不改变池内顺序</b>（池首仍是故障转移第一优先）。</div>';
+  });
+ });
+}
+window.renderSmartDispatch = renderSmartDispatch;
+window.saveSmartDispatch = function(){
+ var en = $('sdEnabled') ? $('sdEnabled').checked : false;
+ var brain = $('sdBrain') ? $('sdBrain').value : '';
+ api('/api/qtai/dispatch', { method:'POST', body: { enabled: en, brain: brain } }).then(function(r){
+  toast(r.msg, r.code === 0);
+  if(r.code === 0) renderSmartDispatch();
+ });
+};
 // ===== 首页（完整功能：启停/地址/自动测速/强制选择模型/三指标排行榜/池灯） =====
 loaders.dashboard = function(){
  var box = $('view-dashboard');
@@ -156,9 +192,11 @@ api('/api/status').then(function(r){
      (bal.quotaLimit>0 ? '<div class="stat"><div class="num">'+fmtNum(bal.quotaUsed||0)+' / '+fmtNum(bal.quotaLimit)+'</div><div class="lbl">套餐额度(token)</div></div>' : '') +
      '<div class="stat"><div class="num">'+(bal.totalRecharge||0).toFixed(2)+'</div><div class="lbl">累计充值</div></div>';
    }
-   // ★ v1.297 首页额度总览（免费/额度包/套餐合计 + 余额扣费开关状态，与个人中心同口径）
-   renderDashQuota();
-  });
+    // ★ v1.297 首页额度总览（免费/额度包/套餐合计 + 余额扣费开关状态，与个人中心同口径）
+    renderDashQuota();
+   });
+   // ★ v1.299 智能调度大脑卡片渲染
+   if(typeof renderSmartDispatch === 'function') renderSmartDispatch();
   // 模型排行榜（三指标 + 全部已启用模型 + 点灯=强制切换）
   var rankRows = '';
   // ★ v1.267 状态徽章：正常/冷却中/失败/待测速 四态可辨（原只有「正常/待测速」，测过但失败的也显示待测速，看不出能不能用）
@@ -223,13 +261,16 @@ api('/api/status').then(function(r){
     var poolDot = '<span class="pool-dot ' + dotCls + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + k.replace(/'/g, '') + '\')" style="cursor:pointer;display:inline-block"></span>';
     return '<tr><td>' + (idx+1) + '</td><td>' + poolDot + ' <b style="color:var(--text)">' + esc(mid) + '</b>' + (isRt ? ' <span class="badge cyan">实际</span>' : '') + (isTop ? ' <span class="badge green">池首</span>' : '') + '</td><td>P' + esc(pid) + '</td><td>' + statusBadge(h) + '</td><td style="white-space:nowrap">' + upBtn + downBtn + ' <button class="btn-ghost danger" style="padding:1px 8px;font-size:11px" onclick="if(confirm(\'移出该模型？\'))toggleForcedModel(\'' + k.replace(/'/g, '') + '\')">移出</button></td></tr>';
    }).join('');
-   poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span style="font-size:12px;color:var(--muted)">序号=切换优先，越靠前越先切</span></h3>' +
-    '<div class="table-wrap"><table><thead><tr><th>#</th><th>模型</th><th>服务商</th><th>状态</th><th>操作（▲▼调序 / ●切灯 / 移出）</th></tr></thead><tbody>' +
-    poolRows + '</tbody></table></div>' +
-    '<div style="margin-top:8px"><button class="btn-ghost" onclick="clearForcedPool()">清空故障池</button></div></div>';
-  } else {
-   poolHtml = '<div class="card"><h3>强制故障池 (0)</h3><div style="color:var(--muted);font-size:13px;padding:6px 0">故障池为空。在下方「模型排行榜」点 灯 把模型加入池，加入后 qtai-sj 会按池顺序自动故障转移；★灯跟随最近实际命中的模型。</div></div>';
-  }
+poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span style="font-size:12px;color:var(--muted)">序号=切换优先，越靠前越先切</span></h3>' +
+     '<div class="table-wrap"><table><thead><tr><th>#</th><th>模型</th><th>服务商</th><th>状态</th><th>操作（▲▼调序 / ●切灯 / 移出）</th></tr></thead><tbody>' +
+     poolRows + '</tbody></table></div>' +
+     '<div style="margin-top:8px"><button class="btn-ghost" onclick="clearForcedPool()">清空故障池</button></div></div>';
+   } else {
+    poolHtml = '<div class="card"><h3>强制故障池 (0)</h3><div style="color:var(--muted);font-size:13px;padding:6px 0">故障池为空。在下方「模型排行榜」点 灯 把模型加入池，加入后 qtai-sj 会按池顺序自动故障转移；★灯跟随最近实际命中的模型。</div></div>';
+   }
+   // ★ v1.299 智能调度大脑卡片（qtai-sj 独立决策：绑定大模型分析实时数据自动选池内最优）
+   poolHtml = '<div class="card" id="smartDispatchCard"><h3>🧠 智能调度大脑 <span style="font-size:12px;color:var(--muted)">qtai-sj 独立大脑：由你绑定的大模型分析测速数据，自主决定实时切到哪个模型</span></h3>' +
+    '<div id="sdBody" style="color:var(--muted);font-size:13px">加载中...</div></div>' + poolHtml;
 // ★ v1.187 地址行（节点域名优先：首页隐藏 IP，默认显示节点；无节点才显示 IP 兜底 + 首次安装引导）
   var gwPort = st.gatewayPort || 18889;
   var ip = st.serverIp || '127.0.0.1';
@@ -776,6 +817,15 @@ window.probeProvider = function(id){
   else { toast(r.msg||'连通失败', false); }
  });
 };
+// ★ v1.299 服务商生成参数回显辅助
+function _gpVal(k, def){
+ var o = window._pvGpInit && window._pvGpInit[k];
+ return (o && o.value !== undefined) ? o.value : def;
+}
+function _gpEn(k){
+ var o = window._pvGpInit && window._pvGpInit[k];
+ return (o && o.enabled) ? ' checked' : '';
+}
 window.editProvider = function(id){
  var p = state.providers.find(function(x){ return x.id===id; }) || {};
  var canEditKey = !p.apiKey || p.apiKey.indexOf('****') < 0;
@@ -790,15 +840,55 @@ window.editProvider = function(id){
   '<div class="form-row"><label>API Key'+(canEditKey?'':'（无权限查看，留空保持不变）')+'</label><input id="pvKey" class="input" value="'+keyVal+'"'+(canEditKey?'':' placeholder="**** 已隐藏 ****"')+'></div>',
   '<div class="form-row"><label>聊天路径</label><input id="pvPath" class="input" value="'+esc(p.chatPath||'')+'" placeholder="/v1/chat/completions"></div>',
   '<div class="form-row"><label>自定义服务商ID（pID）</label><input id="pvCid" class="input" value="'+esc(p.customId||'')+'"></div>',
-  '<div class="form-row"><label><input type="checkbox" id="pvEnabled"'+(p.isEnabled!==false?' checked':'')+'>启用</label> <label style="margin-left:14px"><input type="checkbox" id="pvPublic"'+(p.isPublic?' checked':'')+'>公用（所有人可见可用）</label></div>'
- ].join('');
- openModal(id ? '编辑服务商' : '添加服务商', html, function(){
-  var body = { id: id||0, name:$('pvName').value.trim(), type:$('pvType').value, baseUrl:$('pvUrl').value.trim(), port:$('pvPort').value.trim(), apiKey:$('pvKey').value.trim(), chatPath:$('pvPath').value.trim(), customId:$('pvCid').value.trim(), isEnabled:$('pvEnabled').checked, isPublic:$('pvPublic').checked };
-  if(!body.name || !body.baseUrl){ toast('请填写名称和Base URL', false); return; }
-  api('/api/providers', { method:'POST', body: body }).then(function(r){
-   if(r.code === 0){ toast('保存成功', true); closeModal(); loaders.providers(); } else toast(r.msg, false);
+'<div class="form-row"><label><input type="checkbox" id="pvEnabled"'+(p.isEnabled!==false?' checked':'')+'>启用</label> <label style="margin-left:14px"><input type="checkbox" id="pvPublic"'+(p.isPublic?' checked':'')+'>公用（所有人可见可用）</label></div>',
+   (window._pvGpInit = (function(){ try{ return JSON.parse(p.genParams||'{}'); }catch(e){ return {}; } })(), ''),
+   // ★ v1.299 1. 上下文设置
+   '<div class="card" style="background:var(--inset);margin-top:10px;padding:12px"><h3 style="margin:0 0 8px;font-size:14px">① 上下文设置</h3>'+
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">上下文长度：建议设为您日常使用的最大值。最大上下文长度：建议设为模型 API 支持的最大值。上下文达到阈值时由客户端自动压缩，防止超限。上下文并非越大越好。</div>'+
+    '<div class="form-row"><label>上下文长度（k tokens）</label><input id="pvCtxLen" class="input" type="number" value="'+((p.contextLen||0)>0?Math.round((p.contextLen)/1000):10)+'"><small style="color:var(--muted)">模型记忆对话长度（k tokens），默认 10</small></div>'+
+    '<div class="form-row"><label>最大上下文长度（k tokens）</label><input id="pvMaxCtxLen" class="input" type="number" value="'+((p.maxContextLen||0)>0?Math.round((p.maxContextLen)/1000):128)+'"><small style="color:var(--muted)">模型 API 支持的最大上下文（k tokens），默认 128</small></div>'+
+   '</div>'+
+   // ★ v1.299 2. 模型参数设置
+   '<div class="card" style="background:var(--inset);margin-top:10px;padding:12px"><h3 style="margin:0 0 8px;font-size:14px">② 模型参数设置</h3>'+
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">启用参数时该参数会被包含在 API 请求中；默认全部关闭，使用模型默认值。<b>API 名称</b>用于实际请求字段。</div>'+
+    '<div class="form-row"><label>最大生成 Token 数（max_tokens）</label><input id="pvMaxTokens" class="input" type="number" value="'+_gpVal('max_tokens',4096)+'"><label style="display:flex;align-items:center;gap:4px;margin-top:2px"><input type="checkbox" id="pvMaxTokensEn"'+_gpEn('max_tokens')+'>启用</label><small style="color:var(--muted)">默认值 4096</small></div>'+
+    '<div class="form-row"><label>温度 temperature</label><input id="pvTemp" class="input" type="number" step="0.01" value="'+_gpVal('temperature',0.7)+'"><label style="display:flex;align-items:center;gap:4px;margin-top:2px"><input type="checkbox" id="pvTempEn"'+_gpEn('temperature')+'>启用</label></div>'+
+    '<div class="form-row"><label>Top P</label><input id="pvTopP" class="input" type="number" step="0.01" value="'+_gpVal('top_p',1)+'"><label style="display:flex;align-items:center;gap:4px;margin-top:2px"><input type="checkbox" id="pvTopPEn"'+_gpEn('top_p')+'>启用</label></div>'+
+    '<div class="form-row"><label>频率惩罚 frequency_penalty</label><input id="pvFreqPen" class="input" type="number" step="0.01" value="'+_gpVal('frequency_penalty',0)+'"><label style="display:flex;align-items:center;gap:4px;margin-top:2px"><input type="checkbox" id="pvFreqPenEn"'+_gpEn('frequency_penalty')+'>启用</label></div>'+
+    '<div class="form-row"><label>存在惩罚 presence_penalty</label><input id="pvPresPen" class="input" type="number" step="0.01" value="'+_gpVal('presence_penalty',0)+'"><label style="display:flex;align-items:center;gap:4px;margin-top:2px"><input type="checkbox" id="pvPresPenEn"'+_gpEn('presence_penalty')+'>启用</label></div>'+
+    '<div class="form-row"><label>重复惩罚 repetition_penalty</label><input id="pvRepPen" class="input" type="number" step="0.01" value="'+_gpVal('repetition_penalty',1)+'"><label style="display:flex;align-items:center;gap:4px;margin-top:2px"><input type="checkbox" id="pvRepPenEn"'+_gpEn('repetition_penalty')+'>启用</label></div>'+
+   '</div>'+
+   // ★ v1.299 3. 高级设置：请求队列 + Key 池
+   '<details class="card" style="background:var(--inset);margin-top:10px;padding:12px"><summary style="cursor:pointer;font-size:14px;font-weight:600">③ 高级设置（请求队列 / 上游密钥池）</summary>'+
+    '<div style="font-size:12px;color:var(--muted);margin:8px 0">用于限制请求频率和并发，超限会排队等待。填 0 或留空表示不限流。</div>'+
+    '<div class="form-row"><label>每分钟请求次数（RPM）</label><input id="pvRpm" class="input" type="number" value="'+(p.rateLimitRpm||0)+'"></div>'+
+    '<div class="form-row"><label>最大并发请求数</label><input id="pvConcurrency" class="input" type="number" value="'+(p.maxConcurrency||0)+'"></div>'+
+    '<div class="form-row"><label><input type="checkbox" id="pvKeyPoolEn"'+(p.keyPoolEnabled?' checked':'')+'>使用 API 密钥池（自动轮换）</label></div>'+
+    '<div class="form-row"><label>上游密钥池（每行一个密钥）</label><textarea id="pvKeyPool" class="input" rows="4" placeholder="每行一个上游 API Key，系统自动轮换">'+esc(p.keyPool||'')+'</textarea><small style="color:var(--muted)">启用后每次请求随机选池内一个 Key，分散上游 429 配额。</small></div>'+
+   '</details>'
+  ].join('');
+openModal(id ? '编辑服务商' : '添加服务商', html, function(){
+   var gp = {};
+   function gpAdd(name, valId, enId){
+    var en = $(enId) && $(enId).checked;
+    var v = $(valId) ? parseFloat($(valId).value) : 0;
+    if(en && !isNaN(v)) gp[name] = { enabled: true, value: v };
+   }
+   gpAdd('max_tokens','pvMaxTokens','pvMaxTokensEn');
+   gpAdd('temperature','pvTemp','pvTempEn');
+   gpAdd('top_p','pvTopP','pvTopPEn');
+   gpAdd('frequency_penalty','pvFreqPen','pvFreqPenEn');
+   gpAdd('presence_penalty','pvPresPen','pvPresPenEn');
+   gpAdd('repetition_penalty','pvRepPen','pvRepPenEn');
+   var body = { id: id||0, name:$('pvName').value.trim(), type:$('pvType').value, baseUrl:$('pvUrl').value.trim(), port:$('pvPort').value.trim(), apiKey:$('pvKey').value.trim(), chatPath:$('pvPath').value.trim(), customId:$('pvCid').value.trim(), isEnabled:$('pvEnabled').checked, isPublic:$('pvPublic').checked,
+    contextLen: (parseInt($('pvCtxLen').value)||0)*1000, maxContextLen: (parseInt($('pvMaxCtxLen').value)||0)*1000,
+    genParams: JSON.stringify(gp), rateLimitRpm: parseInt($('pvRpm').value)||0, maxConcurrency: parseInt($('pvConcurrency').value)||0,
+    keyPoolEnabled: $('pvKeyPoolEn')&&$('pvKeyPoolEn').checked, keyPool: $('pvKeyPool')?$('pvKeyPool').value.trim():'' };
+   if(!body.name || !body.baseUrl){ toast('请填写名称和Base URL', false); return; }
+   api('/api/providers', { method:'POST', body: body }).then(function(r){
+    if(r.code === 0){ toast('保存成功', true); closeModal(); loaders.providers(); } else toast(r.msg, false);
+   });
   });
- });
 };
 // ★ v1.166 服务商多选批量操作（下拉式）
 function pvSelAll(checked){

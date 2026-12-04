@@ -128,7 +128,12 @@ private fun providerToMap(p: Provider) = mapOf(
         "port" to p.port, "apiKey" to (p.apiKey ?: ""), "isEnabled" to p.isEnabled,
         "orderIndex" to p.orderIndex, "chatPath" to (p.chatPath ?: ""),
         "supportsSystemRole" to p.supportsSystemRole, "customId" to p.customId,
-        "ownerId" to p.ownerId, "isPublic" to p.isPublic
+        "ownerId" to p.ownerId, "isPublic" to p.isPublic,
+        // ★ v1.299 高级配置（上下文/参数/队列/密钥池）
+        "contextLen" to p.contextLen, "maxContextLen" to p.maxContextLen,
+        "genParams" to p.genParams, "rateLimitRpm" to p.rateLimitRpm,
+        "maxConcurrency" to p.maxConcurrency, "keyPoolEnabled" to p.keyPoolEnabled,
+        "keyPool" to p.keyPool
     )
 
     private fun modelToMap(m: AiModel) = mapOf(
@@ -260,7 +265,15 @@ private fun providerToMap(p: Provider) = mapOf(
             supportsSystemRole = body["supportsSystemRole"]?.let { parseBool(it) } ?: false,
             customId = body["customId"]?.jsonPrimitive?.content ?: "",
             ownerId = ownerId,
-            isPublic = body["isPublic"]?.let { parseBool(it) } ?: false
+            isPublic = body["isPublic"]?.let { parseBool(it) } ?: false,
+            // ★ v1.299 服务商高级配置
+            contextLen = body["contextLen"]?.jsonPrimitive?.content?.toLongOrNull() ?: (existing?.contextLen ?: 0L),
+            maxContextLen = body["maxContextLen"]?.jsonPrimitive?.content?.toLongOrNull() ?: (existing?.maxContextLen ?: 0L),
+            genParams = body["genParams"]?.jsonPrimitive?.content ?: (existing?.genParams ?: ""),
+            rateLimitRpm = body["rateLimitRpm"]?.jsonPrimitive?.content?.toIntOrNull() ?: (existing?.rateLimitRpm ?: 0),
+            maxConcurrency = body["maxConcurrency"]?.jsonPrimitive?.content?.toIntOrNull() ?: (existing?.maxConcurrency ?: 0),
+            keyPoolEnabled = body["keyPoolEnabled"]?.let { parseBool(it) } ?: (existing?.keyPoolEnabled ?: false),
+            keyPool = body["keyPool"]?.jsonPrimitive?.content ?: (existing?.keyPool ?: "")
         )
         return if (id > 0) {
             database.updateProvider(p); id

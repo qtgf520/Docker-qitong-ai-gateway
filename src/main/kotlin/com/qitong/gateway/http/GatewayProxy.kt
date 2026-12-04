@@ -371,14 +371,17 @@ class GatewayProxy(private val database: Database) {
         database.setUserConfig(userId, "active_model_key", modelKey)
     }
 
-    /** 用户强制池加入（点灯=强制切到该模型，置为池首位 + 活跃模型） */
+    /** 用户强制池加入（★ v1.299 语义修正：点灯=立即切到该模型实时服务，但池内顺序保持不变）
+     *  - 已在池中：只切活跃模型，不动顺序
+     *  - 不在池中：追加到池尾（跟随其后，不再抢到顶部）
+     *  这样故障转移顺序稳定，点灯仅是「瞬时切到该模型」 */
     fun userForceModel(userId: Long, modelKey: String) {
         if (userId <= 0) return
         val cur = database.getUserConfig(userId, "forced_pool_keys", "")
-        val list = cur.split(",").map { it.trim() }.filter { it.isNotBlank() && it != modelKey }.toMutableList()
-        list.add(0, modelKey) // 最新选中置首位
+        val list = cur.split(",").map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
+        if (!list.contains(modelKey)) list.add(modelKey) // ★ 追加到尾部，不置顶
         database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
-        database.setUserConfig(userId, "active_model_key", modelKey)
+        database.setUserConfig(userId, "active_model_key", modelKey) // 只切活跃模型=实时命中
     }
 
     /** 用户强制池移除 */
@@ -609,11 +612,31 @@ class GatewayProxy(private val database: Database) {
         val userMsg = runCatching {
             body["messages"]?.jsonArray?.lastOrNull()?.jsonObject?.get("content")?.jsonPrimitive?.content ?: ""
         }.getOrDefault("")
-        // ★ v1.160 记录原始请求是否为 qtai-sj（buildAttemptModels 据此决定是否整体走强制池）
+// ★ v1.160 记录原始请求是否为 qtai-sj（buildAttemptModels 据此决定是否整体走强制池）
         val isQtaiSj = modelId == "qtai-sj"
         // 映射命中：直接路由到映射列表（resolveModelId 对映射不适用）
         val resolvedModelId = targetModelOverride ?: if (mappingTargets != null) mappingTargets!!.first().substringAfter("::", mappingTargets!!.first()) else resolveModelId(modelId, models, ownerId, userMsg)
         modelId = resolvedModelId
+
+        // ★ v1.299 智能调度大脑：qtai-sj + 开启调度 + 有候选 → 让绑定的大模型分析实时数据，选最优模型（决策缓存20s，失败自动回退）
+        if (isQtaiSj && SmartDispatcher.isEnabled(database, ownerId)) {
+            val brainKey = SmartDispatcher.brainModelKey(database, ownerId)
+            if (brainKey.isNotBlank()) {
+                val candidates = buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj)
+                    .filter { it.isEnabled }
+                    .map { GatewayScheduler.routeKey(it.providerId, it.modelId) }
+                    .distinct()
+                val decided: String? = runCatching {
+                    kotlinx.coroutines.withTimeoutOrNull(14_000) {
+                        SmartDispatcher.decide(database, ownerId, candidates)
+                    }
+                }.getOrNull()
+                if (!decided.isNullOrBlank()) {
+                    modelId = decided.substringAfter("::", decided)
+                    println("[SmartDispatch] 大脑决策 → $decided（候选${candidates.size}个）")
+                }
+            }
+        }
 
         // ★ v1.172 预测式预热：请求发出前记录当前模型上下文（大脑思考阶段），后台三级预测并预建"下一个故障转移目标"连接
         //   对齐原APP v3.18.24：qtai-sj 思考时提前介入，故障转移时切换毫秒级完成（纯后台异步，不阻塞主请求）
@@ -845,6 +868,42 @@ val targetModel = usedList[idx]
         }
     }
 
+    /** ★ v1.299 按服务商配置注入生成参数（temperature/top_p/max_tokens 等，仅启用项覆盖）
+     *  genParams 结构：{"max_tokens":{"enabled":true,"value":4096},"temperature":{"enabled":true,"value":0.7},...}
+     *  仅对 chat/completions 类请求（含 messages）生效；其它接口原样返回 */
+    private fun applyProviderGenParams(provider: Provider, bodyStr: String, targetModel: AiModel): String {
+        if (provider.genParams.isBlank()) return bodyStr
+        val enabledMap = runCatching {
+            val root = json.parseToJsonElement(provider.genParams).jsonObject
+            root.entries.mapNotNull { (k, v) ->
+                val obj = runCatching { v.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val en = runCatching { obj["enabled"]!!.jsonPrimitive.content.toBooleanStrictOrNull() ?: false }.getOrNull() ?: false
+                if (!en) return@mapNotNull null
+                val value = obj["value"] ?: return@mapNotNull null
+                k to value
+            }.toMap()
+        }.getOrElse { emptyMap() }
+        if (enabledMap.isEmpty()) return bodyStr
+        return runCatching {
+            val root = json.parseToJsonElement(bodyStr).jsonObject
+            if (!root.containsKey("messages")) return bodyStr
+            val mutable = root.toMutableMap()
+            // max_tokens：若模型支持上下文且未指定，用 genParams；否则按配置
+            enabledMap.forEach { (k, v) ->
+                if (k == "max_tokens") {
+                    // 上下文上限收缩：不超过服务商 maxContextLen - 输入估算（粗略，防超限）
+                    val ctxCap = provider.maxContextLen
+                    val req = runCatching { v.jsonPrimitive.content.toLong() }.getOrNull() ?: 0L
+                    val finalMax = if (ctxCap > 0 && req > ctxCap) ctxCap else req
+                    if (finalMax > 0) mutable["max_tokens"] = JsonPrimitive(finalMax)
+                } else {
+                    mutable[k] = v
+                }
+            }
+            JsonObject(mutable).toString()
+        }.getOrElse { bodyStr }
+    }
+
     /** 转发单个上游（含流式/非流式处理），返回是否成功 */
     private suspend fun forwardToUpstream(
         call: ApplicationCall,
@@ -880,11 +939,20 @@ val targetModel = usedList[idx]
 
         val client = com.qitong.gateway.network.UpstreamClient.getClient(useProxy = targetModel.useProxy, stream = stream)
         val uploadBytes = finalBody.toByteArray(Charsets.UTF_8).size.toLong()
+
+        // ★ v1.299 上游密钥池轮换：启用 keyPool 且池非空 → 随机选一个 key 轮换（分散 429 配额）
+        val poolKeys = provider.keyPool.split(",", "\n").map { it.trim() }.filter { it.isNotBlank() }
+        val effectiveKey = if (provider.keyPoolEnabled && poolKeys.isNotEmpty())
+            poolKeys[(Math.random() * poolKeys.size).toInt().coerceIn(0, poolKeys.size - 1)]
+        else provider.apiKey
+
+        // ★ v1.299 注入服务商级生成参数 + 上下文长度（仅对启用的参数键生效）
+        val finalBodyStr = applyProviderGenParams(provider, finalBody, targetModel)
         val req = okhttp3.Request.Builder()
             .url("$upstreamUrl$targetPath")
-            .post(finalBody.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
+            .post(finalBodyStr.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
             .apply {
-                if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}")
+                if (!effectiveKey.isNullOrBlank()) header("Authorization", "Bearer $effectiveKey")
                 if (stream) header("Accept", "text/event-stream")
             }
             .build()

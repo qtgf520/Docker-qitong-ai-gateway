@@ -1,5 +1,7 @@
 package com.qitong.gateway
 
+import com.qitong.gateway.http.SmartDispatcher
+
 import com.qitong.gateway.auth.AuthManager
 import com.qitong.gateway.auth.authUser
 import com.qitong.gateway.auth.requireAuth
@@ -3864,6 +3866,39 @@ fun Application.moduleWeb(database: Database) {
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@get }
             AdminApi.ok(call, database.getAllSubscriptions(), "ok")
         }
+        // ★ v1.299 管理员编辑某个用户订阅订单（额度/到期/模型/启用）
+        post("/api/admin/subscription/update") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            if (id <= 0) { AdminApi.fail(call, "订单无效", 400); return@post }
+            val patch = mutableMapOf<String, Any?>()
+            body["quotaLimit"]?.jsonPrimitive?.content?.toLongOrNull()?.let { patch["quotaLimit"] = it }
+            body["quotaUsed"]?.jsonPrimitive?.content?.toLongOrNull()?.let { patch["quotaUsed"] = it }
+            body["expireAt"]?.jsonPrimitive?.content?.toLongOrNull()?.let { patch["expireAt"] = it }
+            body["modelId"]?.jsonPrimitive?.content?.let { if (it.isNotBlank()) patch["modelId"] = it }
+            body["providerId"]?.jsonPrimitive?.content?.toLongOrNull()?.let { patch["providerId"] = it }
+            body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()?.let { patch["enabled"] = it }
+            body["packName"]?.jsonPrimitive?.content?.let { if (it.isNotBlank()) patch["packName"] = it }
+            if (patch.isEmpty()) { AdminApi.fail(call, "没有需要修改的字段", 400); return@post }
+            if (!database.updateSubscription(id, patch)) { AdminApi.fail(call, "订单不存在或修改失败", 400); return@post }
+            database.addOpLog(u.id, u.username, "修改订阅订单", "订单 #$id 字段 ${patch.keys.joinToString(",")}", call.request.local.remoteHost)
+            AdminApi.ok(call, null, "订单已修改")
+        }
+        // ★ v1.299 管理员删除订阅订单（单/批量）
+        post("/api/admin/subscription/delete") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val ids = runCatching { body["ids"]!!.jsonArray.map { it.jsonPrimitive.content.toLong() } }.getOrNull()
+                ?: body["id"]?.jsonPrimitive?.content?.toLongOrNull()?.let { listOf(it) }
+                ?: emptyList()
+            if (ids.isEmpty()) { AdminApi.fail(call, "请选择要删除的订单", 400); return@post }
+            val n = database.deleteSubscriptions(ids)
+            database.addOpLog(u.id, u.username, "删除订阅订单", "删除 $n 条订单", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("deleted" to n), "已删除 $n 条订单")
+        }
         // 我的分销信息（邀请码/邀请人数/累计佣金）——空码自动生成并持久化
         get("/api/me/distribution") {
             val u = call.requireAuth(database) ?: return@get
@@ -3891,17 +3926,26 @@ fun Application.moduleWeb(database: Database) {
             database.addOpLog(u.id, u.username, "提现申请", "提现 ¥$amount 到 $acct", call.request.local.remoteHost)
             AdminApi.ok(call, mapOf("amount" to amount, "balance" to database.getUserBalance(u.id)), "提现申请已提交，管理员审核后到账")
         }
-        // ★ v1.166 管理员生成充值卡密
+        // ★ v1.166 管理员生成充值卡密（★ v1.299 支持模型额度卡 kind=model_quota）
         post("/api/admin/gen-cards") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
             val body = call.receive<JsonObject>()
+            val kind = body["kind"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { "balance" }
             val amount = body["amount"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
             val count = body["count"]?.jsonPrimitive?.content?.toIntOrNull() ?: 1
             val batch = body["batch"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { "B" + System.currentTimeMillis() }
-            if (amount <= 0) { AdminApi.fail(call, "金额无效", 400); return@post }
-            val codes = database.genRechargeCards(amount, count, batch, u.id)
-            database.addOpLog(u.id, u.username, "生成卡密", "生成 ${codes.size} 张 ¥$amount 卡密（批次 $batch）", call.request.local.remoteHost)
+            val modelId = body["modelId"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val providerId = body["providerId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val quotaTokens = body["quotaTokens"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val validDays = body["validDays"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
+            if (kind == "balance" && amount <= 0) { AdminApi.fail(call, "金额无效", 400); return@post }
+            if (kind == "model_quota" && (modelId.isBlank() || quotaTokens <= 0)) { AdminApi.fail(call, "模型额度卡需指定模型与额度", 400); return@post }
+            val codes = database.genRechargeCards(
+                amount, count, batch, u.id, kind, modelId, providerId, quotaTokens, validDays
+            )
+            val desc = if (kind == "model_quota") "生成 ${codes.size} 张模型额度卡（$modelId ${quotaTokens} tokens）" else "生成 ${codes.size} 张 ¥$amount 卡密（批次 $batch）"
+            database.addOpLog(u.id, u.username, "生成卡密", desc, call.request.local.remoteHost)
             AdminApi.ok(call, mapOf("batch" to batch, "count" to codes.size, "codes" to codes), "已生成 ${codes.size} 张卡密")
         }
         // ★ v1.166 卡密列表（管理员）
@@ -3911,15 +3955,28 @@ fun Application.moduleWeb(database: Database) {
             val batch = call.request.queryParameters["batch"] ?: ""
             AdminApi.ok(call, database.getRechargeCards(batch), "ok")
         }
-        // ★ v1.166 兑换卡密（用户）
+        // ★ v1.299 删除卡密（管理员，支持单个/批量/已用）
+        post("/api/admin/cards/delete") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val codes = (body["codes"]?.let { el ->
+                runCatching { el.jsonArray.map { it.jsonPrimitive.content } }.getOrNull()
+            }) ?: body["code"]?.jsonPrimitive?.content?.let { listOf(it) } ?: emptyList()
+            if (codes.isEmpty()) { AdminApi.fail(call, "请选择要删除的卡密", 400); return@post }
+            val n = database.deleteRechargeCards(codes)
+            database.addOpLog(u.id, u.username, "删除卡密", "删除 $n 张卡密", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("deleted" to n), "已删除 $n 张卡密")
+        }
+        // ★ v1.166 兑换卡密（用户）★ v1.299 支持模型额度卡
         post("/api/me/redeem") {
             val u = call.requireAuth(database) ?: return@post
             val body = call.receive<JsonObject>()
             val code = body["code"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (code.isBlank()) { AdminApi.fail(call, "请输入卡密", 400); return@post }
-            val amt = database.redeemRechargeCard(code, u.id)
-            if (amt == null) AdminApi.fail(call, "卡密无效或已被使用", 400)
-            else AdminApi.ok(call, mapOf("amount" to amt, "balance" to database.getUserBalance(u.id)), "兑换成功，已充值 ¥$amt")
+            val ex = database.redeemRechargeCardEx(code, u.id)
+            if (ex == null) AdminApi.fail(call, "卡密无效或已被使用", 400)
+            else AdminApi.ok(call, mapOf("amount" to ex.first, "balance" to database.getUserBalance(u.id), "msg" to ex.second), ex.second)
         }
         // 当前用户余额查询
         get("/api/me/balance") {
@@ -4523,6 +4580,32 @@ fun Application.moduleWeb(database: Database) {
             val brain = body["brain"]?.jsonPrimitive?.content ?: ""
             database.setUserConfig(user.id, "qtai_brain", brain)
             AdminApi.ok(call, null, if (brain.isBlank()) "已解除大脑绑定" else "大脑已绑定: $brain")
+        }
+        // ★ v1.299 智能调度大脑（qtai-sj 独立决策）：读取/保存
+        get("/api/qtai/dispatch") {
+            val user = call.requireAuth(database) ?: return@get
+            val isAdmin = user.role == "admin"
+            val enabled = if (user.id > 0) database.getUserConfig(user.id, "smart_dispatch_enabled", "").ifBlank { database.getConfig("smart_dispatch_enabled", "false") } else database.getConfig("smart_dispatch_enabled", "false")
+            val brain = if (user.id > 0) database.getUserConfig(user.id, "smart_dispatch_brain", "").ifBlank { database.getConfig("smart_dispatch_brain", "") } else database.getConfig("smart_dispatch_brain", "")
+            AdminApi.ok(call, mapOf("enabled" to (enabled == "true"), "brain" to brain, "isAdmin" to isAdmin), "ok")
+        }
+        post("/api/qtai/dispatch") {
+            val user = call.requireAuth(database) ?: return@post
+            val body = call.receive<JsonObject>()
+            val isAdmin = user.role == "admin"
+            val global = body["global"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
+            if (global && !isAdmin) { AdminApi.fail(call, "仅管理员可设置全局调度", 403); return@post }
+            val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()
+            val brain = body["brain"]?.jsonPrimitive?.content
+            if (global) {
+                enabled?.let { database.setConfig("smart_dispatch_enabled", it.toString()) }
+                brain?.let { database.setConfig("smart_dispatch_brain", it) }
+            } else {
+                enabled?.let { database.setUserConfig(user.id, "smart_dispatch_enabled", it.toString()) }
+                brain?.let { database.setUserConfig(user.id, "smart_dispatch_brain", it) }
+            }
+            SmartDispatcher.invalidate(if (global) 0L else user.id)
+            AdminApi.ok(call, null, "调度大脑配置已保存")
         }
         // ===== 记忆配置（对齐原APP MemoryConfig：模型独立记忆开关） =====
         get("/api/memory/config") {
@@ -5239,10 +5322,9 @@ fun Application.moduleWeb(database: Database) {
             val current = database.getConfig(key, "").split(",").filter { it.isNotBlank() }.toMutableList()
             when (action) {
                 "add" -> {
-                    // 点灯=强制切换：无论是否已在池中，都移到首位（对齐原APP点灯语义）
+                    // ★ v1.299 点灯=立即切到该模型实时服务；池内顺序保持不变（已在池中不动，不在池中追加到尾部）
                     if (modelKey.isNotBlank()) {
-                        current.remove(modelKey)
-                        current.add(0, modelKey)
+                        if (!current.contains(modelKey)) current.add(modelKey) // 追加尾部，不置顶
                         database.setConfig("active_model_key", modelKey)
                     }
                 }

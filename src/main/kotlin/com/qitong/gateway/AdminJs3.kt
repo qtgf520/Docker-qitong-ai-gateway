@@ -1319,12 +1319,17 @@ loaders.plans = function(){
  box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:40px">加载中...</div>';
  api('/api/plans').then(function(r){
   var list = (r && r.data) || [];
+  // ★ v1.299 按用户数排序（多的在前），并显示用户数徽章（实时同步 users.plan）
+  list = list.slice().sort(function(a,b){ return (b.userCount||0)-(a.userCount||0); });
   var rows = list.map(function(p){
-   return '<tr><td>'+esc(p.name)+'</td><td>¥'+(p.price||0).toFixed(2)+'/'+(p.months||1)+'月</td><td>'+((p.quotaLimit||0)>0?fmtNum(p.quotaLimit)+' tok':'不限')+'</td><td>QPS '+(p.rateQps||0)+'</td><td>'+esc(p.intro||'')+'</td><td>'+(p.enabled?'<span class="badge green">上架</span>':'<span class="badge red">下架</span>')+(p.builtin?'<span class="badge blue">内置</span>':'')+'</td><td><button class="btn-ghost" style="padding:1px 8px;font-size:11px" onclick="editPlan(\''+esc(p.code)+'\')">编辑</button> '+(p.builtin?'':'<button class="btn-ghost" style="padding:1px 8px;font-size:11px;color:var(--red)" onclick="delPlan(\''+esc(p.code)+'\')">删除</button>')+'</td></tr>';
+   var uc = p.userCount||0;
+   return '<tr><td>'+esc(p.name)+'</td><td>¥'+(p.price||0).toFixed(2)+'/'+(p.months||1)+'月</td><td>'+((p.quotaLimit||0)>0?fmtNum(p.quotaLimit)+' tok':'不限')+'</td><td>QPS '+(p.rateQps||0)+'</td><td>'+esc(p.intro||'')+'</td><td><span class="badge '+(uc>0?'cyan':'gray')+'">'+uc+' 人</span></td><td>'+(p.enabled?'<span class="badge green">上架</span>':'<span class="badge red">下架</span>')+(p.builtin?'<span class="badge blue">内置</span>':'')+'</td><td><button class="btn-ghost" style="padding:1px 8px;font-size:11px" onclick="editPlan(\''+esc(p.code)+'\')">编辑</button> '+(p.builtin?'':'<button class="btn-ghost" style="padding:1px 8px;font-size:11px;color:var(--red)" onclick="delPlan(\''+esc(p.code)+'\')">删除</button>')+'</td></tr>';
   }).join('');
   box.innerHTML = [
-   '<div class="card"><h3 style="display:flex;align-items:center;justify-content:space-between">套餐管理 <button class="btn" onclick="editPlan()">+ 新增套餐</button></h3><div class="table-wrap"><table><thead><tr><th>名称</th><th>价格</th><th>额度</th><th>限速</th><th>介绍</th><th>状态</th><th>操作</th></tr></thead><tbody>'+
-   (rows||'<tr><td colspan="7" style="text-align:center;color:var(--muted)">暂无套餐</td></tr>')+'</tbody></table></div></div>'
+   '<div class="card"><h3 style="display:flex;align-items:center;justify-content:space-between">套餐管理 <span><button class="btn" style="margin-right:6px" onclick="loaders.plans()">刷新数据</button><button class="btn" onclick="editPlan()">+ 新增套餐</button></span></h3>'+
+   '<div style="color:var(--muted);font-size:12px;margin-bottom:8px">「用户数」实时同步：等于当前 plan=该套餐 的用户总数（按人数降序排列）。</div>'+
+   '<div class="table-wrap"><table><thead><tr><th>名称</th><th>价格</th><th>额度</th><th>限速</th><th>介绍</th><th>用户数</th><th>状态</th><th>操作</th></tr></thead><tbody>'+
+   (rows||'<tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无套餐</td></tr>')+'</tbody></table></div></div>'
   ].join('');
  });
 };
@@ -1475,7 +1480,7 @@ function loadMySubs(){
   el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>额度包</th><th>模型</th><th>剩余/总额</th><th>进度</th><th>到期</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
  });
 }
-// ★ v1.296 管理员：全站用户额度包记录（可见用户/剩余/到期）
+// ★ v1.296 管理员：全站用户额度包记录（可见用户/剩余/到期）★ v1.299 支持改/删订单
 function loadAllSubsAdmin(){
  var el = $('allSubsBox'); if(!el) return;
  api('/api/admin/subscriptions').then(function(r){
@@ -1489,12 +1494,40 @@ function loadAllSubsAdmin(){
     '<td>'+fmtNum(left)+' / '+fmtNum(s.quotaLimit||0)+'</td>'+
     '<td><div style="background:var(--bg2,#333);border-radius:4px;height:6px;width:70px;overflow:hidden"><div style="height:6px;width:'+pct+'%;background:var(--cyan,#06B6D4)"></div></div></td>'+
     '<td>¥'+(s.price||0).toFixed(2)+'</td>'+
-    '<td>'+(s.expireAt>0 ? new Date(s.expireAt).toLocaleDateString() : '永久')+(expired?' <span class="badge red">已过期</span>':'')+'</td></tr>';
+    '<td>'+(s.expireAt>0 ? new Date(s.expireAt).toLocaleDateString() : '永久')+(expired?' <span class="badge red">已过期</span>':'')+'</td>'+
+    '<td><button class="btn-ghost" style="padding:1px 6px;font-size:11px" onclick="editSubOrder('+s.id+')">改</button> <button class="btn-ghost" style="padding:1px 6px;font-size:11px;color:var(--red)" onclick="delSubOrder('+s.id+')">删</button></td></tr>';
   }).join('');
-  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>用户</th><th>额度包</th><th>模型</th><th>剩余/总额</th><th>进度</th><th>价格</th><th>到期</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>用户</th><th>额度包</th><th>模型</th><th>剩余/总额</th><th>进度</th><th>价格</th><th>到期</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
  });
 }
 window.loadAllSubsAdmin = loadAllSubsAdmin;
+// ★ v1.299 管理员编辑订阅订单
+window.editSubOrder = function(id){
+ api('/api/admin/subscriptions').then(function(r){
+  var s = ((r&&r.data)||[]).find(function(x){return x.id===id;}) || {};
+  if(!s.id){ toast('订单不存在', false); return; }
+  var html = [
+   '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">用户：'+esc(s.username||'')+'　订单 #'+id+'</div>',
+   '<div class="form-row"><label>额度上限（token，0=不限）</label><input id="soQuotaLimit" class="input" type="number" value="'+(s.quotaLimit||0)+'"></div>',
+   '<div class="form-row"><label>已用额度（token）</label><input id="soQuotaUsed" class="input" type="number" value="'+(s.quotaUsed||0)+'"></div>',
+   '<div class="form-row"><label>到期时间戳（毫秒，0=永久）</label><input id="soExpire" class="input" type="number" value="'+(s.expireAt||0)+'"></div>',
+   '<div class="form-row"><label>额度包名称</label><input id="soPack" class="input" value="'+esc(s.packName||'')+'"></div>',
+   '<div class="form-row"><label><input type="checkbox" id="soEnabled"'+((s.enabled!==undefined&&!s.enabled)?'':' checked')+'>启用该订单</label></div>'
+  ].join('');
+  openModal('编辑订阅订单 #'+id, html, function(){
+   var body = { id: id, quotaLimit: parseInt($('soQuotaLimit').value)||0, quotaUsed: parseInt($('soQuotaUsed').value)||0, expireAt: parseInt($('soExpire').value)||0, packName: $('soPack').value.trim(), enabled: $('soEnabled').checked };
+   api('/api/admin/subscription/update', { method:'POST', body: body }).then(function(rr){
+    if(rr.code===0){ toast(rr.msg, true); closeModal(); loadAllSubsAdmin(); } else toast(rr.msg, false);
+   });
+  });
+ });
+};
+window.delSubOrder = function(id){
+ if(!confirm('确定删除订阅订单 #'+id+'？删除后该用户将失去该模型额度。')) return;
+ api('/api/admin/subscription/delete', { method:'POST', body: { id: id } }).then(function(r){
+  if(r.code===0){ toast(r.msg, true); loadAllSubsAdmin(); } else toast(r.msg, false);
+ });
+};
 window.buySubPack = function(id){
  api('/api/sub-packs').then(function(r){
   var pack = ((r&&r.data)||[]).find(function(x){return x.id===id;}) || {};
@@ -1510,14 +1543,15 @@ window.editSubPack = function(id){
   var p = id ? (packs.find(function(x){return x.id===id;})||{}) : {};
   api('/api/models').then(function(mr){
    var models = (mr&&mr.data)||[];
-   var opts = models.map(function(m){
-    var key = (m.providerId||0)+'::'+m.modelId;
-    var sel = (p.providerId===m.providerId && p.modelId===m.modelId) ? ' selected' : '';
-    return '<option value="'+esc(key)+'"'+sel+'>'+esc(m.displayName||m.modelId)+'（P'+(m.providerId||0)+'）</option>';
-   }).join('');
+   // ★ v1.299 模型可搜索：下拉 + 关键字过滤输入框
    var html = [
     '<div class="form-row"><label>额度包名称</label><input id="spName" class="input" value="'+esc(p.name||'')+'" placeholder="例：DeepSeek-V3 百万token包"></div>',
-    '<div class="form-row"><label>绑定模型</label><select id="spModel" class="input">'+opts+'</select></div>',
+    '<div class="form-row"><label>搜索模型（输入关键字过滤下方列表）</label><input id="spModelSearch" class="input" placeholder="输入模型ID或服务商名筛选..." oninput="filterSpModels(this.value)"></div>',
+    '<div class="form-row"><label>绑定模型</label><select id="spModel" class="input" size="8" style="height:auto">'+models.map(function(m){
+      var key=(m.providerId||0)+'::'+m.modelId;
+      var sel=(p.providerId===m.providerId && p.modelId===m.modelId)?' selected':'';
+      return '<option value="'+esc(key)+'"'+sel+' data-k="'+esc(((m.displayName||'')+' '+(m.modelId||'')+' P'+(m.providerId||0)).toLowerCase())+'">'+esc(m.displayName||m.modelId)+'（P'+(m.providerId||0)+'）</option>';
+     }).join('')+'</select><small style="color:var(--muted);display:block;margin-top:4px">当前已选：<b id="spModelCur">'+(p.modelId?esc(p.modelId):'未选')+'</b></small></div>',
     '<div class="form-row"><label>额度（token）</label><input id="spQuota" class="input" type="number" value="'+(p.quotaLimit||1000000)+'"></div>',
     '<div class="form-row"><label>价格（元）</label><input id="spPrice" class="input" type="number" step="0.01" value="'+(p.price||6)+'"></div>',
     '<div class="form-row"><label>有效期（天，0=永久）</label><input id="spDays" class="input" type="number" value="'+(p.days!==undefined?p.days:30)+'"></div>',
@@ -1532,9 +1566,21 @@ window.editSubPack = function(id){
      if(rr.code===0){ toast(rr.msg, true); closeModal(); loaders.subs(); } else toast(rr.msg, false);
     });
    });
+   // 选中变化时更新提示
+   setTimeout(function(){ var s=$('spModel'); if(s){ s.onchange=function(){ var t=$('spModelCur'); if(t) t.textContent = this.value.split('::')[1]||'未选'; }; } }, 50);
   });
  };
  if(id){ api('/api/sub-packs').then(function(r){ doEdit((r&&r.data)||[]); }); } else { doEdit([]); }
+};
+// ★ v1.299 搜索过滤模型下拉
+window.filterSpModels = function(kw){
+ var sel = $('spModel'); if(!sel) return;
+ kw = (kw||'').trim().toLowerCase();
+ Array.prototype.forEach.call(sel.options, function(op){
+  if(!kw){ op.style.display=''; return; }
+  var k = (op.getAttribute('data-k')||op.textContent).toLowerCase();
+  op.style.display = k.indexOf(kw) >= 0 ? '' : 'none';
+ });
 };
 window.delSubPack = function(id){
  if(!confirm('确定删除该额度包？（已购买用户的额度不受影响）')) return;
@@ -1542,7 +1588,7 @@ window.delSubPack = function(id){
   if(r.code===0){ toast(r.msg, true); loaders.subs(); } else toast(r.msg, false);
  });
 };
-// ===== v1.146 卡密中心页（管理员） =====
+// ===== v1.146 卡密中心页（管理员）★ v1.299 支持模型额度卡 + 多选/删除 =====
 loaders.cards = function(){
  var box = $('view-cards'); if(!box) return;
  box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:40px">加载中...</div>';
@@ -1550,12 +1596,65 @@ loaders.cards = function(){
   var list = (r && r.data) || [];
   var rows = list.map(function(c){
    var used = c.usedBy > 0;
-   return '<tr><td style="font-family:monospace;font-size:12px">'+esc(c.code)+'</td><td>¥'+(c.amount||0).toFixed(2)+'</td><td>'+esc(c.batch||'')+'</td><td>'+(used?'<span class="badge red">已用</span>':'<span class="badge green">未用</span>')+'</td></tr>';
+   var kindBadge = (c.kind==='model_quota') ? '<span class="badge purple">模型额度</span>' : '<span class="badge blue">余额</span>';
+   var val = (c.kind==='model_quota')
+     ? esc(c.modelId||'')+' · '+fmtNum(c.quotaTokens||0)+' tok'+((c.validDays||0)>0?(' · '+(c.validDays)+'天'):'')
+     : '¥'+(c.amount||0).toFixed(2);
+   return '<tr><td><input type="checkbox" class="card-chk" value="'+esc(c.code)+'"></td>'+
+    '<td style="font-family:monospace;font-size:12px">'+esc(c.code)+'</td>'+
+    '<td>'+kindBadge+'</td><td>'+val+'</td><td>'+esc(c.batch||'')+'</td>'+
+    '<td>'+(used?'<span class="badge red">已用</span>':'<span class="badge green">未用</span>')+'</td>'+
+    '<td><button class="btn-ghost" style="color:var(--red);padding:1px 8px;font-size:11px" onclick="delCards([\''+esc(c.code)+'\'])">删除</button></td></tr>';
   }).join('');
   box.innerHTML = [
-   '<div class="card"><h3 style="display:flex;align-items:center;justify-content:space-between">卡密中心 <span><button class="btn" style="margin-right:6px" onclick="openCardsList()">卡密列表</button><button class="btn" onclick="openGenCards()">生成卡密</button></span></h3><div class="table-wrap"><table><thead><tr><th>卡密</th><th>面额</th><th>批次</th><th>状态</th></tr></thead><tbody>'+
-   (rows||'<tr><td colspan="4" style="text-align:center;color:var(--muted)">暂无卡密，点击右上角生成</td></tr>')+'</tbody></table></div></div>'
+   '<div class="card"><h3 style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">卡密中心 <span style="display:inline-flex;gap:6px;flex-wrap:wrap">'+
+    '<button class="btn" onclick="openGenCards()">生成卡密</button>'+
+    '<button class="btn" style="background:var(--amber,#f59e0b)" onclick="openGenModelQuotaCards()">生成模型额度卡</button>'+
+    '<button class="btn-ghost" onclick="delCardsSelected()">批量删除</button>'+
+   '</span></h3>'+
+   '<div style="color:var(--muted);font-size:12px;margin-bottom:8px">模型额度卡：用户兑换后直接开通该模型额度包（不增加余额）。勾选后可批量删除（已用卡也可删）。</div>'+
+   '<div class="table-wrap"><table><thead><tr><th style="width:28px"><input type="checkbox" onclick="cardSelAll(this.checked)"></th><th>卡密</th><th>类型</th><th>面额/额度</th><th>批次</th><th>状态</th><th>操作</th></tr></thead><tbody>'+
+   (rows||'<tr><td colspan="7" style="text-align:center;color:var(--muted)">暂无卡密，点击右上角生成</td></tr>')+'</tbody></table></div></div>'
   ].join('');
+ });
+};
+window.cardSelAll = function(checked){
+ document.querySelectorAll('.card-chk').forEach(function(c){ c.checked = checked; });
+};
+window.delCards = function(codes){
+ if(!codes || !codes.length){ toast('请选择要删除的卡密', false); return; }
+ if(!confirm('确定删除 '+codes.length+' 张卡密？已用卡也会被永久删除。')) return;
+ api('/api/admin/cards/delete', { method:'POST', body: { codes: codes } }).then(function(r){
+  if(r.code===0){ toast(r.msg, true); loaders.cards(); } else toast(r.msg, false);
+ });
+};
+window.delCardsSelected = function(){
+ var codes = [];
+ document.querySelectorAll('.card-chk:checked').forEach(function(c){ codes.push(c.value); });
+ delCards(codes);
+};
+// ★ v1.299 生成模型额度卡
+window.openGenModelQuotaCards = function(){
+ api('/api/models').then(function(mr){
+  var models = (mr&&mr.data)||[];
+  var opts = models.map(function(m){
+   var key = (m.providerId||0)+'::'+m.modelId;
+   return '<option value="'+esc(key)+'">'+esc(m.displayName||m.modelId)+'（P'+(m.providerId||0)+'）</option>';
+  }).join('');
+  var html = [
+   '<div class="form-row"><label>额度卡名称/批次</label><input id="mqBatch" class="input" placeholder="如：DS百万token-1220"></div>',
+   '<div class="form-row"><label>绑定模型</label><select id="mqModel" class="input">'+opts+'</select></div>',
+   '<div class="form-row"><label>额度（token）</label><input id="mqQuota" class="input" type="number" value="1000000"></div>',
+   '<div class="form-row"><label>有效期（天，0=永久）</label><input id="mqDays" class="input" type="number" value="30"></div>',
+   '<div class="form-row"><label>生成数量</label><input id="mqCount" class="input" type="number" value="1"></div>'
+  ].join('');
+  openModal('生成模型额度卡', html, function(){
+   var mv = $('mqModel').value.split('::');
+   var body = { kind:'model_quota', batch: $('mqBatch').value.trim(), providerId: parseInt(mv[0])||0, modelId: mv[1]||'', quotaTokens: parseInt($('mqQuota').value)||0, validDays: parseInt($('mqDays').value)||0, count: parseInt($('mqCount').value)||1 };
+   api('/api/admin/gen-cards', { method:'POST', body: body }).then(function(r){
+    if(r.code===0){ toast(r.msg, true); closeModal(); loaders.cards(); } else toast(r.msg, false);
+   });
+  });
  });
 };
 
