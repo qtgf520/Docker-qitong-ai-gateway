@@ -318,6 +318,9 @@ cd 工作区 && bash push_to_gitea.sh     # 一键推本地 Gitea（master+inter
 | 49 | **autoEnable 没机会启用停用模型** | getSpeedTestModels 用 getEnabledModels() 只列已启用模型，停用模型不进测速队列；speedTestOneModel 对停用模型短路不真测 | "自动启用"类功能把停用模型也列入测速队列（getModels() 全量），测速只要求服务商启用就真测（v1.231） |
 | 50 | **测速「通道数」按能力声明虚算** | 公式 `1 + (vision?1:0) + …` 下文本测速失败也算 1 通道、全失败仍显示「N通道」，用户看不出能不能用；getSpeedTestModels 也按能力算，刷新后数据是假的 | 通道数只统计**真实测通**的通道；`ModelHealth` 加 `channelCount` 由 speedTestOneModel 实测写入，getSpeedTestModels 读 `h.channelCount`；自动启停也一律走「任一通道通」判定（v1.270） |
 | 51 | **git diff / grep 输出被 less 分页器接管卡死终端** | `git diff`、长 `grep -n` 结果进 less，后续所有命令阻塞超时（连 echo 都不返回） | 统一加 `\| cat` 或 `git --no-pager`；已卡住时发 `q` 再 `Ctrl+C` 退出，不要循环重试 |
+| 52 | **批量删测试数据误杀真实用户数据（v1.297 严重事故）** | 清理自测 API key 时用 `delete from api_keys where key like 'sk-qt-%'`，把系统自动生成的用户 key（同前缀）24 条真实生产 key 一并删除，14+ 用户瞬间无法调用 | **铁律：禁止用 LIKE 模糊条件删业务数据表**。清理测试数据必须枚举精确 key 白名单（如 `key in ('sk-qt-reg1.297',...)`）；删除前先 `select` 打印将删记录人工核对条数与 label；批量删除前必须先 `cp gateway.db` 快照。误删恢复路径：服务器 `data/gateway.db.bak_v1285_*` 等历史备份按主键 `insert or replace` 补回（表结构须先比对一致） |
+| 53 | **SSE 响应漏 `data: ` 前缀客户端显示空白** | 额度耗尽提示的流式分支直接 write 裸 JSON，客户端按 SSE 协议解析不到内容 → 用户看到空白 | 任何 SSE 下发必须 `writeFully(("data: " + json + "\n\n").toByteArray())`，结尾补 `data: [DONE]`；改流式响应后务必用真实 stream:true 请求验证解析出的文本非空 |
+| 54 | **数值 0 被当「未配置」导致无法关闭功能** | 免费额度 `quota_limit=0` 被 `if (limit > 0) ... else 默认值` 回填成 10 万，管理员想彻底关闭免费额度做不到 | 「值可合法为 0」的配置必须用独立 `inited` 标记区分「从未初始化」与「显式设为 0」，不能靠 `>0` 判断；写入侧同步打 inited 标记 |
 
 ---
 
