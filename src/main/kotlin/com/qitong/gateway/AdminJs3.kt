@@ -358,10 +358,16 @@ loaders.profile = function(){
     '<div class="card"><h3>QQ 绑定码 <span style="font-size:12px;color:var(--muted)">在 QQ 群里发绑定码即可登录绑定，无需私聊</span></h3>' +
      '<div class="form-row"><label>生成一次性绑定码（5分钟内有效）</label><button class="btn" style="width:auto;padding:8px 20px;margin-top:0" onclick="genBindCode()">生成绑定码</button></div>' +
      '<div id="bindCodeBox" style="color:var(--muted);font-size:12px">点击「生成绑定码」→ 得到 6 位码 → 在 QQ 群里发「绑定码 123456」→ 自动绑定到当前账号</div></div>',
-   '<div class="card"><h3>我的套餐 <span class="badge cyan">' + planName + '</span></h3>' +
-    '<div class="form-row"><label>剩余额度</label><div style="font-size:16px;color:var(--cyan)">' + quotaText + '</div></div>' +
-    '<div class="form-row"><label>到期时间</label><div style="color:var(--muted);font-size:13px">' + expireText + '</div></div>' +
-    '<div class="form-row"><label>续费（从余额扣款）</label><button class="btn" style="width:auto;padding:8px 20px;margin-top:0" onclick="doSubscribe()">续费 / 升级套餐</button><button class="btn" style="width:auto;padding:8px 20px;margin-top:0;margin-left:6px" onclick="doRedeem()">卡密兑换</button></div></div>',
+    '<div class="card" id="quotaCard"><h3>我的额度 <span class="badge cyan">' + planName + '</span></h3>' +
+     '<div id="quotaBox" style="color:var(--muted);font-size:12px">加载中...</div>' +
+     '<div style="margin-top:10px;border-top:1px dashed var(--line,rgba(255,255,255,.12));padding-top:10px">' +
+      '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">' +
+       '<input type="checkbox" id="pfDebit" onchange="toggleDebit()">' +
+       '<span><b>额度用完扣余额</b></span>' +
+      '</label>' +
+      '<div style="font-size:11px;color:var(--muted);margin-top:4px">开启后：免费额度 → 套餐额度 → 额度包全部用尽时，自动从余额扣费；关闭时额度用完即停止（默认关闭）</div>' +
+     '</div>' +
+     '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn" style="width:auto;padding:8px 18px;margin-top:0" onclick="doSubscribe()">续费 / 升级套餐</button><button class="btn" style="width:auto;padding:8px 18px;margin-top:0" onclick="doRedeem()">卡密兑换</button><button class="btn-ghost" style="padding:8px 14px" onclick="switchView(\'subs\')">购买额度包</button></div></div>',
 '<div class="grid grid-2">',
      '<div class="card"><h3>账户</h3>' +
       '<div class="form-row"><label>余额</label><div style="font-size:20px;font-weight:700;color:var(--green)">¥' + (p.balance || 0).toFixed(2) + '</div></div>' +
@@ -405,6 +411,8 @@ loaders.profile = function(){
 
   // 加载余额账单
   loadBalanceLogs();
+  // ★ v1.296 加载额度总览 + 余额扣费开关
+  loadMyQuota();
   // ★ v77 加载模型扣费记录
   loadUsageLogs();
   // 加载限流配置
@@ -1051,40 +1059,53 @@ window.editUser = function(id){
   var users = r.data || [];
   var u = users.find(function(x){ return x.id===id; });
   if(!u){ toast('用户不存在', false); return; }
-  var modelOpts = '';
-  api('/api/models').then(function(mr){
-   var models = mr.data || [];
-   // 仅列出系统级模型（ownerId=0）作为绑定选项
-   var sysModels = models.filter(function(m){ return m.ownerId === 0; });
-   if(!sysModels.length) sysModels = models;
-   sysModels.forEach(function(m){ modelOpts += '<option value="'+esc(m.modelId)+'"'+(u.bindModels.indexOf(m.modelId)>=0?' selected':'')+'>'+esc(m.modelId)+'</option>'; });
-   var permCheck = PERM_OPTS.map(function(p){
-    var checked = (u.role === 'admin') || (u.permissions||[]).indexOf(p.id) >= 0;
-    return '<label style="display:flex;align-items:center;gap:6px;margin:3px 0;font-size:13px"><input type="checkbox" class="usPermCb" value="'+p.id+'"'+(checked?' checked':'')+(u.role==='admin'?' disabled':'')+'> '+p.label+'</label>';
-   }).join('');
-   var html = [
-    '<div class="form-row"><label>用户名</label><input class="input" value="'+esc(u.username)+'" disabled></div>',
-    '<div class="form-row"><label>昵称</label><input id="euName" class="input" value="'+esc(u.displayName||'')+'"></div>',
-    '<div class="form-row"><label>角色</label><select id="euRole" class="input"><option value="user"'+(u.role==='user'?' selected':'')+'>用户</option><option value="agent"'+(u.role==='agent'?' selected':'')+'>代理</option><option value="admin"'+(u.role==='admin'?' selected':'')+'>管理员</option></select></div>',
-    '<div class="form-row"><label>套餐</label><select id="euPlan" class="input"><option value="free"'+(u.plan==='free'?' selected':'')+'>免费版</option><option value="quota"'+(u.plan==='quota'?' selected':'')+'>额度版</option><option value="subscription"'+(u.plan==='subscription'?' selected':'')+'>订阅版</option><option value="agent"'+(u.plan==='agent'?' selected':'')+'>代理版</option><option value="business"'+(u.plan==='business'?' selected':'')+'>商业版</option></select></div>',
-    '<div class="form-row"><label>额度上限（token，0=不限）</label><input id="euQuota" class="input" type="number" value="'+(u.quotaLimit||0)+'"></div>',
-    '<div class="form-row"><label>已用额度（token）</label><input id="euUsed" class="input" type="number" value="'+(u.quotaUsed||0)+'"></div>',
-    '<div class="form-row"><label>佣金比例 %（返佣/分成比例，默认10）</label><input id="euComm" class="input" type="number" step="1" min="0" max="100" value="'+Math.round((u.commissionRate||0.1)*100)+'"><small style="color:var(--muted)">下级/别人消费付费模型时，按此比例给该用户返佣/分成</small></div>',
-    '<div class="form-row"><label>绑定模型（Ctrl多选，留空=全部）</label><select id="euModels" class="input" multiple size="4">'+modelOpts+'</select></div>',
-    '<div class="form-row"><label>系统权限（勾选=可管理该系统资源）</label><div style="border:1px solid var(--border);border-radius:8px;padding:8px 12px">'+permCheck+'</div></div>',
-    '<div class="form-row"><label>重置密码（留空不改）</label><input id="euPwd" class="input" type="password" placeholder="至少6个字符"></div>'
-   ].join('');
-   openModal('编辑用户 - ' + u.username, html, function(){
-    var models = Array.from($('euModels').selectedOptions).map(function(o){ return o.value; });
-    var perms = Array.from(document.querySelectorAll('.usPermCb')).filter(function(c){ return c.checked && !c.disabled; }).map(function(c){ return c.value; });
-    var body = { id: id, displayName: $('euName').value.trim(), role: $('euRole').value, quotaLimit: parseInt($('euQuota').value)||0, quotaUsed: parseInt($('euUsed').value)||0, bindModels: models, permissions: perms, plan: $('euPlan').value, commissionRate: (parseFloat($('euComm').value)||0)/100 };
-    var pwd = $('euPwd').value;
-    if(pwd){ if(pwd.length < 6){ toast('密码至少6个字符', false); return; } body.newPassword = pwd; }
-    api('/api/users/update', { method:'POST', body: body }).then(function(rr){
-     if(rr.code === 0){ toast(rr.msg, true); closeModal(); loaders.users(); } else toast(rr.msg, false);
+   var modelOpts = '';
+   api('/api/models').then(function(mr){
+    var models = mr.data || [];
+    // 仅列出系统级模型（ownerId=0）作为绑定选项
+    var sysModels = models.filter(function(m){ return m.ownerId === 0; });
+    if(!sysModels.length) sysModels = models;
+    sysModels.forEach(function(m){ modelOpts += '<option value="'+esc(m.modelId)+'"'+(u.bindModels.indexOf(m.modelId)>=0?' selected':'')+'>'+esc(m.modelId)+'</option>'; });
+    // ★ v1.296 读取该用户额度总览（免费额度/套餐/订阅/余额），供管理员调整
+    api('/api/admin/user/quota?userId='+id).then(function(qr){
+    var qv = (qr && qr.data) || {};
+    var permCheck = PERM_OPTS.map(function(p){
+     var checked = (u.role === 'admin') || (u.permissions||[]).indexOf(p.id) >= 0;
+     return '<label style="display:flex;align-items:center;gap:6px;margin:3px 0;font-size:13px"><input type="checkbox" class="usPermCb" value="'+p.id+'"'+(checked?' checked':'')+(u.role==='admin'?' disabled':'')+'> '+p.label+'</label>';
+    }).join('');
+    var html = [
+     '<div class="form-row"><label>用户名</label><input class="input" value="'+esc(u.username)+'" disabled></div>',
+     '<div class="form-row"><label>昵称</label><input id="euName" class="input" value="'+esc(u.displayName||'')+'"></div>',
+     '<div class="form-row"><label>角色</label><select id="euRole" class="input"><option value="user"'+(u.role==='user'?' selected':'')+'>用户</option><option value="agent"'+(u.role==='agent'?' selected':'')+'>代理</option><option value="admin"'+(u.role==='admin'?' selected':'')+'>管理员</option></select></div>',
+     '<div class="form-row"><label>套餐</label><select id="euPlan" class="input"><option value="free"'+(u.plan==='free'?' selected':'')+'>免费版</option><option value="quota"'+(u.plan==='quota'?' selected':'')+'>额度版</option><option value="subscription"'+(u.plan==='subscription'?' selected':'')+'>订阅版</option><option value="agent"'+(u.plan==='agent'?' selected':'')+'>代理版</option><option value="business"'+(u.plan==='business'?' selected':'')+'>商业版</option></select></div>',
+     '<div class="form-row"><label>套餐额度上限（token，0=不限）</label><input id="euQuota" class="input" type="number" value="'+(u.quotaLimit||0)+'"></div>',
+     '<div class="form-row"><label>套餐已用额度（token）</label><input id="euUsed" class="input" type="number" value="'+(u.quotaUsed||0)+'"></div>',
+     '<div class="form-row"><label>免费额度上限（token）</label><input id="euFreeQuota" class="input" type="number" value="'+(qv.freeQuotaLimit||0)+'"><small style="color:var(--muted)">免费额度优先扣，扣完才扣套餐/额度包；当前已用 '+(qv.freeQuotaUsed||0)+'</small></div>',
+     '<div class="form-row"><label>额度包剩余 / 余额</label><div style="font-size:13px;color:var(--muted)">额度包 '+(qv.subQuotaLeft||0)+' token　余额 ¥'+((qv.balance||0).toFixed(2))+'　余额扣费开关：'+(qv.allowDebitBalance?'<span style="color:var(--green)">已开启</span>':'<span style="color:var(--muted)">已关闭</span>')+'</div></div>',
+     '<div class="form-row"><label>佣金比例 %（返佣/分成比例，默认10）</label><input id="euComm" class="input" type="number" step="1" min="0" max="100" value="'+Math.round((u.commissionRate||0.1)*100)+'"><small style="color:var(--muted)">下级/别人消费付费模型时，按此比例给该用户返佣/分成</small></div>',
+     '<div class="form-row"><label>绑定模型（Ctrl多选，留空=全部）</label><select id="euModels" class="input" multiple size="4">'+modelOpts+'</select></div>',
+     '<div class="form-row"><label>系统权限（勾选=可管理该系统资源）</label><div style="border:1px solid var(--border);border-radius:8px;padding:8px 12px">'+permCheck+'</div></div>',
+     '<div class="form-row"><label>重置密码（留空不改）</label><input id="euPwd" class="input" type="password" placeholder="至少6个字符"></div>'
+    ].join('');
+    openModal('编辑用户 - ' + u.username, html, function(){
+     var models = Array.from($('euModels').selectedOptions).map(function(o){ return o.value; });
+     var perms = Array.from(document.querySelectorAll('.usPermCb')).filter(function(c){ return c.checked && !c.disabled; }).map(function(c){ return c.value; });
+     var body = { id: id, displayName: $('euName').value.trim(), role: $('euRole').value, quotaLimit: parseInt($('euQuota').value)||0, quotaUsed: parseInt($('euUsed').value)||0, bindModels: models, permissions: perms, plan: $('euPlan').value, commissionRate: (parseFloat($('euComm').value)||0)/100 };
+     var pwd = $('euPwd').value;
+     if(pwd){ if(pwd.length < 6){ toast('密码至少6个字符', false); return; } body.newPassword = pwd; }
+     var freeQ = parseInt($('euFreeQuota').value); if(isNaN(freeQ)) freeQ = 0;
+     api('/api/users/update', { method:'POST', body: body }).then(function(rr){
+      if(rr.code !== 0){ toast(rr.msg, false); return; }
+      // 免费额度单独接口（不变更已用）
+      api('/api/admin/user/free-quota', { method:'POST', body: { userId: id, limit: freeQ } }).then(function(fr){
+       if(fr && fr.code === 0){ toast('用户已保存（免费额度 '+freeQ+'）', true); }
+       else { toast((fr&&fr.msg)||'用户已保存，但免费额度设置失败', false); }
+       closeModal(); loaders.users();
+      });
+     });
+    });
     });
    });
-  });
  });
 };
 window.delUser = function(id){
@@ -1334,6 +1355,47 @@ window.delPlan = function(code){
   if(r.code===0){ toast(r.msg, true); loaders.plans(); } else toast(r.msg, false);
  });
 };
+// ===== v1.296 我的额度总览 + 余额扣费开关 =====
+function loadMyQuota(){
+ var box = $('quotaBox'); if(!box) return;
+ api('/api/me/quota').then(function(r){
+  if(!r || r.code !== 0 || !r.data){ box.innerHTML = '<div style="padding:6px">额度信息加载失败</div>'; return; }
+  var q = r.data;
+  var rows = [];
+  function bar(used, limit, color){
+   if(limit<=0) return '';
+   var pct = Math.min(100, Math.round(used/limit*100));
+   return '<div style="background:rgba(255,255,255,.08);border-radius:4px;height:6px;margin-top:4px;overflow:hidden"><div style="height:6px;width:'+pct+'%;background:'+color+'"></div></div>';
+  }
+  rows.push('<div style="padding:8px 0;border-bottom:1px dashed rgba(255,255,255,.08)">'+
+   '<div style="display:flex;justify-content:space-between;font-size:13px"><span><b>免费额度</b></span><span style="color:var(--cyan)">'+fmtNum(q.freeQuotaLeft||0)+' 剩余 / '+fmtNum(q.freeQuotaLimit||0)+'</span></div>'+
+   bar(q.freeQuotaUsed||0, q.freeQuotaLimit||0, 'var(--cyan,#06B6D4)')+'</div>');
+  if((q.planQuotaLimit||0) > 0){
+   rows.push('<div style="padding:8px 0;border-bottom:1px dashed rgba(255,255,255,.08)">'+
+    '<div style="display:flex;justify-content:space-between;font-size:13px"><span><b>套餐额度</b></span><span style="color:var(--green)">'+fmtNum(q.planQuotaLeft||0)+' 剩余 / '+fmtNum(q.planQuotaLimit||0)+'</span></div>'+
+    bar(q.planQuotaUsed||0, q.planQuotaLimit||0, 'var(--green,#22c55e)')+'</div>');
+  }
+  rows.push('<div style="padding:8px 0;border-bottom:1px dashed rgba(255,255,255,.08)">'+
+   '<div style="display:flex;justify-content:space-between;font-size:13px"><span><b>额度包（订阅）</b></span><span style="color:var(--amber,#f59e0b)">'+fmtNum(q.subQuotaLeft||0)+' 剩余</span></div>'+
+   '<div style="font-size:11px;color:var(--muted);margin-top:2px">按模型绑定的额度包，调用对应模型时优先抵扣</div></div>');
+  rows.push('<div style="padding:8px 0">'+
+   '<div style="display:flex;justify-content:space-between;font-size:13px;align-items:center"><span><b>合计可用额度</b></span><span style="font-size:17px;font-weight:700;color:var(--cyan)">'+fmtNum(q.totalQuotaLeft||0)+' token</span></div>'+
+   '<div style="font-size:11px;color:var(--muted);margin-top:4px">余额：¥'+(q.balance||0).toFixed(2)+'　（扣费顺序：免费额度 → 额度包 → 套餐额度 → 余额）</div></div>');
+  if((q.totalQuotaLeft||0) <= 0){
+   rows.push('<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,.12);color:#f87171;font-size:12px">⚠ 额度已用完'+(q.allowDebitBalance?'，且余额不足，请充值':'，如需继续使用请开启下方「额度用完扣余额」或充值/购买额度包')+'</div>');
+  }
+  box.innerHTML = rows.join('');
+  if($('pfDebit')) $('pfDebit').checked = !!q.allowDebitBalance;
+ });
+}
+window.toggleDebit = function(){
+ var el = $('pfDebit'); if(!el) return;
+ var allow = !!el.checked;
+ api('/api/me/quota/debit-switch', { method:'POST', body: { allow: allow } }).then(function(r){
+  if(r && r.code === 0){ toast(r.msg, true); loadMyQuota(); }
+  else { toast((r&&r.msg)||'设置失败', false); el.checked = !allow; }
+ });
+};
 // ===== v1.292 模型额度（单模型订阅额度包） =====
 loaders.subs = function(){
  var box = $('view-subs'); if(!box) return;
@@ -1359,10 +1421,12 @@ function renderSubsPage(box, isAdmin){
     '</div></div>';
   }).join('');
   var mine = '<div class="card"><h3>我的模型额度</h3><div id="mySubs" style="color:var(--muted);font-size:12px">加载中...</div></div>';
-  var adminBtn = isAdmin ? '<div class="card"><h3 style="display:flex;justify-content:space-between;align-items:center">订阅包管理 <button class="btn" onclick="editSubPack()">+ 新增额度包</button></h3><div style="color:var(--muted);font-size:12px">管理员可定义「某服务商某模型 + 额度 + 价格」的额度包，用户购买后调用该模型优先抵扣额度。</div></div>' : '';
-  box.innerHTML = adminBtn + mine +
-   '<div class="card"><h3>额度包货架</h3>'+(cards||'<div style="color:var(--muted);padding:12px">暂无可购买的额度包</div>')+'</div>';
-  loadMySubs();
+var adminBtn = isAdmin ? '<div class="card"><h3 style="display:flex;justify-content:space-between;align-items:center">订阅包管理 <button class="btn" onclick="editSubPack()">+ 新增额度包</button></h3><div style="color:var(--muted);font-size:12px">管理员可定义「某服务商某模型 + 额度 + 价格」的额度包，用户购买后调用该模型优先抵扣额度。<br>「排序」字段决定货架前后顺序，数字小的排前面。</div></div>' : '';
+   var adminSubsList = isAdmin ? '<div class="card"><h3 style="display:flex;justify-content:space-between;align-items:center">全站用户额度包记录 <button class="btn-ghost" style="padding:2px 10px;font-size:12px" onclick="loadAllSubsAdmin()">刷新</button></h3><div id="allSubsBox" style="color:var(--muted);font-size:12px">加载中...</div></div>' : '';
+   box.innerHTML = adminBtn + adminSubsList + mine +
+    '<div class="card"><h3>额度包货架</h3>'+(cards||'<div style="color:var(--muted);padding:12px">暂无可购买的额度包</div>')+'</div>';
+   loadMySubs();
+   if(isAdmin) loadAllSubsAdmin();
  });
 };
 function loadMySubs(){
@@ -1380,6 +1444,26 @@ function loadMySubs(){
   el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>额度包</th><th>模型</th><th>剩余/总额</th><th>进度</th><th>到期</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
  });
 }
+// ★ v1.296 管理员：全站用户额度包记录（可见用户/剩余/到期）
+function loadAllSubsAdmin(){
+ var el = $('allSubsBox'); if(!el) return;
+ api('/api/admin/subscriptions').then(function(r){
+  var list = (r && r.data) || [];
+  if(!list.length){ el.innerHTML = '<div style="padding:8px">暂无用户购买记录。</div>'; return; }
+  var rows = list.map(function(s){
+   var left = Math.max(0, (s.quotaLimit||0) - (s.quotaUsed||0));
+   var pct = s.quotaLimit>0 ? Math.min(100, Math.round((s.quotaUsed||0)/s.quotaLimit*100)) : 0;
+   var expired = (s.expireAt||0)>0 && s.expireAt < Date.now();
+   return '<tr><td>'+esc(s.username||'-')+'</td><td>'+esc(s.packName||'')+'</td><td style="font-size:12px">'+esc(s.modelId||'')+'</td>'+
+    '<td>'+fmtNum(left)+' / '+fmtNum(s.quotaLimit||0)+'</td>'+
+    '<td><div style="background:var(--bg2,#333);border-radius:4px;height:6px;width:70px;overflow:hidden"><div style="height:6px;width:'+pct+'%;background:var(--cyan,#06B6D4)"></div></div></td>'+
+    '<td>¥'+(s.price||0).toFixed(2)+'</td>'+
+    '<td>'+(s.expireAt>0 ? new Date(s.expireAt).toLocaleDateString() : '永久')+(expired?' <span class="badge red">已过期</span>':'')+'</td></tr>';
+  }).join('');
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>用户</th><th>额度包</th><th>模型</th><th>剩余/总额</th><th>进度</th><th>价格</th><th>到期</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+ });
+}
+window.loadAllSubsAdmin = loadAllSubsAdmin;
 window.buySubPack = function(id){
  api('/api/sub-packs').then(function(r){
   var pack = ((r&&r.data)||[]).find(function(x){return x.id===id;}) || {};

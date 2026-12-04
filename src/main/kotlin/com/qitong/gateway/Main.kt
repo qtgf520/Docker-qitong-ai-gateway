@@ -179,8 +179,6 @@ fun main(args: Array<String>) {
         }
     }
     runCatching { database.seedUpdateLogsIfEmpty() }
-    // ★ v1.294 启动时扫描过期订阅（plan 降回 free）
-    runCatching { database.sweepExpiredSubs() }
     // ★ v1.166 免费用户额度补全（老库 plan='free' 且 quota_limit=0 的用户补 10 万，与新注册逻辑对齐）
     runCatching {
         val fixed = database.fixFreeUserQuotas()
@@ -3934,6 +3932,41 @@ fun Application.moduleWeb(database: Database) {
                 "plan" to u.plan,
                 "planExpireAt" to u.planExpireAt
             ), "ok")
+        }
+        // ★ v1.296 我的额度总览（免费额度 / 套餐额度 / 订阅额度 / 余额 / 余额扣费开关）
+        get("/api/me/quota") {
+            val u = call.requireAuth(database) ?: return@get
+            AdminApi.ok(call, database.getUserQuotaOverview(u.id), "ok")
+        }
+        // ★ v1.296 开关：额度用完是否自动扣余额（默认关闭）
+        post("/api/me/quota/debit-switch") {
+            val u = call.requireAuth(database) ?: return@post
+            val body = call.receive<JsonObject>()
+            val allow = body["allow"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
+            database.setBalanceDebitAllowed(u.id, allow)
+            database.addOpLog(u.id, u.username, "余额扣费开关", if (allow) "开启" else "关闭", call.request.local.remoteHost)
+            AdminApi.ok(call, database.getUserQuotaOverview(u.id), if (allow) "已开启：额度用完自动扣余额" else "已关闭：额度用完将停止扣费")
+        }
+        // ★ v1.296 管理员：设置某用户免费额度
+        post("/api/admin/user/free-quota") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val targetId = body["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val limit = body["limit"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            if (targetId <= 0) { AdminApi.fail(call, "用户无效", 400); return@post }
+            if (!database.setFreeQuotaLimit(targetId, limit)) { AdminApi.fail(call, "用户不存在", 400); return@post }
+            val t = database.getUserById(targetId)
+            database.addOpLog(u.id, u.username, "设置免费额度", "${t?.username ?: targetId} → $limit token", call.request.local.remoteHost)
+            AdminApi.ok(call, database.getUserQuotaOverview(targetId), "免费额度已设为 $limit token")
+        }
+        // ★ v1.296 管理员：查看某用户额度总览
+        get("/api/admin/user/quota") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@get }
+            val id = call.request.queryParameters["userId"]?.toLongOrNull() ?: 0L
+            if (id <= 0) { AdminApi.fail(call, "用户无效", 400); return@get }
+            AdminApi.ok(call, database.getUserQuotaOverview(id), "ok")
         }
         // 当前用户余额账单（充值/扣费/返佣流水）
         get("/api/me/balance-logs") {

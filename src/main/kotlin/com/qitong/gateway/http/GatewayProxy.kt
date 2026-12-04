@@ -261,21 +261,21 @@ class GatewayProxy(private val database: Database) {
         val forcedList = forcedPool
 
         var available = models.filter { it.isEnabled }
-        // ★ 余额不足的用户：只保留免费模型，付费模型全过滤（避免免费模型故障转移跳到付费模型）
+        // ★ v1.296 无可用额度的用户：只保留免费模型，付费模型全过滤（避免免费模型故障转移跳到付费模型）
+        //   可用额度 = 免费额度剩余 + 该模型订阅额度 + 套餐额度 + （开启扣余额且有余额）
         // ★ v1.192 免费判定对齐价格表：自定义表有记录 inputPrice<=0 → 免费；未收录才看模型单价+内置价是否<=0
+        var quotaBlocked = false
         if (userId > 0) {
             val owner = database.getUserById(userId)
-            if (owner != null && owner.role != "admin" && owner.quotaLimit <= 0) {
-                val bal = database.getUserBalance(userId)
-                if (bal <= 0) {
-                    val priceMap = runCatching {
-                        database.getAllModelPrices().associate { (it["modelId"] as? String) to ((it["inputPrice"] as? Number)?.toDouble() ?: 0.0) }
-                    }.getOrElse { emptyMap() }
-                    available = available.filter { m ->
-                        val dbIn = priceMap[m.modelId]
-                        if (dbIn != null) dbIn <= 0
-                        else m.price <= 0 && com.qitong.gateway.http.PricingTable.priceOf(m.modelId) <= 0
-                    }
+            if (owner != null && !runCatching { database.canUsePaidModel(owner, modelId) }.getOrDefault(true)) {
+                quotaBlocked = true
+                val priceMap = runCatching {
+                    database.getAllModelPrices().associate { (it["modelId"] as? String) to ((it["inputPrice"] as? Number)?.toDouble() ?: 0.0) }
+                }.getOrElse { emptyMap() }
+                available = available.filter { m ->
+                    val dbIn = priceMap[m.modelId]
+                    if (dbIn != null) dbIn <= 0
+                    else m.price <= 0 && com.qitong.gateway.http.PricingTable.priceOf(m.modelId) <= 0
                 }
             }
         }
@@ -643,6 +643,14 @@ class GatewayProxy(private val database: Database) {
         } else buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj)
 
         if (attemptModels.isEmpty()) {
+            // ★ v1.296 额度耗尽体验：付费模型被额度过滤掉时，回「额度用完」提示而不是 404
+            val quotaBlockedHere = ownerUser != null && runCatching {
+                !database.canUsePaidModel(ownerUser, modelId)
+            }.getOrDefault(false)
+            if (quotaBlockedHere) {
+                respondQuotaExhausted(call, database, ownerUser, modelId, stream)
+                return
+            }
             respondJson(call, openAIError(404, "No available model", "not_found"), 404)
             return
         }
@@ -663,8 +671,8 @@ class GatewayProxy(private val database: Database) {
             }
         }
 
-        // ★ 余额检查：用户显式请求的模型为付费（price>0）且余额不足 → 拒绝使用（像AI回答提示）；免费模型不检查
-        if (ownerUser != null && ownerUser.role != "admin") {
+        // ★ v1.296 额度检查：付费模型 + 无任何可用额度（免费额度/套餐额度/订阅额度/开启扣余额且有余额）→ 拒绝（像AI回答提示）
+        if (ownerUser != null) {
             // 查找请求模型的真实价格（按 modelId 匹配任意 provider）★v1.109 未设自定义价也用价格表默认价，均视为付费
             val requestedModel = models.firstOrNull { it.modelId == modelId }
             // ★ v1.160 优先读数据库自定义价格表 → 模型自定义价 → 内置价格表
@@ -677,60 +685,10 @@ class GatewayProxy(private val database: Database) {
             val effRequestedPrice = if (requestedPrice <= 0) 0.0
                 else applyPricingRule(requestedPrice, modelId, ownerUser.role)
             val requestedPaid = effRequestedPrice > 0
-            // ★ v1.292 可用性判定：套餐额度未用尽 或 有该模型订阅额度 → 放行，无需余额
-            val hasQuotaLeft = ownerUser.quotaLimit > 0 && ownerUser.quotaUsed < ownerUser.quotaLimit
-            val subQuotaLeft = if (!hasQuotaLeft && requestedPaid) {
-                runCatching { database.getAvailableModelSubQuota(ownerUser.id, 0L, modelId) }.getOrDefault(0L)
-            } else 0L
-            if (requestedPaid && !hasQuotaLeft && subQuotaLeft <= 0) {
-                val bal = database.getUserBalance(ownerUser.id)
-                val estCost = 0.001 * effRequestedPrice * com.qitong.gateway.http.PricingTable.OUTPUT_MULTIPLIER
-                if (bal < estCost) {
-                    val hint = "您的余额不足（当前 ¥${"%.2f".format(bal)}），请先充值、购买该模型额度包或升级套餐后再使用。模型 ${requestedModel?.modelId ?: modelId} 为付费模型。"
-                    if (stream) {
-                        call.response.headers.append("Content-Type", "text/event-stream; charset=utf-8")
-                        call.response.headers.append("Cache-Control", "no-cache")
-                        try {
-                            call.respondBytesWriter(ContentType.Text.EventStream, HttpStatusCode.OK) {
-                                val chunk = buildJsonObject {
-                                    put("id", JsonPrimitive("chatcmpl-balance-" + System.currentTimeMillis()))
-                                    put("object", JsonPrimitive("chat.completion.chunk"))
-                                    put("created", JsonPrimitive(System.currentTimeMillis() / 1000))
-                                    put("model", JsonPrimitive(modelId))
-                                    put("choices", JsonArray(listOf(buildJsonObject {
-                                        put("index", JsonPrimitive(0))
-                                        put("delta", buildJsonObject { put("content", JsonPrimitive(hint)) })
-                                        put("finish_reason", JsonNull)
-                                    })))
-                                }.toString()
-                                writeFully(chunk.toByteArray(Charsets.UTF_8)); writeFully("\n\n".toByteArray(Charsets.UTF_8)); flush()
-                                writeFully("data: [DONE]\n\n".toByteArray(Charsets.UTF_8)); flush()
-                            }
-                        } catch (_: Exception) {}
-                    } else {
-                        val fallbackBody = buildJsonObject {
-                            put("id", JsonPrimitive("chatcmpl-balance-" + System.currentTimeMillis()))
-                            put("object", JsonPrimitive("chat.completion"))
-                            put("created", JsonPrimitive(System.currentTimeMillis() / 1000))
-                            put("model", JsonPrimitive(modelId))
-                            put("choices", JsonArray(listOf(buildJsonObject {
-                                put("index", JsonPrimitive(0))
-                                put("message", buildJsonObject {
-                                    put("role", JsonPrimitive("assistant"))
-                                    put("content", JsonPrimitive(hint))
-                                })
-                                put("finish_reason", JsonPrimitive("stop"))
-                            })))
-                            put("usage", buildJsonObject {
-                                put("prompt_tokens", JsonPrimitive(0))
-                                put("completion_tokens", JsonPrimitive(hint.length))
-                                put("total_tokens", JsonPrimitive(hint.length))
-                            })
-                        }
-                        respondJson(call, fallbackBody.toString(), HttpStatusCode.OK.value)
-                    }
-                    return
-                }
+            val canPaid = runCatching { database.canUsePaidModel(ownerUser, modelId) }.getOrDefault(true)
+            if (requestedPaid && !canPaid) {
+                respondQuotaExhausted(call, database, ownerUser, modelId, stream)
+                return
             }
         }
 
@@ -1073,6 +1031,65 @@ val targetModel = usedList[idx]
                 return false
             }
             return false
+        }
+    }
+
+    /** ★ v1.296 额度耗尽统一响应：像正常 AI 回答一样给出可操作提示（非 500/404） */
+    private suspend fun respondQuotaExhausted(
+        call: io.ktor.server.application.ApplicationCall,
+        database: com.qitong.gateway.db.Database,
+        ownerUser: User?,
+        modelId: String,
+        stream: Boolean
+    ) {
+        val ov = ownerUser?.let { runCatching { database.getUserQuotaOverview(it.id) }.getOrNull() } ?: emptyMap()
+        val bal = (ov["balance"] as? Number)?.toDouble() ?: (ownerUser?.balance ?: 0.0)
+        val allowDebit = ov["allowDebitBalance"] == true
+        val hint = if (!allowDebit)
+            "您的额度已用完（免费额度、套餐额度、额度包均已耗尽）。\n\n如需继续使用付费模型，请任选其一：\n1. 到「个人中心 → 我的额度」开启「额度用完扣余额」，之后将自动从余额扣费（当前余额 ¥${"%.2f".format(bal)}）；\n2. 充值后同样可在该开关开启后继续使用；\n3. 购买对应模型的额度包，或升级套餐。\n\n请求模型：$modelId"
+        else
+            "您的额度与余额均已不足（当前余额 ¥${"%.2f".format(bal)}）。\n\n请先充值或购买额度包后再使用付费模型。\n请求模型：$modelId"
+        if (stream) {
+            call.response.headers.append("Content-Type", "text/event-stream; charset=utf-8")
+            call.response.headers.append("Cache-Control", "no-cache")
+            try {
+                call.respondBytesWriter(ContentType.Text.EventStream, HttpStatusCode.OK) {
+                    val chunk = buildJsonObject {
+                        put("id", JsonPrimitive("chatcmpl-quota-" + System.currentTimeMillis()))
+                        put("object", JsonPrimitive("chat.completion.chunk"))
+                        put("created", JsonPrimitive(System.currentTimeMillis() / 1000))
+                        put("model", JsonPrimitive(modelId))
+                        put("choices", JsonArray(listOf(buildJsonObject {
+                            put("index", JsonPrimitive(0))
+                            put("delta", buildJsonObject { put("content", JsonPrimitive(hint)) })
+                            put("finish_reason", JsonNull)
+                        })))
+                    }.toString()
+                    writeFully(chunk.toByteArray(Charsets.UTF_8)); writeFully("\n\n".toByteArray(Charsets.UTF_8)); flush()
+                    writeFully("data: [DONE]\n\n".toByteArray(Charsets.UTF_8)); flush()
+                }
+            } catch (_: Exception) {}
+        } else {
+            val fallbackBody = buildJsonObject {
+                put("id", JsonPrimitive("chatcmpl-quota-" + System.currentTimeMillis()))
+                put("object", JsonPrimitive("chat.completion"))
+                put("created", JsonPrimitive(System.currentTimeMillis() / 1000))
+                put("model", JsonPrimitive(modelId))
+                put("choices", JsonArray(listOf(buildJsonObject {
+                    put("index", JsonPrimitive(0))
+                    put("message", buildJsonObject {
+                        put("role", JsonPrimitive("assistant"))
+                        put("content", JsonPrimitive(hint))
+                    })
+                    put("finish_reason", JsonPrimitive("stop"))
+                })))
+                put("usage", buildJsonObject {
+                    put("prompt_tokens", JsonPrimitive(0))
+                    put("completion_tokens", JsonPrimitive(hint.length))
+                    put("total_tokens", JsonPrimitive(hint.length))
+                })
+            }
+            respondJson(call, fallbackBody.toString(), HttpStatusCode.OK.value)
         }
     }
 

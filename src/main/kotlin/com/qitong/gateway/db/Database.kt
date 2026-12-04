@@ -1698,84 +1698,173 @@ fun updateUserLogin(id: Long) {
         return true
     }
 
-    /** ★ v1.292 统一扣费入口：扣费优先级严格为
-     *  ① 单模型订阅额度（用户买的模型额度包，付费调用才消耗）
-     *  ② 套餐额度（users.quota_limit/quota_used）
-     *  ③ 余额（balance，按未抵扣 token 比例折算金额）
-     *  返回实际从余额扣走的金额（0 = 全部由额度抵扣 或 免费模型）。
-     *  绝不产生负余额：余额不足时只扣得起多少算多少（整笔跳过，保持原语义）。 */
-    /** ★ v1.295 「额度用完扣余额」开关：管理员/代理默认开；普通用户看自己的 quota_deduct_balance 配置（默认关，只扣额度不动余额） */
-    fun isDeductBalanceAllowed(user: User): Boolean =
-        (user.role == "admin" || user.role == "agent") ||
-            getUserConfig(user.id, "quota_deduct_balance", "false") == "true"
+    // ============ ★ v1.296 额度体系：免费额度 → 订阅额度 → 套餐额度 → 余额（需开关） ============
+    //  ★ 设计原则：零数据迁移。
+    //   - plan='free' 用户的 users.quota_limit/quota_used 就是其「免费额度」（老语义不变，全站展示不受影响）
+    //   - plan!='free'（付费套餐）用户的免费额度独立记账在 gateway_config（user:{id}:free_quota_*），默认取 plan_defs free 的值
 
-    /** ★ v1.295 用户总额度视图（个人中心/后台用户卡片）：套餐剩余 + 各模型订阅剩余 + 余额 */
-    fun getUserQuotaView(userId: Long): Map<String, Any?> {
-        val u = getUserById(userId) ?: return emptyMap()
-        val now = System.currentTimeMillis()
-        val subRows = query(
-            "SELECT * FROM model_subscriptions WHERE user_id=? AND enabled=1 AND quota_used<quota_limit AND (expire_at=0 OR expire_at>?)",
-            userId, now
-        )
-        val subs = subRows.map { r ->
-            mapOf(
-                "id" to ((r["id"] as? Number)?.toLong() ?: 0L),
-                "modelId" to (r["model_id"] as? String ?: ""),
-                "quotaLimit" to ((r["quota_limit"] as? Number)?.toLong() ?: 0L),
-                "quotaUsed" to ((r["quota_used"] as? Number)?.toLong() ?: 0L),
-                "quotaLeft" to (((r["quota_limit"] as? Number)?.toLong() ?: 0L) - ((r["quota_used"] as? Number)?.toLong() ?: 0L)).coerceAtLeast(0L),
-                "expireAt" to ((r["expire_at"] as? Number)?.toLong() ?: 0L)
-            )
+    /** 免费套餐默认额度（plan_defs.free 的 quotaLimit，兜底 10 万） */
+    private fun defaultFreeQuota(): Long =
+        (runCatching { getPlanDef("free") }.getOrNull()?.get("quotaLimit") as? Number)?.toLong() ?: 100000L
+
+    /** 免费额度 (总额, 已用)。free 套餐走 users 表；付费套餐走 user_config 独立记账 */
+    fun getFreeQuota(userId: Long): Pair<Long, Long> {
+        val u = getUserById(userId) ?: return 0L to 0L
+        if (u.plan.isBlank() || u.plan == "free") {
+            val limit = if (u.quotaLimit > 0) u.quotaLimit else defaultFreeQuota()
+            return limit to u.quotaUsed.coerceAtLeast(0L)
         }
-        val subLeftTotal = subs.sumOf { it["quotaLeft"] as Long }
-        val planLeft = (u.quotaLimit - u.quotaUsed).coerceAtLeast(0L)
+        // 付费套餐用户：免费额度独立配置（首次读取用默认值，标记已初始化以便展示）
+        val inited = getUserConfig(userId, "free_quota_inited", "")
+        if (inited != "1") {
+            setUserConfig(userId, "free_quota_limit", defaultFreeQuota().toString())
+            setUserConfig(userId, "free_quota_used", "0")
+            setUserConfig(userId, "free_quota_inited", "1")
+            return defaultFreeQuota() to 0L
+        }
+        val limit = getUserConfig(userId, "free_quota_limit", "0").toLongOrNull() ?: 0L
+        val used = getUserConfig(userId, "free_quota_used", "0").toLongOrNull() ?: 0L
+        return limit to used
+    }
+
+    /** 管理员设置某用户免费额度（0 = 无免费额度；free 套餐改 users 表，付费套餐改独立记账） */
+    fun setFreeQuotaLimit(userId: Long, newLimit: Long): Boolean {
+        val u = getUserById(userId) ?: return false
+        val lim = newLimit.coerceAtLeast(0L)
+        if (u.plan.isBlank() || u.plan == "free") {
+            val used = u.quotaUsed.coerceAtLeast(0L)
+            stmt("UPDATE users SET quota_limit=?, quota_used=? WHERE id=?", lim, if (used > lim) lim else used, userId)
+            return true
+        }
+        val used = getUserConfig(userId, "free_quota_used", "0").toLongOrNull() ?: 0L
+        setUserConfig(userId, "free_quota_limit", lim.toString())
+        if (used > lim) setUserConfig(userId, "free_quota_used", lim.toString())
+        setUserConfig(userId, "free_quota_inited", "1")
+        return true
+    }
+
+    /** 扣免费额度，返回实际扣掉的 token 数 */
+    fun consumeFreeQuota(userId: Long, tokens: Long): Long {
+        if (tokens <= 0) return 0
+        val u = getUserById(userId) ?: return 0
+        val (limit, used) = getFreeQuota(userId)
+        if (limit <= 0) return 0
+        val left = (limit - used).coerceAtLeast(0L)
+        if (left <= 0) return 0
+        val take = minOf(left, tokens)
+        if (u.plan.isBlank() || u.plan == "free") {
+            stmt("UPDATE users SET quota_used = quota_used + ? WHERE id=?", take, userId)
+        } else {
+            setUserConfig(userId, "free_quota_used", (used + take).toString())
+        }
+        return take
+    }
+
+    /** 付费套餐额度剩余（free 套餐的额度已算作免费额度，此处返回 0，避免重复计算） */
+    fun getPlanQuotaLeft(user: User): Long {
+        if (user.plan.isBlank() || user.plan == "free") return 0
+        if (user.quotaLimit <= 0) return 0
+        return (user.quotaLimit - user.quotaUsed).coerceAtLeast(0L)
+    }
+
+    /** 该用户在某模型上的有效订阅额度剩余（跨服务商，仅统计该 modelId；modelId 为空则统计全部） */
+    fun getTotalAvailableSubQuota(userId: Long, modelId: String = ""): Long {
+        val now = System.currentTimeMillis()
+        val rows = if (modelId.isBlank())
+            query("SELECT quota_limit, quota_used FROM model_subscriptions WHERE user_id=? AND enabled=1 AND quota_used<quota_limit AND (expire_at=0 OR expire_at>?)", userId, now)
+        else
+            query("SELECT quota_limit, quota_used FROM model_subscriptions WHERE user_id=? AND model_id=? AND enabled=1 AND quota_used<quota_limit AND (expire_at=0 OR expire_at>?)", userId, modelId, now)
+        return rows.sumOf { r ->
+            (((r["quota_limit"] as? Number)?.toLong() ?: 0L) - ((r["quota_used"] as? Number)?.toLong() ?: 0L)).coerceAtLeast(0L)
+        }
+    }
+
+    /** ★ 额度用完是否允许继续扣余额（个人中心开关，默认关闭） */
+    fun isBalanceDebitAllowed(userId: Long): Boolean =
+        getUserConfig(userId, "allow_debit_balance", "0") == "1"
+
+    fun setBalanceDebitAllowed(userId: Long, allow: Boolean) {
+        setUserConfig(userId, "allow_debit_balance", if (allow) "1" else "0")
+    }
+
+    /** 额度总览（个人中心展示 + 管理端查看） */
+    fun getUserQuotaOverview(userId: Long): Map<String, Any?> {
+        val u = getUserById(userId) ?: return emptyMap()
+        val (freeLimit, freeUsed) = getFreeQuota(userId)
+        val freeLeft = (freeLimit - freeUsed).coerceAtLeast(0L)
+        val planLeft = getPlanQuotaLeft(u)
+        val subLeft = runCatching { getTotalAvailableSubQuota(userId) }.getOrDefault(0L)
+        val allowDebit = isBalanceDebitAllowed(userId)
+        val totalLeft = freeLeft + planLeft + subLeft
         return mapOf(
-            "userId" to u.id,
+            "freeQuotaLimit" to freeLimit,
+            "freeQuotaUsed" to freeUsed,
+            "freeQuotaLeft" to freeLeft,
+            "planQuotaLimit" to u.quotaLimit,
+            "planQuotaUsed" to u.quotaUsed,
+            "planQuotaLeft" to planLeft,
+            "subQuotaLeft" to subLeft,
+            "totalQuotaLeft" to totalLeft,
+            "balance" to u.balance,
+            "allowDebitBalance" to allowDebit,
             "plan" to u.plan,
             "planExpireAt" to u.planExpireAt,
-            "planLimit" to u.quotaLimit,
-            "planUsed" to u.quotaUsed,
-            "planLeft" to planLeft,
-            "subs" to subs,
-            "subLeftTotal" to subLeftTotal,
-            "totalLeft" to planLeft + subLeftTotal,
-            "deductBalanceAllowed" to isDeductBalanceAllowed(u),
-            "balance" to (u.balance ?: 0.0)
+            "canUsePaid" to (totalLeft > 0 || (allowDebit && u.balance > 0) || u.role == "admin")
         )
     }
 
+    /** 该用户当前是否还能调用**指定模型**（免费额度 / 该模型订阅额度 / 套餐额度 / 允许扣余额且有余额） */
+    fun canUsePaidModel(user: User, modelId: String = ""): Boolean {
+        if (user.role == "admin") return true
+        val (freeLimit, freeUsed) = getFreeQuota(user.id)
+        if ((freeLimit - freeUsed) > 0) return true
+        if (getPlanQuotaLeft(user) > 0) return true
+        val subLeft = if (modelId.isBlank()) getTotalAvailableSubQuota(user.id)
+                      else getTotalAvailableSubQuota(user.id, modelId)
+        if (subLeft > 0) return true
+        if (isBalanceDebitAllowed(user.id) && user.balance > 0) return true
+        return false
+    }
+
+    /** ★ v1.296 统一扣费入口：扣费优先级严格为
+     *  ① 免费额度（free 套餐走 users 表；付费套餐走独立记账）
+     *  ② 该模型订阅额度（用户买的额度包，与具体模型绑定）
+     *  ③ 付费套餐额度（users.quota_limit/quota_used，仅 plan!=free）
+     *  ④ 余额（★需用户在个人中心开启「额度用完扣余额」，默认关闭）
+     *  返回实际从余额扣走的金额（0 = 全部由额度抵扣 / 余额开关关闭 / 免费模型 / 管理员）。
+     *  绝不产生负余额：余额不足时整笔跳过。 */
     fun chargeUsage(user: User, providerId: Long, modelId: String, tokens: Long, cost: Double, remark: String): Double {
         // 免费模型（cost<=0，含单价 -1 永久免费）：不扣额度也不扣余额
         if (cost <= 0) return 0.0
+        // ★ v1.296 管理员不参与计费（无需订阅，但保留全站额度管理能力）
+        if (user.role == "admin") return 0.0
         val totalTokens = if (tokens > 0) tokens else 1L
         var remain = if (tokens > 0) tokens else 0L
 
-        // ① 单模型订阅额度（仅付费调用消耗，免费调用不吃用户买的包）
-        // ★ v1.294 容容量：精确 provider 没关系或失败时（如故障转移改了 provider），按「该模型任意 provider」再扣一次，用户买的额度不会因调度到其他服务商就白折产费
+        // ① 免费额度（先吃免费，扣完才动付费）
+        if (remain > 0) {
+            val usedFree = runCatching { consumeFreeQuota(user.id, remain) }.getOrDefault(0L)
+            if (usedFree > 0) remain -= usedFree
+        }
+        // ② 该模型订阅额度（仅付费调用消耗，免费调用不吃用户买的包）
         if (remain > 0) {
             val usedSub = runCatching { consumeModelSubQuota(user.id, providerId, modelId, remain) }.getOrDefault(0L)
             if (usedSub > 0) remain -= usedSub
-            if (remain > 0) {
-                val usedAny = runCatching { consumeModelSubQuota(user.id, 0L, modelId, remain) }.getOrDefault(0L)
-                if (usedAny > 0) remain -= usedAny
-            }
         }
-        // ② 套餐额度
-        if (remain > 0 && user.quotaLimit > 0) {
-            val left = (user.quotaLimit - user.quotaUsed).coerceAtLeast(0L)
+        // ③ 付费套餐额度（重读用户，避免调用方持有陈旧 quotaUsed）
+        if (remain > 0) {
+            val fresh = runCatching { getUserById(user.id) }.getOrNull() ?: user
+            val left = getPlanQuotaLeft(fresh)
             if (left > 0) {
                 val take = minOf(left, remain)
-                runCatching { consumeQuota(user.id, take) }
+                stmt("UPDATE users SET quota_used = quota_used + ? WHERE id=?", take, user.id)
                 remain -= take
             }
         }
-        // ③ 余额（★ v1.295 仅当「额度用完扣余额」开关开时才扣：管理员/代理默认开，普通用户默认关，只扣额度不动余额）
-        if (remain > 0) {
-            val allowBalance = isDeductBalanceAllowed(user)
-            if (allowBalance) {
-                val balCost = if (remain >= totalTokens) cost else cost * remain.toDouble() / totalTokens.toDouble()
-                if (balCost > 0 && deductBalance(user.id, balCost, remark)) return balCost
-            }
+        // ④ 余额（★开关关闭时绝不自动扣款，宁可让调用方提示用户充值/开开关）
+        if (remain > 0 && isBalanceDebitAllowed(user.id)) {
+            val balCost = if (remain >= totalTokens) cost else cost * remain.toDouble() / totalTokens.toDouble()
+            if (balCost > 0 && deductBalance(user.id, balCost, remark)) return balCost
         }
         return 0.0
     }
@@ -1961,53 +2050,13 @@ fun updateUserLogin(id: Long) {
         val expireAt = if (days <= 0) 0L else now + days * 24L * 3600 * 1000
         stmt("INSERT INTO model_subscriptions (user_id,pack_id,pack_name,provider_id,model_id,quota_limit,quota_used,price,started_at,expire_at,enabled) VALUES (?,?,?,?,?,?,?,?,?,?,1)",
             userId, packId, name,
-            // ★ v1.294 修复：rowToPack 返回驼峰 key（providerId/modelId/quotaLimit/price），原读蛇形 provider_id 恒为 null → 实例 provider 恒 0 → 消费时 provider 匹配不上 → 订阅额度永远不扣
             (pack["providerId"] as? Number)?.toLong() ?: 0L,
-            (pack["modelId"] as? String ?: ""),
+            pack["modelId"] as? String ?: "",
             (pack["quotaLimit"] as? Number)?.toLong() ?: 0L,
             0L, price, now, expireAt)
         val subId = lastInsertId()
-        // ★ v1.294 购买联动套餐展示：套餐额度同步到 users.quota_limit，个人页面/首页「套餐」卡片可见；到期时间记到 plan_expire_at。
-        //   （只升不降：用户原套餐额度更大时不覆盖）
-        runCatching {
-            val u = getUserById(userId) ?: return@runCatching
-            val packLimit = (pack["quotaLimit"] as? Number)?.toLong() ?: 0L
-            if (packLimit > u.quotaLimit) {
-                stmt("UPDATE users SET quota_limit=? WHERE id=?", packLimit, userId)
-            }
-            // 套餐到期时间：取最晚的订阅过期时间（存在未到期订阅时）
-            val maxExpire = queryOne("SELECT MAX(expire_at) FROM model_subscriptions WHERE user_id=? AND (expire_at=0 OR expire_at>?) AND enabled=1", userId, System.currentTimeMillis())
-            val expTs = (maxExpire as? Number)?.toLong() ?: 0L
-            val curExpire = u.planExpireAt
-            if (expTs > curExpire) {
-                stmt("UPDATE users SET plan=?, plan_expire_at=? WHERE id=?", "sub", expTs, userId)
-            } else if (curExpire <= 0 && expTs > 0) {
-                stmt("UPDATE users SET plan=?, plan_expire_at=? WHERE id=?", "sub", expTs, userId)
-            }
-        }
         addOpLog(userId, getUserById(userId)?.username ?: "", "购买模型订阅", "$name（¥$price，额度${pack["quotaLimit"]}）", "")
         return subId
-    }
-
-    /** ★ v1.294 订阅额度到期扫描：有过期订阅的用户，plan 降回 free（订阅额度消耗受过期检查实际失效），但不削 quota_limit（免得正在用的包被误截）；返回免数量。启动时/购买时调一次。 */
-    fun sweepExpiredSubs(): Int {
-        val now = System.currentTimeMillis()
-        var n = 0
-        val rows = query("SELECT user_id, MAX(expire_at) AS maxExp FROM model_subscriptions WHERE enabled=1 AND expire_at>0 GROUP BY user_id")
-        for (r in rows) {
-            val uid = (r["user_id"] as? Number)?.toLong() ?: continue
-            val maxExp = (r["maxExp"] as? Number)?.toLong() ?: 0L
-            if (maxExp > now) continue
-            // 全部订阅已过期且 plan 表示订阅版 → 降回 free（quota_limit 保留，产权不丧）
-            runCatching {
-                val u = getUserById(uid) ?: return@runCatching
-                if (u.plan == "sub") {
-                    stmt("UPDATE users SET plan='free', plan_expire_at=0 WHERE id=?", uid)
-                    n++
-                }
-            }
-        }
-        return n
     }
 
     /** 某用户全部订阅（含已用完/过期，供用户中心展示） */
@@ -2082,7 +2131,6 @@ fun updateUserLogin(id: Long) {
             userId, modelId, now
         ).sumOf { r ->
             val rProvider = (r["provider_id"] as? Number)?.toLong() ?: 0L
-            // ★ v1.294 容容量：provider 为空（历史型机实例）= 该模型任意服务商均可消费；只有显式限定了其他 provider 才排除
             if (providerId > 0 && rProvider > 0 && rProvider != providerId) 0L
             else (((r["quota_limit"] as? Number)?.toLong() ?: 0L) - ((r["quota_used"] as? Number)?.toLong() ?: 0L)).coerceAtLeast(0L)
         }
@@ -3056,10 +3104,6 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
-                                Triple("v1.294", "订阅额度核心修复（买完不扣/首页不显示/到期不失效）", "线上实测发现订阅包三个缺陷并修：① purchaseSubPack 生成实例时 key 读错（蛇形/骇峰不一致）→ provider 写 0 额度写 0 → 消费全部跳过订阅额度永远不扣；② 购买后 users 套餐字段不动，首页/个人页面看不到套餐变化——现自动同步 quota_limit/plan/plan_expire_at；③ 新增 sweepExpiredSubs（启动时过期订阅 plan 降回 free）。免费模型不扣任何额度为设计行为。"),
-                                Triple("v1.293", "微信机器人可靠性深度修复（模型健康兑底 + 空回复兑底）", "线上复盘微信「听不懂话/做不成工作」真实根因：链路全部正常（长轮询收消息、沙盒工具真实执行全通），唯一卡点在模型出口——微信 bot 配的具体模型（如 glm-5.3）上游持续 400 Role invalid / 404，全池 40 个候选故障转移后全部打穿，首调流式返回空内容，旧代码静默 return null，用户只看到工具结果没有任何文字答复。修复：① WeixinBotManager 新增 healthyModelFor（请求前查健康缓存，不健康自动切第一个健康候选，qtai-sj 走健康智能路由），v1 循环 5 处模型调用 + v2 引擎同步改用 effModel；② 首调空内容不再静默：返如实文案（工具结果已发/这轮总结失败，可发「继续」补总结）并上报 AgentStats ERROR + weixin_logs定录。"),
-                                Triple("v1.292", "单模型订阅额度 + 计费优先级重构 + MCP 能力实装", "①计费优先级重构——扣费统一入口 Database.chargeUsage：①单模型订阅额度 → ②套餐额度 → ③余额按未抵 token 比例折算，免费调用(cost<=0)零扣减；GatewayProxy.recordUsage 改为委托 chargeUsage，分佣仅在 paidCost>0 时触发；前置检查同步放开（套餐额度有 / 该模型有订阅额度 / 余额足够 三者任一即放行），根治「买了订阅额度却被前置检查挡住」的错扣。②单模型订阅额度——新增 model_sub_packs（货架：名称/服务商/模型/额度/价格/时长/简介/启停/排序）+ model_subscriptions（实例：用户/包/额度上限/已用/有效期/启停）两表；新增 /api/sub-packs（用户看上架、管理员看全部）、/api/admin/sub-pack/save|delete、/api/sub-packs/buy（扣余额购买，管理员可指定目标用户）、/api/me/subscriptions、/api/admin/subscriptions；消费按 expire_at 升序先过期先扣，不足跨包累加；后台新增「模型额度」菜单与自购/管理页。③MCP 能力实装——此前 MCP 只有 mcp_list/mcp_call 两个泛化入口，模型不知道有哪些具体工具，且系统提示词为启动期常量根本注入不进动态清单；现改为 systemPrompt(db) 动态拼装（静态主体+实时能力清单），已启用 MCP 服务器的工具按 <服务器名>__<工具名> 形式注入清单（带 5 分钟进程内缓存 + 失败静默降级），沙盒新增 MCP 动态路由直调（参数自动按 JSON 解析，非 MCP 命名零侵入走原分支）；四渠道（内置聊天/QQ/微信/公众号）与子 Agent 全部改调 systemPrompt(db)，MCP 增删/插件热重载后立即生效。④验证：8/8 冒烟全通过（清单包含 MCP 工具/带来源标记/内置函数不丢/直调真实转发/服务器收到正确工具与参数/非 MCP 名不误伤/内置函数正常）。"),
-                                Triple("v1.291", "微信机器人听不懂话/做不成工作修复", "修复微信渠道「听不懂话、做不成工作」：①上下文与提示词注入对齐 QQ 侧追加式组装，不再 when 短路丢人格；②工具调度与执行结果回填链路补齐，回复收敛。"),
                                 Triple("v1.290", "安全统一防护层 + 真实时终端 + 智能体工作模式进化", "①新增 SecurityGuard.kt 统一安全层（292 行，零DB依赖）：IP 环形60秒滑窗限流（桶上限20000惰性清理）/ 登录防爆破同IP连续5次失败锁15分钟且在校验密码前拦截 / SSRF 校验（协议白名单+拒绝内网回环保留地址+拦十进制IP绕过2130706433+十六进制0x+禁URL内嵌认证+禁.local/.internal/.localhost）/ 入站token常量时间比较。②修复三个新漏洞：V4 /api/channels/{id}/inbound 的 secret 为空时直接放行导致免鉴权烧钱（现加限流60/min/IP+渠道id派生token校验）；V5 /api/skills/import 可SSRF内网（现加validateOutboundUrl+禁跟随重定向防302绕过+响应体2MB上限+20/min/IP限流）；V6 登录爆破只告警不锁定（现自动锁15分钟返回429并提示剩余次数）。③真实时终端：TerminalManager 异步任务改增量缓冲（读线程每读4KB立即写入线程安全缓冲，上限512KB，snapshot/deltaFrom 随时可取当前输出）；新增5接口 run-async启动返回taskId / stream SSE每300ms推增量（心跳防代理30s断连、单连接30分钟硬上限、额外接受?token=解决EventSource无法带Authorization头）/ async-status结构化轮询兜底 / async-list任务清单 / async-stop主动中止（SIGTERM→1.5s后SIGKILL）；后台终端视图新增实时终端面板（命令输入+滚动输出+状态标签+磁盘/内存/容器/负载/进程/测网速快捷按钮，SSE失败自动降级800ms轮询）；异步任务表加容量护栏（>60惰性清理、>200拒绝）并修正cleanupAsync计时口径（原来用startedAt导致长任务刚结束就被清）。④智能体工作模式进化 AgentWorkMode 五层：planFirst先规划（复杂请求产出6步内计划注入上下文）/ reflectEvery每4轮自检（已完成哪几步还差哪几步）/ selfHeal失败自愈（失败回灌结构化信息，同工具签名允许换参重试1次防死循环）/ planNudges未完成追问（looksFinished双判完成词vs待办词，最多追问2次）/ 无进展检测（连续2轮同签名触发换思路）。渠道差异：QQ/微信全开，内置聊天关规划与追问保自愈。"),
                                 Triple("v1.289", "紧急安全修复：关闭开放注册 + 收紧管理接口权限", "①V1 公开注册默认关闭：/api/auth/register 默认拒绝开放注册，仅邀请码或管理员 setConfig allow_public_register=true 可注册，杜绝「注册即得 shell」。②V2 Linux 系统接口收紧为仅管理员：/api/linux/distros|create|exec|sessions|delete 全部加 role==admin 校验，普通用户无法再经 proot 开 shell。③V3 网关配置接口仅管理员：/api/config GET 加 admin 校验，普通用户不再能读到服务商/密钥/余额等全局配置。背景：2026-12-03 检测到攻击 183.226.141.72 批量注册 probe* 账号后经 /api/linux/exec 开 shell。"),
                                 Triple("v1.288", "实测通道回写：checkbox 勾选状态与测速结果对齐", "①根因：模型编辑弹窗中 checkbox 勾选状态依赖 supportsVision/Audio/Video/Tool 四字段渲染，providerToMap 未输出这四个字段导致勾选状态丢失、与实际测速结果不一致。②修复：AdminApi.providerToMap 补 supportsVision/Audio/Video/Tool 四字段供前端渲染；测速逻辑末尾将本次实测通过的通道写回 database.updateModel(model.copy(supportsVision = visionOk, supportsAudio = audioOk, supportsVideo = videoOk, supportsTool = toolOk))，仅当任一字段与实测不一致时才更新。③日志：回写时打印 [SpeedTest] 回写实测通道 便于排查。"),
