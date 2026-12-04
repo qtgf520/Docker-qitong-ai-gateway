@@ -31,6 +31,29 @@ object WeixinBotManager {
     private val lastReplyText = ConcurrentHashMap<String, String>()
     // ★ v74 每用户多轮上下文（微信 openid 隔离，对齐 QQ history）
     private val history = ConcurrentHashMap<String, MutableList<Pair<String, String>>>()
+
+    /** ★ v1.293 微信模型出口双保险：请求前查健康缓存（不健康自动切健康候选，防「上游 400 Role/404」打穿全池）
+     *  返回 (实际模型, 是否发生过切换)；找不到健康候选时原样返回（保持现状故障转移兜底）。 */
+    private fun healthyModelFor(requested: String, d: com.qitong.gateway.db.Database, userId: Long): Pair<String, Boolean> {
+        return try {
+            val all = d.getEnabledModels()
+            if (all.isEmpty()) return requested to false
+            val models = com.qitong.gateway.http.GatewayScheduler.smartSort(all).take(10)
+            val isHealthy = { m: com.qitong.gateway.model.AiModel ->
+                com.qitong.gateway.http.GatewayScheduler.healthCache[com.qitong.gateway.http.GatewayScheduler.routeKey(m.providerId, m.modelId)]?.isHealthy == true
+            }
+            if (requested == "qtai-sj") {
+                // 智能路由：健康优先 + 测速排序取第一个健康
+                val first = models.firstOrNull { isHealthy(it) } ?: return requested to false
+                return (first.modelId) to (first.modelId != requested)
+            }
+            val primary = all.firstOrNull { it.modelId == requested }
+            if (primary != null && isHealthy(primary)) return requested to false
+            // 请求模型不健康/不存在 → 切第一个健康候选
+            val alt = models.firstOrNull { isHealthy(it) && it.modelId != requested } ?: return requested to false
+            return alt.modelId to true
+        } catch (e: Exception) { requested to false }
+    }
     // ★ v75 停止信号：用户发「停止/停一下/中断」→ 打断当前 Agent 思考/执行（大模型自由调度感知停止，对齐 QQ）
     private val stopSignals = ConcurrentHashMap<String, Boolean>()
     private var db: Database? = null
@@ -766,6 +789,11 @@ object WeixinBotManager {
         var loop = 0
         var runToolCount = 0
         var agentEndReason: com.qitong.gateway.agent.AgentEndReason = com.qitong.gateway.agent.AgentEndReason.COMPLETED
+        // ★ v1.293 模型出口双保险：请求前查健康缓存，不健康的 bot.aiModel 自动切健康候选（防全池故障转移打穿）
+        val effModel = healthyModelFor(bot.aiModel, d, userId).first
+        if (effModel != bot.aiModel) {
+            System.err.println("[WeixinBot] ${bot.id} 模型出口切换: ${bot.aiModel} -> $effModel（健康缓存命中）")
+        }
         return try {
             val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", baseSys))
             // ★ v1.167 入口幂等写入（对齐 QQ 侧）：清尾部残留脏 user → 锁内快照历史 → 写入本次 user
@@ -796,7 +824,7 @@ object WeixinBotManager {
             // ★ v1.229 学 AstrBot：微信首调改流式（stream=true），AI 边想边说边推人话过渡语
             //   reasoning_content 仅后台参考不展示；纯闲聊（无行动词）不推任何💭
             val streamResult = com.qitong.gateway.sandbox.StreamChatEngine.chatStream(
-                model = bot.aiModel,
+                model = effModel,
                 messages = msgs,
                 gatewayPort = gatewayPort,
                 onHumanLine = { line ->
@@ -814,8 +842,17 @@ object WeixinBotManager {
                 onCancel = { stopSignals[msg.from] == true }
             )
             if (streamResult.content.isBlank()) {
-                System.err.println("[WeixinBot] ${bot.id} 模型调用失败：流式返回空")
-                return null
+                System.err.println("[WeixinBot] ${bot.id} 模型调用失败：流式返回空（effModel=$effModel）")
+                // ★ v1.293 空回复兜底：不再静默 return null（用户只看到工具结果、拿不到任何文字答复=「做不成工作」体感）
+                //   工具结果已实时推送过，这里给一句真实说明（不撒谎说完成），并如实告知可继续
+                val fallbackNote = "⚠️ 这次我调用了工具（结果已发上面），但文字总结这轮没生成成功（模型暂时不可用）。\n你可以直接看上面的工具结果，或稍后发「继续」我再补一次总结。"
+                com.qitong.gateway.agent.AgentStats.recordEnd(
+                    com.qitong.gateway.agent.AgentChannel.WX,
+                    com.qitong.gateway.agent.AgentEndReason.ERROR, loop, runToolCount,
+                    System.currentTimeMillis() - agentStatStartAt
+                )
+                d.addWeixinLog(bot.id, msg.from, "ai", "模型空回复兜底 effModel=$effModel", 0)
+                return fallbackNote
             }
             var content = streamResult.content.trim()
              // ★ v78 收敛标记：本轮是否真执行过工具（结果已实时推送，最终回复不再复述）
@@ -921,7 +958,7 @@ object WeixinBotManager {
                             val guideMsg = if (realSpoken.length in 2..60 && realSpoken != lastSpokenText && !realSpoken.contains("工具执行结果")) "💭 $realSpoken" else ""
                             if (guideMsg.isNotEmpty()) { lastSpokenText = guideMsg; pSend(guideMsg) }
                             val guideBody = JSONObject()
-                                .put("model", bot.aiModel)
+                                .put("model", effModel)
                                 .put("messages", JSONArray()
                                     .put(JSONObject().put("role", "system").put("content", baseSys))
                                     .put(JSONObject().put("role", "user").put("content", userText))
@@ -1033,7 +1070,7 @@ object WeixinBotManager {
                     val cleanText = cleanFunctionTags(content)
                     // ★ v1.130 结果已实时推送 → 要求模型基于结果继续决策/收尾（不重复已展示）
                     val nextBody = JSONObject()
-                        .put("model", bot.aiModel)
+                        .put("model", effModel)
                         .put("messages", JSONArray()
                             .put(JSONObject().put("role", "system").put("content", baseSys))
                             .put(JSONObject().put("role", "user").put("content", userText))
@@ -1081,7 +1118,7 @@ object WeixinBotManager {
                         val contMsg = if (realSpoken2.length in 2..60 && realSpoken2 != lastSpokenText && !realSpoken2.contains("工具执行结果")) "💭 $realSpoken2" else ""
                         if (contMsg.isNotEmpty()) { lastSpokenText = contMsg; pSend(contMsg) }
                         val guideBody2 = JSONObject()
-                            .put("model", bot.aiModel)
+                            .put("model", effModel)
                             .put("messages", JSONArray()
                                 .put(JSONObject().put("role", "system").put("content", baseSys))
                                 .put(JSONObject().put("role", "user").put("content", userText))
@@ -1182,7 +1219,7 @@ object WeixinBotManager {
                 // 让模型基于结果生成一句简短收尾（不重复数字/结果），失败用兜底文案
                 try {
                     val closeBody = JSONObject()
-                        .put("model", bot.aiModel)
+                        .put("model", effModel)
                         .put("messages", JSONArray()
                             .put(JSONObject().put("role", "system").put("content", baseSys))
                             .put(JSONObject().put("role", "user").put("content", userText))
@@ -1294,6 +1331,7 @@ object WeixinBotManager {
         // 对话上下文（与 v1 一致的入口幂等写入 + 预算压缩）
         val histKey = if (bot.id > 0) "${bot.id}:${msg.from}" else msg.from
         val hist = history.getOrPut(histKey) { mutableListOf() }
+        val effModelV2 = healthyModelFor(bot.aiModel, d, userId).first
         synchronized(hist) {
             while (hist.isNotEmpty() && hist.last().first == "user") hist.removeAt(hist.size - 1)
             runCatching {
@@ -1328,7 +1366,7 @@ object WeixinBotManager {
                 }
                 runCatching {
                     val sr = com.qitong.gateway.sandbox.StreamChatEngine.chatStream(
-                        model = bot.aiModel,
+                        model = effModelV2,
                         messages = msgs,
                         gatewayPort = gatewayPort,
                         onHumanLine = { line ->
