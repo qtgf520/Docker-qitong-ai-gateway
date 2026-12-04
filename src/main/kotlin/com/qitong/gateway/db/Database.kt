@@ -1704,6 +1704,46 @@ fun updateUserLogin(id: Long) {
      *  ③ 余额（balance，按未抵扣 token 比例折算金额）
      *  返回实际从余额扣走的金额（0 = 全部由额度抵扣 或 免费模型）。
      *  绝不产生负余额：余额不足时只扣得起多少算多少（整笔跳过，保持原语义）。 */
+    /** ★ v1.295 「额度用完扣余额」开关：管理员/代理默认开；普通用户看自己的 quota_deduct_balance 配置（默认关，只扣额度不动余额） */
+    fun isDeductBalanceAllowed(user: User): Boolean =
+        (user.role == "admin" || user.role == "agent") ||
+            getUserConfig(user.id, "quota_deduct_balance", "false") == "true"
+
+    /** ★ v1.295 用户总额度视图（个人中心/后台用户卡片）：套餐剩余 + 各模型订阅剩余 + 余额 */
+    fun getUserQuotaView(userId: Long): Map<String, Any?> {
+        val u = getUserById(userId) ?: return emptyMap()
+        val now = System.currentTimeMillis()
+        val subRows = query(
+            "SELECT * FROM model_subscriptions WHERE user_id=? AND enabled=1 AND quota_used<quota_limit AND (expire_at=0 OR expire_at>?)",
+            userId, now
+        )
+        val subs = subRows.map { r ->
+            mapOf(
+                "id" to ((r["id"] as? Number)?.toLong() ?: 0L),
+                "modelId" to (r["model_id"] as? String ?: ""),
+                "quotaLimit" to ((r["quota_limit"] as? Number)?.toLong() ?: 0L),
+                "quotaUsed" to ((r["quota_used"] as? Number)?.toLong() ?: 0L),
+                "quotaLeft" to (((r["quota_limit"] as? Number)?.toLong() ?: 0L) - ((r["quota_used"] as? Number)?.toLong() ?: 0L)).coerceAtLeast(0L),
+                "expireAt" to ((r["expire_at"] as? Number)?.toLong() ?: 0L)
+            )
+        }
+        val subLeftTotal = subs.sumOf { it["quotaLeft"] as Long }
+        val planLeft = (u.quotaLimit - u.quotaUsed).coerceAtLeast(0L)
+        return mapOf(
+            "userId" to u.id,
+            "plan" to u.plan,
+            "planExpireAt" to u.planExpireAt,
+            "planLimit" to u.quotaLimit,
+            "planUsed" to u.quotaUsed,
+            "planLeft" to planLeft,
+            "subs" to subs,
+            "subLeftTotal" to subLeftTotal,
+            "totalLeft" to planLeft + subLeftTotal,
+            "deductBalanceAllowed" to isDeductBalanceAllowed(u),
+            "balance" to (u.balance ?: 0.0)
+        )
+    }
+
     fun chargeUsage(user: User, providerId: Long, modelId: String, tokens: Long, cost: Double, remark: String): Double {
         // 免费模型（cost<=0，含单价 -1 永久免费）：不扣额度也不扣余额
         if (cost <= 0) return 0.0
@@ -1729,10 +1769,13 @@ fun updateUserLogin(id: Long) {
                 remain -= take
             }
         }
-        // ③ 余额（按未抵扣比例折算金额）
+        // ③ 余额（★ v1.295 仅当「额度用完扣余额」开关开时才扣：管理员/代理默认开，普通用户默认关，只扣额度不动余额）
         if (remain > 0) {
-            val balCost = if (remain >= totalTokens) cost else cost * remain.toDouble() / totalTokens.toDouble()
-            if (balCost > 0 && deductBalance(user.id, balCost, remark)) return balCost
+            val allowBalance = isDeductBalanceAllowed(user)
+            if (allowBalance) {
+                val balCost = if (remain >= totalTokens) cost else cost * remain.toDouble() / totalTokens.toDouble()
+                if (balCost > 0 && deductBalance(user.id, balCost, remark)) return balCost
+            }
         }
         return 0.0
     }
