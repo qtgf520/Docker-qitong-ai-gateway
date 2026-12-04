@@ -153,9 +153,11 @@ api('/api/status').then(function(r){
    var balEl = $('view-dashboard') ? document.querySelector('#view-dashboard .bal-card') : null;
    if(balEl){
     balEl.innerHTML = '<div class="stat"><div class="num" style="color:var(--green)">¥'+(bal.balance||0).toFixed(2)+'</div><div class="lbl">我的余额</div></div>' +
-     (bal.quotaLimit>0 ? '<div class="stat"><div class="num">'+fmtNum(bal.quotaUsed||0)+' / '+fmtNum(bal.quotaLimit)+'</div><div class="lbl">额度(token)</div></div>' : '') +
+     (bal.quotaLimit>0 ? '<div class="stat"><div class="num">'+fmtNum(bal.quotaUsed||0)+' / '+fmtNum(bal.quotaLimit)+'</div><div class="lbl">套餐额度(token)</div></div>' : '') +
      '<div class="stat"><div class="num">'+(bal.totalRecharge||0).toFixed(2)+'</div><div class="lbl">累计充值</div></div>';
    }
+   // ★ v1.297 首页额度总览（免费/额度包/套餐合计 + 余额扣费开关状态，与个人中心同口径）
+   renderDashQuota();
   });
   // 模型排行榜（三指标 + 全部已启用模型 + 点灯=强制切换）
   var rankRows = '';
@@ -294,6 +296,7 @@ api('/api/status').then(function(r){
     '<div class="card"><h3>⚡ 系统动态</h3><div id="sysFeed" style="max-height:200px;overflow-y:auto;font-size:12.5px;color:var(--muted)">加载中…</div></div>',
     '</div>',
     '<div class="card bal-card"><div class="grid grid-3" style="margin:0"><div class="stat"><div class="num" style="color:var(--green)">¥' + ((st.balance||0)).toFixed(2) + '</div><div class="lbl">我的余额</div></div><div class="stat"><div class="num" style="font-size:18px">' + esc(st.role||'') + '</div><div class="lbl">当前身份</div></div></div></div>',
+    '<div id="dashQuotaCard"></div>',
     poolHtml,
     '<div class="card"><h3>模型排行榜 <span style="font-size:12px;color:var(--muted)">（点击 灯加入/移出强制故障池，多选支持自动故障转移）</span></h3><div class="table-wrap"><table><thead><tr><th>池</th><th>#</th><th>模型ID</th><th>服务商</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>状态</th><th title="📝文本 🖼图片 🎤语音 🎬视频 · 绿色=真实测通">实测通道</th><th>强制池</th></tr></thead><tbody>' +
      (rankRows || '<tr><td colspan="10" style="text-align:center;color:var(--muted)">暂无启用模型，请先在服务商页添加并同步</td></tr>') +

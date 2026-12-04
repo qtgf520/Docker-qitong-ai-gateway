@@ -1309,7 +1309,10 @@ api('/api/me/language').then(function(lr){
  if(lr && lr.code === 0 && lr.data && lr.data.language){
   curLang = lr.data.language;
   localStorage.setItem('qt_lang', curLang);
-  
+  applyLang();
+ }
+});
+
 // ===== v1.146 套餐管理页（管理员） =====
 loaders.plans = function(){
  var box = $('view-plans'); if(!box) return;
@@ -1396,7 +1399,35 @@ window.toggleDebit = function(){
   else { toast((r&&r.msg)||'设置失败', false); el.checked = !allow; }
  });
 };
-// ===== v1.292 模型额度（单模型订阅额度包） =====
+// ===== v1.297 首页额度总览（重要内容上首页，与个人中心同口径）=====
+window.renderDashQuota = function(){
+ var host = document.getElementById('dashQuotaCard');
+ if(!host){
+  // 容器缺失时自动插到余额卡之后（兼容旧版页面结构）
+  var bal = document.querySelector('#view-dashboard .bal-card');
+  if(!bal) return;
+  host = document.createElement('div');
+  host.className = 'dash-quota-card';
+  host.id = 'dashQuotaCard';
+  bal.parentNode.insertBefore(host, bal.nextSibling);
+ }
+ api('/api/me/quota').then(function(r){
+  if(!r || r.code !== 0 || !r.data){ host.innerHTML = '<div class="card"><h3>我的额度</h3><div style="color:var(--muted);font-size:12px">额度信息加载失败</div></div>'; return; }
+  var q = r.data;
+  var items = [];
+  items.push('<div class="stat"><div class="num" style="color:var(--cyan)">'+fmtNum(q.freeQuotaLeft||0)+'</div><div class="lbl">免费额度(token)</div></div>');
+  if((q.planQuotaLimit||0)>0) items.push('<div class="stat"><div class="num" style="color:var(--green)">'+fmtNum(q.planQuotaLeft||0)+'</div><div class="lbl">套餐额度(token)</div></div>');
+  items.push('<div class="stat"><div class="num" style="color:var(--amber,#f59e0b)">'+fmtNum(q.subQuotaLeft||0)+'</div><div class="lbl">额度包(token)</div></div>');
+  items.push('<div class="stat"><div class="num" style="color:var(--cyan);font-size:22px">'+fmtNum(q.totalQuotaLeft||0)+'</div><div class="lbl">合计可用额度</div></div>');
+  host.innerHTML = '<div class="card"><h3>我的额度 <span style="font-size:11px;color:var(--muted)">扣费顺序：免费 → 额度包 → 套餐 → 余额</span></h3>' +
+   '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+    items.join('') +
+    '<div style="margin-left:auto;font-size:12px;color:var(--muted);text-align:right">余额 ¥'+(q.balance||0).toFixed(2) +
+     (q.allowDebitBalance ? '<br><span style="color:var(--green)">扣余额已开启</span>' : '<br><span style="color:var(--muted)">扣余额关闭（额度用尽即停）</span>') +
+    '</div></div></div>';
+ });
+};
+ // ===== v1.292 模型额度（单模型订阅额度包） =====
 loaders.subs = function(){
  var box = $('view-subs'); if(!box) return;
  box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:40px">加载中...</div>';
@@ -1528,10 +1559,7 @@ loaders.cards = function(){
  });
 };
 
-// ===== v1.146 套餐管理页（管理员） =====
-applyLang();
- }
-});
+// ===== 启动 =====
 api('/api/auth/me').then(function(r){
  if(r.code === 0){
   var me = r.data;
