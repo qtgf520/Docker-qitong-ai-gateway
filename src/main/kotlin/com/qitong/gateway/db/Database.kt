@@ -1760,10 +1760,16 @@ fun updateUserLogin(id: Long) {
         return take
     }
 
-    /** 付费套餐额度剩余（free 套餐的额度已算作免费额度，此处返回 0，避免重复计算） */
+    /** 付费套餐额度剩余（free 套餐的额度已算作免费额度，此处返回 0，避免重复计算）
+     *  ★ v1.296 只认 plan_defs 中真实存在的付费套餐 code；'sub' 等临时标识不计套餐额度
+     *    （订阅包额度已在 model_subscriptions 单独核算，重复计算等于白送额度） */
     fun getPlanQuotaLeft(user: User): Long {
-        if (user.plan.isBlank() || user.plan == "free") return 0
+        val code = user.plan
+        if (code.isBlank() || code == "free") return 0
         if (user.quotaLimit <= 0) return 0
+        // 必须是后台真实配置过的套餐，否则视为脏标识不作数
+        val def = runCatching { getPlanDef(code) }.getOrNull() ?: return 0
+        if (def.isEmpty()) return 0
         return (user.quotaLimit - user.quotaUsed).coerceAtLeast(0L)
     }
 
@@ -1793,6 +1799,8 @@ fun updateUserLogin(id: Long) {
         val (freeLimit, freeUsed) = getFreeQuota(userId)
         val freeLeft = (freeLimit - freeUsed).coerceAtLeast(0L)
         val planLeft = getPlanQuotaLeft(u)
+        // ★ v1.296 套餐额度展示与实扣口径一致：脏标识（如 'sub'）无真实套餐额度，展示 0
+        val planIsReal = planLeft > 0
         val subLeft = runCatching { getTotalAvailableSubQuota(userId) }.getOrDefault(0L)
         val allowDebit = isBalanceDebitAllowed(userId)
         val totalLeft = freeLeft + planLeft + subLeft
@@ -1800,8 +1808,8 @@ fun updateUserLogin(id: Long) {
             "freeQuotaLimit" to freeLimit,
             "freeQuotaUsed" to freeUsed,
             "freeQuotaLeft" to freeLeft,
-            "planQuotaLimit" to u.quotaLimit,
-            "planQuotaUsed" to u.quotaUsed,
+            "planQuotaLimit" to (if (planIsReal) u.quotaLimit else 0L),
+            "planQuotaUsed" to (if (planIsReal) u.quotaUsed else 0L),
             "planQuotaLeft" to planLeft,
             "subQuotaLeft" to subLeft,
             "totalQuotaLeft" to totalLeft,
