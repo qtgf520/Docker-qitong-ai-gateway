@@ -596,3 +596,78 @@ NO_CALL_FALLBACK / EMPTY_REPLY / ERROR
 - **卡密兑换模型额度卡**：写 `model_subscriptions`，`pack_name="卡密开通·<modelId>"`，**不动余额**。
 - **`getPlanDefs` 实时统计**：`userCount` 按 `users.plan = code` 数，结果降序。
 - **生成参数只注入含 `messages` 的请求**，`max_tokens` 受 `max_context_len` 收缩，避免影响 embedding/图片等接口。
+
+---
+
+## 19. v1.301 变更记录（2026-12-05）：QQ/微信机器人 Agent V2 落地
+
+### 19.1 目录结构（新增包 `com.qitong.gateway.agent.v2`）
+
+```
+agent/v2/
+  pipeline/       UnifiedBotEvent(Seg/Perm) · Stage/PipelineContext · PipelineScheduler · stages/BuiltinStages
+  adapter/        Platform · PlatformCapability · PlatformAdapter(SPI) · BotAdapters(QQOfficial/WeChatIlink)
+  runtime/        Plan/AgentTrace · AgentLoop · AgentLlm(QtaiPlanner) · SubAgentRunner · InterruptController
+  tool/           annotations(Risk/Param) · ToolRegistry · ToolExecutor · tools/GatewayService · tools/GatewayTools
+  sandbox/        SandboxJob · SandboxPool(三档后端)
+  memory/         UserProfile · SessionSummarizer · FactExtractor · RecallPolicy
+  scheduler/      OutboundSessionLedger · CronDispatcher
+  skill/          SkillLoader
+  db/             AgentV2Store
+  AgentV2Runtime.kt   单例装配 + shouldTakeOver/takeOverAsync/testRun
+```
+
+### 19.2 接管开关（默认关闭，零影响）
+
+| 配置键 | 含义 |
+|---|---|
+| `agent.v2.enabled` | `1` 开启接管；关闭时 `shouldTakeOver` 恒 false |
+| `agent.v2.shadow` | `1` 影子模式：跑一遍但不接管回复 |
+| `agent.v2.persona` | 人格提示词（拼进系统提示） |
+| `agent.v2.groups` | 群白名单，逗号分隔；空=群聊必须 @ |
+
+### 19.3 必须守住的五条红线（改这块前先读）
+
+1. 不动 `/v1/*` 转发、故障转移、测速、计费 —— 全在 Agent V2 之外。
+2. 沙盒护栏不许降级：DOCKER 档的 `--network none / 512m / 1cpu / pids 64 / read-only / tmpfs` 一个都不能删；PROOT 档的独立临时目录 + 清空环境变量 + ulimit 不许省；两档都不可用时必须显式 `NONE` 拒绝，**绝不许偷偷退化成宿主 `Runtime.exec`**。
+3. 高危工具必须走 `ToolExecutor` 二次确认 + 审计落库；`Risk.CRITICAL` 仅 `Perm.OWNER`。
+4. `host.terminal` 是 `Perm.OWNER` + `Risk.CRITICAL` + 只读白名单三重限制。
+5. Pipeline 全程 `suspend`，禁止 `runBlocking`（会卡死事件循环）。
+
+### 19.4 本版踩坑（写给未来的自己）
+
+**踩坑 58：AdminJs 行级插入必须校验上下文行尾 `+` / `;`**
+往 `AdminJs*.kt` 的三引号字符串里按行号插卡片时，插在 `'...' ;` 之后会造成语句断链（`SyntaxError: Invalid or unexpected token` 或静默白屏）。正确姿势：按行号定位 → 整行替换 → 把上一行行尾 `;` 改回 `+` → 新卡片末行写 `;`。改完必须跑 `node --check` 全量校验（本轮 468544 字符通过）。
+
+**踩坑 59：容器内无 docker 时，沙盒必须显式降级而非退化**
+线上容器实测：`which docker` 为空、`/var/run/docker.sock` 不存在、`unshare -n` 报 `Operation not permitted`。此时挂 `docker.sock` 进来等于把宿主 root 交给模型生成的代码，隔离性归零。正确做法是三档自适应 + `NONE` 档明确拒绝并告知原因。
+
+**踩坑 60：宝塔式「巡检脚本」误报渲染失败**
+排查「卡片没渲染」必须先取 `document.getElementById(...).innerHTML.length`，不能只信 browser snapshot 文本（快照可能是旧页面实例，显示「加载中...」但 DOM 早已 5 万字符）。
+
+**踩坑 61：Kotlin 反射调工具方法必须按 KParameter 传参**
+`fn.callSuspend(*map.values.toTypedArray())` 在「有可选参数未提供」时会位置错位，报 `Callable expects 5 arguments, but 4 were provided`。必须用 `fn.callSuspendBy(map)` / `fn.callBy(map)`（`kotlin.reflect.full` 的 KCallable 扩展，必须用接收者语法，写成包级函数调用会 Unresolved reference）。
+
+**踩坑 62：可空参数 ≠ 必填参数**
+`@Param(...) timeoutMs: String?` 没有默认值时，Kotlin 的 `KParameter.isOptional == false`，但它其实可以传 null。判定顺序必须是：有值 → `isOptional`（用默认值）→ `isMarkedNullable`（传 null）→ 才是真必填报错。否则模型首轮就被「缺少必填参数」打回，白烧一轮 token。
+
+**踩坑 63：高危确认重入必须续跑同一 trace，且显式告知模型「已确认」**
+重入时若新建 trace/history，模型看不到「我上一轮调过什么、被拦过什么」，会重新问用户一遍；同时必须在 history 里注入「用户已确认，请立即执行，不要再询问」，否则模型只读到「⚠️ 请回复确认」就继续问。另外「同一工具只放行一次」会造成参数修正后被二次拦截死循环 —— 应在本轮内对该工具持续放行（仅限该工具名）。
+
+**踩坑 64：proot 的 `-b host:/work` 与 node 模块解析冲突**
+proot 默认 rootfs 为 `/` 时宿主绝对路径本就直接可见；此时再 `-b host:/work` 并 `-w /work`，node v12 的 module loader 会用 realpath 解析到 `/work/main.js` 而实际文件在宿主路径 → `MODULE_NOT_FOUND`。正确做法：直接用宿主绝对路径做 cwd，不做多余绑定。另：不同版本 proot 支持的选项不同（线上 5.1.0 不认识 `--kill-on-exit`），必须运行时探测 `proot --help` 再拼参数。
+
+**踩坑 65：镜像里没有解释器，沙盒就是摆设**
+原 Dockerfile 只装 `curl proot tar xz-utils`，容器内**没有 python3 / node**，`sandbox.exec` 必然全失败。已补装 `python3 nodejs` + `ln -sf /usr/bin/python3 /usr/local/bin/python`。改 Dockerfile 后必须重建镜像或 `docker exec` 内补装，否则只换 jar 无效。
+
+### 19.5 验收记录（2026-12-05 实测）
+
+| 验收项 | 结果 |
+|---|---|
+| ①「把延迟最高的模型停用并告诉我原因」 | ✅ 4 步：listModels(648 个) → overview → listModels(search=Gemma-4-31B-IT) → disableModel → 回摘要含 TTFT≈20.2s / TPS≈2.6 依据 |
+| ②「跑个 python 算 1~100 和」 | ✅ 沙盒 proot 实跑 exit=0 输出 5050；node 同样 exit=0；宿主无残留文件 |
+| ③「停」 | ✅ 中断词精准识别；「停一下看看这个报错」不误判（继续正常处理） |
+| ④ 高危确认闸门 | ✅ sandbox.exec(HIGH) 首次必拦，确认后放行并真实执行 |
+| ⑤ 权限隔离 | ✅ 非 OWNER 的 schema 不含 `gateway.admin.*` / `host.terminal` |
+
+> 验收用的 `autoConfirm` 只存在于 `POST /api/agent-v2/test-run`（后台试跑），线上真实会话永远走「确认」二字经 `PipelineScheduler.pendingConfirm` 重入。

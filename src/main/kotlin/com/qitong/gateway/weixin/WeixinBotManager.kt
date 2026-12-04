@@ -266,6 +266,11 @@ object WeixinBotManager {
     // ============ 消息分发 ============
 
     private fun handleMessage(bot: WeixinBot, msg: WeixinMessage) {
+        // ★ v1.300 Agent V2 接管钩子（微信 ilink）：开启后由 Agent V2 流水线处理
+        if (com.qitong.gateway.agent.v2.AgentV2Runtime.shouldTakeOver("ilink", msg)) {
+            com.qitong.gateway.agent.v2.AgentV2Runtime.takeOverAsync("ilink", msg)
+            return
+        }
         val d = db ?: return
         val t = msg.content.trim()
         if (t.isBlank()) return

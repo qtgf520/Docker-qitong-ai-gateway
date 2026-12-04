@@ -209,6 +209,25 @@ fun main(args: Array<String>) {
         }
     }
 
+    // v1.300 Agent V2（机器人 Agent 化）：装配运行时（默认不接管，agent.v2.enabled=1 才接管）
+    runCatching {
+        com.qitong.gateway.agent.v2.AgentV2Runtime.install(
+            database = database,
+            qqSender = object : com.qitong.gateway.agent.v2.adapter.QQOfficialAdapter.QQSender {
+                override fun sendToGroup(groupOpenid: String, text: String, msgId: String?): Boolean =
+                    com.qitong.gateway.qq.QqBotManager.sendActiveGreetToGroup(groupOpenid, text)
+                override fun sendToUser(userOpenid: String, text: String): Boolean =
+                    com.qitong.gateway.qq.QqBotManager.sendToUserC2C(userOpenid, text)
+                override fun recallGroup(groupOpenid: String, messageId: String): Boolean = false
+            },
+            wxSender = object : com.qitong.gateway.agent.v2.adapter.WeChatIlinkAdapter.WxSender {
+                override fun sendToUser(wxid: String, text: String): Boolean =
+                    com.qitong.gateway.weixin.WeixinBotManager.sendActiveGreet(wxid, text)
+            },
+            gatewayPort = gatewayPort,
+        )
+    }.onFailure { e -> System.err.println("[Gateway] Agent V2 装配失败: ${e.message}") }
+
     // QQ 开放平台机器人：启动所有已启用的 Bot 长连接
     com.qitong.gateway.qq.QqBotManager.startAll(scope, database, gatewayPort)
 
@@ -4606,6 +4625,144 @@ fun Application.moduleWeb(database: Database) {
             }
             SmartDispatcher.invalidate(if (global) 0L else user.id)
             AdminApi.ok(call, null, "调度大脑配置已保存")
+        }
+
+        // ===== ★ v1.300 Agent V2 管理接口（机器人 Agent 化） =====
+        // 状态总览：装配情况 / 接管开关 / 影子模式 / 沙盒后端 / 工具数
+        get("/api/agent-v2/status") {
+            val user = call.requireAuth(database) ?: return@get
+            val isAdm = user.role == "admin"
+            val r = com.qitong.gateway.agent.v2.AgentV2Runtime
+            if (!isAdm) {
+                AdminApi.ok(call, mapOf(
+                    "installed" to r.isInstalled(),
+                    "enabled" to (r.isEnabled(database) && r.isInstalled()),
+                    "shadow" to r.isShadow(database),
+                    "sandbox" to r.sandboxBackendName(),
+                ), "ok")
+                return@get
+            }
+            AdminApi.ok(call, mapOf(
+                "installed" to r.isInstalled(),
+                "enabled" to r.isEnabled(database),
+                "shadow" to r.isShadow(database),
+                "sandbox" to r.sandboxBackendName(),
+                "toolCount" to r.toolCatalog().size,
+                "skillCount" to r.skillCatalog().size,
+                "pendingReminders" to r.pendingReminders().size,
+            ), "ok")
+        }
+        // 开关与影子模式（管理员）
+        post("/api/agent-v2/status") {
+            val user = call.requireAuth(database) ?: return@post
+            if (user.role != "admin") { AdminApi.fail(call, "仅管理员可操作 Agent V2", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val r = com.qitong.gateway.agent.v2.AgentV2Runtime
+            body["enabled"]?.let { database.setConfig("agent.v2.enabled", it.jsonPrimitive.content) }
+            body["shadow"]?.let { database.setConfig("agent.v2.shadow", it.jsonPrimitive.content) }
+            body["persona"]?.let { database.setConfig("agent.v2.persona", it.jsonPrimitive.content) }
+            body["groups"]?.let { database.setConfig("agent.v2.groups", it.jsonPrimitive.content) }
+            AdminApi.ok(call, mapOf(
+                "enabled" to r.isEnabled(database),
+                "shadow" to r.isShadow(database),
+            ), "Agent V2 配置已保存")
+        }
+        // 轨迹回放
+        get("/api/agent-v2/traces") {
+            val user = call.requireAuth(database) ?: return@get
+            if (user.role != "admin") { AdminApi.fail(call, "仅管理员可查看轨迹", 403); return@get }
+            val limit = call.parameters["limit"]?.toIntOrNull() ?: 50
+            val r = com.qitong.gateway.agent.v2.AgentV2Runtime
+            val list = r.recentTraces(limit).map { row ->
+                mapOf(
+                    "traceId" to (row["trace_id"] as? String),
+                    "sessionKey" to (row["session_key"] as? String),
+                    "userId" to (row["user_id"] as? String),
+                    "status" to (row["status"] as? String),
+                    "steps" to ((row["steps"] as? Number)?.toInt() ?: 0),
+                    "tokens" to ((row["total_tokens"] as? Number)?.toLong() ?: 0),
+                    "cost" to ((row["cost"] as? Number)?.toDouble() ?: 0.0),
+                    "startedAt" to ((row["started_at"] as? Number)?.toLong() ?: 0),
+                    "endedAt" to ((row["ended_at"] as? Number)?.toLong()),
+                )
+            }
+            AdminApi.ok(call, list, "ok")
+        }
+        // 某条 trace 的步骤明细
+        get("/api/agent-v2/trace/{id}/steps") {
+            val user = call.requireAuth(database) ?: return@get
+            if (user.role != "admin") { AdminApi.fail(call, "仅管理员可查看轨迹", 403); return@get }
+            val id = call.parameters["id"] ?: ""
+            val r = com.qitong.gateway.agent.v2.AgentV2Runtime
+            val steps = r.traceSteps(id).map { row ->
+                mapOf(
+                    "role" to (row["role"] as? String),
+                    "content" to (row["content"] as? String),
+                    "ts" to ((row["ts"] as? Number)?.toLong()),
+                )
+            }
+            AdminApi.ok(call, steps, "ok")
+        }
+        // 沙盒执行记录
+        get("/api/agent-v2/sandbox-jobs") {
+            val user = call.requireAuth(database) ?: return@get
+            if (user.role != "admin") { AdminApi.fail(call, "仅管理员可查看沙盒记录", 403); return@get }
+            val limit = call.parameters["limit"]?.toIntOrNull() ?: 50
+            val r = com.qitong.gateway.agent.v2.AgentV2Runtime
+            val jobs = r.recentSandboxJobs(limit).map { row ->
+                mapOf(
+                    "jobId" to (row["job_id"] as? String),
+                    "lang" to (row["lang"] as? String),
+                    "backend" to (row["backend"] as? String),
+                    "exitCode" to ((row["exit_code"] as? Number)?.toInt()),
+                    "durationMs" to ((row["duration_ms"] as? Number)?.toLong()),
+                    "stdout" to ((row["stdout"] as? String)?.take(2000)),
+                    "stderr" to ((row["stderr"] as? String)?.take(1000)),
+                    "ts" to ((row["ts"] as? Number)?.toLong()),
+                )
+            }
+            AdminApi.ok(call, jobs, "ok")
+        }
+        // 工具清单（权限面板数据源）
+        get("/api/agent-v2/tools") {
+            val user = call.requireAuth(database) ?: return@get
+            val r = com.qitong.gateway.agent.v2.AgentV2Runtime
+            AdminApi.ok(call, r.toolCatalog(), "ok")
+        }
+        // 验收试跑：完整走一遍 Agent 循环（不外发消息，直接回 trace）
+        post("/api/agent-v2/test-run") {
+            val user = call.requireAuth(database) ?: return@post
+            val body = call.receive<JsonObject>()
+            val text = body["text"]?.jsonPrimitive?.content ?: ""
+            if (text.isBlank()) { AdminApi.fail(call, "text 不能为空", 400); return@post }
+            val permName = when (body["perm"]?.jsonPrimitive?.content?.lowercase()) {
+                "member" -> if (user.role == "admin") "MEMBER" else "MEMBER"
+                "admin" -> if (user.role == "admin") "ADMIN" else "MEMBER"
+                else -> if (user.role == "admin") "OWNER" else "MEMBER"
+            }
+            val sk = body["sessionKey"]?.jsonPrimitive?.content?.ifBlank { null }
+            // 验收试跑可自动确认高危操作（仅后台试跑，不影响线上会话的确认闸门）
+            val autoConfirm = body["autoConfirm"]?.jsonPrimitive?.content?.equals("true", true) ?: false
+            val maxAutoConfirm = body["maxAutoConfirm"]?.jsonPrimitive?.content?.toIntOrNull() ?: 2
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.qitong.gateway.agent.v2.AgentV2Runtime.testRun(
+                    text, permName, sk,
+                    autoConfirm = autoConfirm,
+                    maxAutoConfirm = maxAutoConfirm.coerceIn(0, 5),
+                )
+            }
+            if (result.containsKey("error")) {
+                AdminApi.fail(call, result["error"] as String, 500)
+            } else {
+                AdminApi.ok(call, result, "试跑完成")
+            }
+        }
+
+        // 技能清单
+        get("/api/agent-v2/skills") {
+            val user = call.requireAuth(database) ?: return@get
+            val r = com.qitong.gateway.agent.v2.AgentV2Runtime
+            AdminApi.ok(call, r.skillCatalog(), "ok")
         }
         // ===== 记忆配置（对齐原APP MemoryConfig：模型独立记忆开关） =====
         get("/api/memory/config") {

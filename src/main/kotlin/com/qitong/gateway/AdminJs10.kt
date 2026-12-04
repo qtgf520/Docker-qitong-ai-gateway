@@ -655,6 +655,180 @@ window.kbTestSearch = function(id){
   }).join('');
  });
 };
+// ===== ★ v1.300 Agent 引擎（机器人 Agent 化控制台） =====
+loaders.agentv2 = function(){
+ var box = $('view-agentv2');
+ if(!box) return;
+ box.innerHTML = '<div class="card"><h3>🧠 Agent 引擎 <span style="font-size:12px;color:var(--muted)">机器人 Agent 化：流水线 / 工具 / 沙盒 / 记忆 / 主动化 · 全程可审计</span></h3>' +
+  '<div id="av2Status" style="margin:10px 0;font-size:13px;color:var(--muted)">加载中…</div>' +
+  '<div class="action-bar" style="flex-wrap:wrap;gap:8px">' +
+  '  <button class="btn-ghost" onclick="loaders.agentv2()">🔄 刷新</button>' +
+  '  <button class="btn-ghost" onclick="av2Toggle()">⚡ 切换接管开关</button>' +
+  '  <button class="btn-ghost" onclick="av2ToggleShadow()">👻 切换影子模式</button>' +
+  '  <button class="btn-ghost" onclick="av2EditPersona()">🎭 编辑人设</button>' +
+  '</div></div>' +
+  '<div class="card"><h3>📋 运行轨迹（最近 50 条）</h3><div id="av2Traces"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
+  '<div class="card"><h3>🧪 沙盒执行记录</h3><div id="av2Sandbox"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
+  '<div class="card"><h3>🔧 已注册工具</h3><div id="av2Tools"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
+  '<div class="card"><h3>🧩 已加载技能</h3><div id="av2Skills"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
+  '<div class="card"><h3>🔬 验收试跑 <span style="font-size:12px;color:var(--muted)">完整走一遍 Agent 循环，不外发消息</span></h3>' +
+  '<div style="font-size:12px;color:var(--muted);margin:6px 0">输入一句话 + 选权限，走完整流水线，结果直接回这里，不推给 QQ/微信。</div>' +
+  '<div style="display:flex;gap:8px;margin:8px 0;flex-wrap:wrap"><input id="av2TestText" placeholder="例：把延迟最高的模型停用并告诉我原因" style="flex:1;min-width:260px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset)" />' +
+  '<select id="av2TestPerm" style="padding:6px;border:1px solid var(--border);border-radius:6px;background:var(--inset)"><option value="OWNER">OWNER</option><option value="ADMIN">ADMIN</option><option value="MEMBER">MEMBER</option></select>' +
+  '<button class="btn-ghost" onclick="av2TestRun()">🚀 试跑</button></div>' +
+  '<div id="av2TestResult" style="font-size:12px;color:var(--muted)">未执行</div></div>' ;
+ av2LoadStatus(); av2LoadTraces(); av2LoadSandbox(); av2LoadTools(); av2LoadSkills();
+};
+window.av2TestRun = function(){
+ var t = $('av2TestText'); var p = $('av2TestPerm'); var out = $('av2TestResult');
+ if(!t || !t.value.trim()){ toast('请输入要试跑的话', false); return; }
+ out.innerHTML = '⏳ 试跑中（可能 10-60 秒）…';
+ api('/api/agent-v2/test-run', {method:'POST', body:JSON.stringify({text:t.value.trim(), perm: p ? p.value : 'OWNER'})}).then(function(r){
+  if(r.code !== 0){ out.innerHTML = '<span style="color:var(--red)">'+esc(r.msg||'试跑失败')+'</span>'; return; }
+  var d = r.data || {};
+  var steps = (d.steps||[]).map(function(s,i){
+   var okc = s.ok ? 'var(--green,#22c55e)' : 'var(--red)';
+   return '<div style="border-left:3px solid '+okc+';padding:5px 8px;margin:4px 0;background:var(--inset);border-radius:4px">'+
+    '<div style="font-size:11px;color:'+okc+';font-weight:600">步骤 '+s.index+': '+esc(s.plan||'')+'</div>'+
+    '<div style="font-size:11px;color:var(--muted);white-space:pre-wrap;word-break:break-all;max-height:120px;overflow:auto">'+esc((s.observation||'').slice(0,600))+'</div></div>';
+  }).join('') || '<div style="color:var(--muted)">无步骤</div>';
+  out.innerHTML = '<div style="margin:6px 0"><b>状态</b> '+esc(d.status||'')+' · <b>步数</b> '+(d.stepCount||0)+' · <b>权限</b> '+esc(d.perm||'')+' · <b>沙盒</b> '+esc(d.sandbox||'')+'</div>' +
+   '<div style="background:var(--inset);padding:8px;border-radius:6px;margin:6px 0;white-space:pre-wrap">'+esc(d.reply||'')+'</div>' +
+   '<div style="font-weight:600;margin-top:8px">轨迹</div>' + steps;
+  av2LoadTraces();
+ });
+};
+window._av2Status = null;
+function av2LoadStatus(){
+ api('/api/agent-v2/status').then(function(r){
+  var d = r.data || {}; window._av2Status = d;
+  var el = $('av2Status'); if(!el) return;
+  var on = d.enabled ? '<span class="badge green">已接管</span>' : '<span class="badge">未接管（走旧逻辑）</span>';
+  var sh = d.shadow ? ' <span class="badge cyan">影子模式</span>' : '';
+  var ins = d.installed ? ' <span class="badge green">已装配</span>' : ' <span class="badge red">未装配</span>';
+  el.innerHTML = '装配：'+ins+' 接管：'+on+sh+
+   ' · 沙盒后端：<b>'+esc(d.sandbox||'none')+'</b>'+
+   ' · 工具：'+(d.toolCount||'-')+' · 技能：'+(d.skillCount||'-')+' · 待触发提醒：'+(d.pendingReminders||0);
+ });
+}
+window.av2Toggle = function(){
+ var d = window._av2Status || {};
+ var next = d.enabled ? '0' : '1';
+ if(next==='1' && !confirm('开启后 QQ/微信机器人将由 Agent 引擎接管（旧 askModel 逻辑不再处理）。确认开启？')) return;
+ api('/api/agent-v2/status', {method:'POST', body:JSON.stringify({enabled:next})}).then(function(r){
+  toast(r.msg||'已保存', r.code===0); av2LoadStatus();
+ });
+};
+window.av2ToggleShadow = function(){
+ var d = window._av2Status || {};
+ var next = d.shadow ? '0' : '1';
+ api('/api/agent-v2/status', {method:'POST', body:JSON.stringify({shadow:next})}).then(function(r){
+  toast('影子模式'+(next==='1'?'已开启':'已关闭'), r.code===0); av2LoadStatus();
+ });
+};
+window.av2EditPersona = function(){
+ api('/api/agent-v2/status').then(function(r){
+  var cur = '';
+  openModal('编辑 Agent 人设',
+   '<div class="form-row"><label>人设补充（拼在系统提示词最前面）</label>'+
+   '<textarea id="av2Persona" rows="8" style="width:100%;font-family:monospace;font-size:12px" placeholder="例：你是綦小桐，说话简洁直接，技术导向，不废话。"></textarea></div>'+
+   '<div style="font-size:12px;color:var(--muted)">留空=使用默认人设。保存后下一轮对话生效。</div>',
+   function(){
+    var v = $('av2Persona').value;
+    api('/api/agent-v2/status', {method:'POST', body:JSON.stringify({persona:v})}).then(function(rr){
+     toast(rr.msg||'已保存', rr.code===0); closeModal();
+    });
+   });
+ });
+};
+function av2LoadTraces(){
+ api('/api/agent-v2/traces?limit=50').then(function(r){
+  var list = r.data || [];
+  var el = $('av2Traces'); if(!el) return;
+  if(!list.length){ el.innerHTML = '<div style="color:var(--muted);padding:12px">暂无轨迹。开启接管后在 QQ/微信群发消息即可产生。</div>'; return; }
+  var rows = list.map(function(t){
+   var st = t.status;
+   var badge = st==='FINISHED' ? '<span class="badge green">完成</span>' :
+     (st==='RUNNING' ? '<span class="badge cyan">运行中</span>' :
+     (st==='CANCELED' ? '<span class="badge">已停止</span>' :
+     (st==='NEED_CONFIRM' ? '<span class="badge cyan">待确认</span>' : '<span class="badge red">'+esc(st)+'</span>')));
+   var ts = t.startedAt ? new Date(t.startedAt) : null;
+   var tstr = ts ? (ts.getMonth()+1)+'-'+ts.getDate()+' '+String(ts.getHours()).padStart(2,'0')+':'+String(ts.getMinutes()).padStart(2,'0') : '-';
+   return '<tr><td style="font-size:11px;font-family:monospace">'+esc((t.traceId||'').slice(0,16))+'</td>'+
+    '<td style="font-size:12px">'+esc((t.sessionKey||'').slice(0,28))+'</td>'+
+    '<td>'+badge+'</td><td>'+(t.steps||0)+'</td>'+
+    '<td style="font-size:12px;color:var(--muted)">'+tstr+'</td>'+
+    '<td><button class="btn-ghost btn-sm" onclick="av2TraceDetail(\''+esc(t.traceId||'')+'\')">步骤</button></td></tr>';
+  }).join('');
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>Trace</th><th>会话</th><th>状态</th><th>步数</th><th>时间</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+ });
+}
+window.av2TraceDetail = function(id){
+ api('/api/agent-v2/trace/'+encodeURIComponent(id)+'/steps').then(function(r){
+  var list = r.data || [];
+  var html = list.map(function(s){
+   var role = s.role || '';
+   var color = role==='user' ? 'var(--accent)' : (role==='agent' ? 'var(--green,#22c55e)' : (role==='audit' ? 'var(--red)' : 'var(--muted)'));
+   return '<div style="border-left:3px solid '+color+';padding:6px 10px;margin:6px 0;background:var(--inset);border-radius:4px">'+
+    '<div style="font-size:11px;color:'+color+';font-weight:600">'+esc(role)+'</div>'+
+    '<div style="font-size:12px;white-space:pre-wrap;word-break:break-all">'+esc(s.content||'')+'</div></div>';
+  }).join('') || '<div style="color:var(--muted)">无步骤记录</div>';
+  openModal('Trace 步骤明细', html, null, {hideFooter:true});
+ });
+};
+function av2LoadSandbox(){
+ api('/api/agent-v2/sandbox-jobs?limit=30').then(function(r){
+  var list = r.data || [];
+  var el = $('av2Sandbox'); if(!el) return;
+  if(!list.length){ el.innerHTML = '<div style="color:var(--muted);padding:12px">暂无执行记录。模型调用 sandbox.exec 后会在此留痕。</div>'; return; }
+  var rows = list.map(function(j){
+   var ok = j.exitCode===0;
+   var ts = j.ts ? new Date(j.ts) : null;
+   var tstr = ts ? (ts.getMonth()+1)+'-'+ts.getDate()+' '+String(ts.getHours()).padStart(2,'0')+':'+String(ts.getMinutes()).padStart(2,'0') : '-';
+   return '<tr><td style="font-size:11px;font-family:monospace">'+esc(j.jobId||'')+'</td>'+
+    '<td>'+esc(j.lang||'')+'</td><td>'+esc(j.backend||'')+'</td>'+
+    '<td>'+(ok?'<span class="badge green">0</span>':'<span class="badge red">'+esc(String(j.exitCode))+'</span>')+'</td>'+
+    '<td style="font-size:12px">'+(j.durationMs||0)+'ms</td>'+
+    '<td style="font-size:11px;color:var(--muted);max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc((j.stdout||j.stderr||'').slice(0,80))+'</td>'+
+    '<td style="font-size:12px;color:var(--muted)">'+tstr+'</td></tr>';
+  }).join('');
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>Job</th><th>语言</th><th>后端</th><th>退出码</th><th>耗时</th><th>输出</th><th>时间</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+ });
+}
+function av2LoadTools(){
+ api('/api/agent-v2/tools').then(function(r){
+  var list = r.data || [];
+  var el = $('av2Tools'); if(!el) return;
+  if(!list.length){ el.innerHTML = '<div style="color:var(--muted);padding:12px">未注册任何工具</div>'; return; }
+  var groups = {};
+  list.forEach(function(t){ var g = t.group||'general'; (groups[g]=groups[g]||[]).push(t); });
+  var html = Object.keys(groups).map(function(g){
+   var items = groups[g].map(function(t){
+    var riskCls = t.risk==='CRITICAL' ? 'red' : (t.risk==='HIGH' ? 'red' : (t.risk==='MEDIUM' ? 'cyan' : 'green'));
+    return '<div style="border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin:6px 0">'+
+     '<div><b>'+esc(t.name)+'</b> <span class="badge '+riskCls+'">'+esc(t.risk)+'</span> <span class="badge">'+esc(t.perm)+'</span></div>'+
+     '<div style="font-size:12px;color:var(--muted);margin-top:3px">'+esc(t.desc||'')+'</div>'+
+     '<div style="font-size:11px;color:var(--muted);margin-top:2px;font-family:monospace">'+esc(t.params||'')+'</div></div>';
+   }).join('');
+   return '<div style="margin-top:10px"><div style="font-weight:600;font-size:13px;margin-bottom:4px">📦 '+esc(g)+' ('+groups[g].length+')</div>'+items+'</div>';
+  }).join('');
+  el.innerHTML = html;
+ });
+}
+function av2LoadSkills(){
+ api('/api/agent-v2/skills').then(function(r){
+  var list = r.data || [];
+  var el = $('av2Skills'); if(!el) return;
+  if(!list.length){ el.innerHTML = '<div style="color:var(--muted);padding:12px">暂无技能。在 skills/ 目录下放「技能名/SKILL.md」即可（重启生效，不改代码）。</div>'; return; }
+  var rows = list.map(function(s){
+   return '<tr><td><b>'+esc(s.name||'')+'</b></td><td style="font-size:12px">'+esc(s.desc||'')+'</td>'+
+    '<td style="font-size:11px;font-family:monospace;color:var(--muted)">'+esc(s.trigger||'')+'</td>'+
+    '<td>'+esc(s.perm||'')+'</td><td>'+(s.hasScript?'<span class="badge green">有脚本</span>':'<span class="badge">纯提示</span>')+'</td></tr>';
+  }).join('');
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>技能</th><th>说明</th><th>触发</th><th>权限</th><th>类型</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+ });
+}
+
 // ===== ★ v1.195 多子 Agent 调度任务查看页 =====
 loaders.subagent = function(){
  var box = $('view-subagent');

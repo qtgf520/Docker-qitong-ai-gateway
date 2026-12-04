@@ -483,6 +483,11 @@ object QqBotManager {
             if (bl.any { txtChk.contains(it, true) || msg.memberOpenid == it }) return
             if (wl.isNotEmpty() && wl.none { msg.memberOpenid == it || txtChk.contains(it, true) }) return
         }
+        // ★ v1.300 Agent V2 接管钩子：开启后由 Agent V2 流水线处理（含工具调用/中断/记忆）
+        if (com.qitong.gateway.agent.v2.AgentV2Runtime.shouldTakeOver("qqofficial", msg)) {
+            com.qitong.gateway.agent.v2.AgentV2Runtime.takeOverAsync("qqofficial", msg)
+            return
+        }
         // ★ v1.218 插话冷却秒数（参数化，替代写死 20 秒）
         val joinCooldownMs = ((db.getPlatformSettings("qq")["joinCooldownSec"] as? Number)?.toLong() ?: 20L) * 1000L
         // ★ v1.218 群聊自由插话：非@消息（GROUP_MESSAGE_CREATE 全量模式）按决策参与讨论
@@ -586,6 +591,11 @@ object QqBotManager {
     private fun handleC2c(bot: QqBot, msg: QqC2cMessage) {
         // ★ 群隔离：私聊用户 group 为空串独立登记
         db.touchQqUser(msg.userOpenid, "", msg.content.trim().take(20))
+        // ★ v1.300 Agent V2 接管钩子（QQ 私聊）
+        if (com.qitong.gateway.agent.v2.AgentV2Runtime.shouldTakeOver("qqofficial", msg)) {
+            com.qitong.gateway.agent.v2.AgentV2Runtime.takeOverAsync("qqofficial", msg)
+            return
+        }
         runtime[bot.id]?.let { it.messagesHandled++ }
         val at = api.getAccessToken(bot) ?: run {
             System.err.println("[QQBot] ${bot.appid} 私聊消息处理：获取AccessToken失败")

@@ -6,9 +6,14 @@ WORKDIR /app
 
 # 时区 + 健康检查工具
 ENV TZ=Asia/Shanghai
+# ★ v1.301：沙盒需要真实解释器才能跑用户代码。
+# 原镜像只装了 proot，容器内没有 python3/node → sandbox.exec 全部失败（实测踩坑）。
+# 这里补装 python3 + nodejs，并用 --no-install-recommends 控制体积（约 +60MB）。
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
-    && apt-get update -qq && apt-get install -y -qq curl proot tar xz-utils >/dev/null 2>&1 \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+       curl proot tar xz-utils python3 nodejs >/dev/null 2>&1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3 /usr/local/bin/python
 
 # 数据目录（挂载卷）
 RUN mkdir -p /data/qitong

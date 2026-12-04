@@ -224,6 +224,30 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.301（QQ/微信机器人 Agent V2：沙盒执行修复 + 高危确认闭环）
+
+**一、🧩 Agent V2 运行时（骨架落地）**
+- 新增 `com.qitong.gateway.agent.v2` 全套流水线：统一事件 `UnifiedBotEvent` / 平台适配器 SPI / 九段 Pipeline / `AgentLoop` 规划循环 / `ToolRegistry` + `ToolExecutor` / 记忆三件套（画像·摘要·召回）/ `SandboxPool` / `CronDispatcher` / `SkillLoader`。
+- 权限四级 `OWNER / ADMIN / MEMBER / STRANGER`：模型侧只下发该权限可见的工具 schema（群友看不到 `gateway.admin.*` / `host.terminal`）。
+- 默认**不接管**（`agent.v2.enabled` 关闭），未启用时对现有 QQ/微信零影响；QQ 群/私聊与微信 ilink 各加一处拦截 hook，可一键开启接管。
+
+**二、🛠 沙盒三档后端自适应（无 docker 时显式降级，绝不退化到宿主 shell）**
+- `DOCKER`（强隔离：`--network none --memory 512m --cpus 1 --pids-limit 64 --read-only --tmpfs`）→ `PROOT`（受限隔离：独立临时目录、清空环境变量、`ulimit` 限 CPU/文件/进程、超时强杀进程树）→ `NONE`（明确拒绝并说明原因）。
+- 线上容器实测走 `PROOT` 档。
+
+**三、🐞 本版修复的真实缺陷（均为验收实测发现）**
+1. **容器内没有解释器** → 镜像补装 `python3` + `nodejs`，`sandbox.exec` 才能真正跑代码（此前 python/node 全部失败）。
+2. **`proot --kill-on-exit` 不被支持** → 改为运行时探测 `proot --help` 只加真正支持的选项，并保留最保守组合兜底。
+3. **`-b host:/work` 导致 node `MODULE_NOT_FOUND`** → proot 默认 rootfs 下宿主绝对路径本就可见，改用宿主绝对路径做 cwd，去掉多余绑定。
+4. **工具反射调用按值顺序传参错位** → 改为 `callSuspendBy(map)` / `callBy(map)` 按 `KParameter` 精确映射（此前报 `expects 5 arguments, but 4 were provided`）。
+5. **可空参数被误判必填** → `timeoutMs: String?` 这类无默认值的可空参数改为传 `null`，不再让模型首轮就白重试。
+6. **高危确认重入丢失上下文** → `AgentLoop.run(resume=true)` 复用同 traceId 轨迹与 history，并注入「用户已确认，请立即执行」系统提示（此前确认后模型会重新问一遍用户）。
+7. **确认只放行一次导致死循环** → 本轮内对已确认工具持续放行（仅限该工具名），参数修正后重调不再被拦。
+
+**四、🧪 试跑与验收接口**
+- 新增 8 个 `/api/agent-v2/*` 管理接口：状态/轨迹/轨迹步骤/沙盒记录/工具清单/技能清单/试跑。
+- 试跑支持 `autoConfirm`（仅后台试跑用，线上会话仍走「确认」二字重入，保证高危闸门不被绕过）。
+
 ### v1.299（智能调度大脑 + 模型额度卡密 + 订单可改删 + 套餐实时人数 + 服务商高级配置）
 
 **一、🧠 智能调度大脑（测速排行页）**

@@ -5286,4 +5286,127 @@ Triple("v1.191", "说了不做根治（意图识别扩大 + 真执行才标完�
         val cutoff = System.currentTimeMillis() - days * 86400000L
         stmt("DELETE FROM brain_memory WHERE tags LIKE 'wx:%' AND timestamp < ?", cutoff)
     }
+
+    // ==================== Agent V2（机器人 Agent 化）数据访问 ====================
+    /*
+     * 说明：stmt / query 是 private，跨包不可调（见 DEV_GUIDE 踩坑 47）。
+     * 故在 Database 类内加 public 包装，AgentV2Store 只调这些包装方法。
+     * 全部走 runCatching 兜底，任何一条失败都不影响网关主流程。
+     */
+
+    /** 建 Agent V2 所需的表（幂等，启动时执行一次） */
+    fun initAgentV2Tables() {
+        val ddls = listOf(
+            """CREATE TABLE IF NOT EXISTS bot_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trace_id TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                ts INTEGER NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_bot_events_trace ON bot_events(trace_id)",
+            "CREATE INDEX IF NOT EXISTS idx_bot_events_session ON bot_events(session_key, ts)",
+            """CREATE TABLE IF NOT EXISTS agent_traces (
+                trace_id TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                steps INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                cost REAL DEFAULT 0,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER
+            )""",
+            """CREATE TABLE IF NOT EXISTS user_facts (
+                user_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                confidence REAL DEFAULT 1.0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, key)
+            )""",
+            """CREATE TABLE IF NOT EXISTS session_summaries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                token_before INTEGER NOT NULL,
+                ts INTEGER NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_summaries_session ON session_summaries(session_key, ts)",
+            """CREATE TABLE IF NOT EXISTS sandbox_jobs (
+                job_id TEXT PRIMARY KEY,
+                trace_id TEXT,
+                lang TEXT NOT NULL,
+                backend TEXT,
+                image TEXT,
+                cmd TEXT,
+                stdout TEXT,
+                stderr TEXT,
+                exit_code INTEGER,
+                duration_ms INTEGER,
+                ts INTEGER NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_sandbox_trace ON sandbox_jobs(trace_id, ts)",
+            """CREATE TABLE IF NOT EXISTS outbound_sessions (
+                session_key TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                last_seen INTEGER NOT NULL,
+                caps_json TEXT
+            )""",
+            """CREATE TABLE IF NOT EXISTS cron_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT NOT NULL,
+                text TEXT NOT NULL,
+                run_at INTEGER NOT NULL,
+                repeat_cron TEXT,
+                created_by TEXT,
+                fired INTEGER DEFAULT 0
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_cron_runat ON cron_jobs(run_at, fired)",
+        )
+        ddls.forEach { sql -> runCatching { stmt(sql) } }
+        println("[AgentV2] 数据表就绪（bot_events/agent_traces/user_facts/session_summaries/sandbox_jobs/outbound_sessions/cron_jobs）")
+    }
+
+    /** 通用读（Agent V2 用） */
+    fun v2Query(sql: String, vararg args: Any?): List<Map<String, Any?>> =
+        runCatching { query(sql, *args) }.getOrElse { emptyList() }
+
+    /** 通用写（Agent V2 用） */
+    fun v2Exec(sql: String, vararg args: Any?): Boolean =
+        runCatching { stmt(sql, *args); true }.getOrElse { false }
+
+    /** 读单个数值（Agent V2 用） */
+    fun v2QueryLong(sql: String, vararg args: Any?): Long =
+        runCatching { queryOne(sql, *args) }.getOrNull() ?: 0L
+
+    /** 批量写（单事务，避免每行 open/close） */
+    fun v2Batch(sql: String, rows: List<List<Any?>>): Int {
+        if (rows.isEmpty()) return 0
+        return runCatching {
+            var n = 0
+            synchronized(this) {
+                conn.autoCommit = false
+                try {
+                    conn.prepareStatement(sql).use { ps ->
+                        rows.forEach { row ->
+                            row.forEachIndexed { i, v -> ps.setObject(i + 1, v) }
+                            ps.addBatch()
+                        }
+                        val r = ps.executeBatch()
+                        n = r.size
+                    }
+                    conn.commit()
+                } catch (e: Exception) {
+                    runCatching { conn.rollback() }
+                    throw e
+                } finally {
+                    runCatching { conn.autoCommit = true }
+                }
+            }
+            n
+        }.getOrElse { 0 }
+    }
 }
