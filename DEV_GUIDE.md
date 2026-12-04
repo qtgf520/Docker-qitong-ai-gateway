@@ -39,7 +39,7 @@
 | 构建工具 | 系统 gradle（9.1.0，**工作区没有 gradlew**，用 `gradle` 命令） |
 | 产物 | `build/libs/qitong-gateway-all.jar`（fatJar） |
 | 端口 | 18080 Web 后台 / 18889 网关 API |
-| 服务器 | 103.23.149.10，部署目录 `/opt/qitong-gateway/` |
+| 服务器 | <香港服务器>，部署目录 `<部署目录>/` |
 | GitHub | qtgf520/Docker-qitong-ai-gateway（本地 remote 已嵌 token，直接 push） |
 | 版本号格式 | `v1.N`（N 从 1 开始每次开发 +1，绝不重复；2026-10-06 起弃用旧 3.18.22-N，全部迁移为 1.N） |
 
@@ -130,21 +130,21 @@ gradle fatJar --rerun-tasks   # ★ 必须 --rerun-tasks！
 
 ### 流程（本地构建 → scp 传 jar → 服务器换 jar → 重建容器）
 
-**① 本地 scp 上传 jar**（用 hk_server_key 私钥，免密）：
+**① 本地 scp 上传 jar**（用 <部署私钥> 私钥，免密）：
 ```bash
 cd 工作区
 JAR=$(ls build/libs/qitong-gateway-*-all.jar | head -1)
-scp -i /root/.ssh/hk_server_key -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
-  "$JAR" root@103.23.149.10:/opt/qitong-gateway/qitong-gateway.jar.new
+scp -i /root/.ssh/<部署私钥> -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
+  "$JAR" root@<香港服务器>:<部署目录>/qitong-gateway.jar.new
 ```
 **★ gzip 管道备用方案（scp 大文件被 Connection closed 时用）：**
 ```bash
-gzip -c "$JAR" | ssh -i /root/.ssh/hk_server_key -o StrictHostKeyChecking=no root@103.23.149.10 'cat > /opt/qitong-gateway/g.gz && cd /opt/qitong-gateway && gunzip -f g.gz && mv g qitong-gateway.jar.new'
+gzip -c "$JAR" | ssh -i /root/.ssh/<部署私钥> -o StrictHostKeyChecking=no root@<香港服务器> 'cat > <部署目录>/g.gz && cd <部署目录> && gunzip -f g.gz && mv g qitong-gateway.jar.new'
 ```
 
 **② 服务器换 jar + 重建容器 + 存储治理（★ 每次部署必做，防止存储爆满锁机）**：
 ```bash
-cd /opt/qitong-gateway
+cd <部署目录>
 # ★ 部署前检查磁盘（存储治理铁律 Step0）：可用 < 5G 立即全量清理再继续，否则锁机风险
 df -h / | tail -1
 cp qitong-gateway.jar qitong-gateway.jar.bak_v旧版_$(date +%Y%m%d_%H%M%S)
@@ -174,7 +174,7 @@ df -h / | tail -1
 
 ### 血泪教训
 - **`docker compose up -d --force-recreate` 不会重新 COPY jar**！必须 `--build`（或 `update --force` + `up -d --build`）
-- 服务器 `/opt/qitong-gateway/` 是源码+jar 混合目录，但**服务器无 git 仓库、无 gradle**，只能靠换 jar 部署，别在服务器上拉代码构建
+- 服务器 `<部署目录>/` 是源码+jar 混合目录，但**服务器无 git 仓库、无 gradle**，只能靠换 jar 部署，别在服务器上拉代码构建
 - 部署后等 10~15 秒（容器启动+健康检查），再验证 /health
 - **v1.141+ 血泪坑：服务器 sshd 会间歇性握手限流**（22 端口 open 但 ssh 卡在 connect，主服务 HTTP 一直正常）。频繁重试会加重限流。对策：①等 60~180s 自动恢复；②加大 ConnectTimeout；③别用循环狂试；④部署脚本优先 gzip 管道（比 scp 抗抖动）
 - **v1.141+ 血泪坑：服务器 sshd 会间歇性握手限流**（22 端口 open 但 ssh 卡在 connect，主服务 HTTP 一直正常）。频繁重试会加重限流。对策：①等 60~180s 自动恢复；②加大 ConnectTimeout；③别用循环狂试；④部署脚本优先 gzip 管道（比 scp 抗抖动）
@@ -194,7 +194,7 @@ docker ps --filter name=qitong-ai-gateway --format '{{.Status}}'   # 要 (health
 ### ② 前端 UI 验证（★ 静态 HTML 检查，不用登录！）
 ```bash
 # admin 页面是内联 JS，直接抓下来 grep 关键字符串即可验证前端改动是否进 jar
-curl -s -m 30 http://103.23.149.10:18080/admin -o /tmp/check.html
+curl -s -m 30 http://<香港服务器>:18080/admin -o /tmp/check.html
 grep -o 'N' /tmp/check.html | head -1          # 版本号
 grep -c '要删除的类名' /tmp/check.html                  # 应为 0（清理验证）
 grep -c '要新增的类名' /tmp/check.html                  # 应 >0（新增验证）

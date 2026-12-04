@@ -1,5 +1,5 @@
 ## ✅ v1.289（紧急安全修复：关闭开放注册 + 收紧管理接口权限 · 已构建/已推送/已 Release/✅ 已部署上线）
-> 记录时间：2026-12-03 01:50 / 部署完成：线上 103.23.149.10 双端口 version=1.289（health 18889 / api/status 18080 均 ok，models_count=40）
+> 记录时间：2026-12-03 01:50 / 部署完成：线上 <香港服务器> 双端口 version=1.289（health 18889 / api/status 18080 均 ok，models_count=40）
 - **攻击背景**：2026-12-03 00:31-01:01 攻击者 183.226.141.72 批量注册 probe\* 账号后经 `/api/linux/exec` 开 proot shell，还留下 `proot -R /data/qitong/linux/alpine /bin/sh -c head` 进程。
 - **V1 关闭公开注册**：`/api/auth/register` 默认拒绝开放注册，仅邀请码或管理员 `allow_public_register=true` 可注册，杜绝「注册即得 shell」。
 - **V2 Linux 接口仅管理员**：`/api/linux/distros|create|exec|sessions|delete` 全部加 `role=="admin"` 校验，普通用户无法再经 proot 开 shell。
@@ -9,7 +9,7 @@
 - **验证**：线上 health version=1.289、models_count=40；公开注册返回「系统已关闭公开注册」；/api/config 未登录返回「请先登录」；服务器磁盘 71%（15G 空闲）健康
 
 ## ✅ v1.288（实测通道回写：checkbox 勾选状态与测速结果对齐 · 已构建/已推送/已 Release/✅ 已部署上线）
-> 记录时间：2026-12-02 / 部署完成：线上 103.23.149.10 双端口 version=1.288（health 18889 / api/status 18080 均 ok，models_count=40）
+> 记录时间：2026-12-02 / 部署完成：线上 <香港服务器> 双端口 version=1.288（health 18889 / api/status 18080 均 ok，models_count=40）
 - **AdminApi.providerToMap 补四字段**：`supportsVision/Audio/Video/Tool` 输出给前端，模型编辑弹窗 checkbox 勾选状态不再丢失
 - **测速结果回写 AiModel.supports\***：`speedTestOneModel` 末尾将实测通过通道 `database.updateModel(model.copy(supportsVision = visionOk, ...))`，仅任一字段与实测不一致才写，日志 `[SpeedTest] 回写实测通道`
 - **版本号 7 处同步 1.288**：build.gradle.kts / Models.kt / Main.kt(横幅+health+backup导出+api/status) / WebUi.kt VER / README changelog / Database.kt seedUpdateLogs
@@ -17,7 +17,7 @@
 - **验证**：线上 health version=1.288、models_count=40、running=true；服务器内存治理（旧 jar 备份留 1 + image prune 回收 41MB）
 
 ## ✅ v1.287（QQ 机器人 ignoreSelf 修正 + 测速排行通道显示 + 强制池防死锁 · 已构建/已推送/已 Release/✅ 已部署上线）
-> 记录时间：2026-12-02 / 部署完成：线上 103.23.149.10 双端口 version=1.287（health 18889 / api/status 18080 均 ok，models_count=40，uptime≈72871s）
+> 记录时间：2026-12-02 / 部署完成：线上 <香港服务器> 双端口 version=1.287（health 18889 / api/status 18080 均 ok，models_count=40，uptime≈72871s）
 - **QQ 机器人 ignoreSelf 修正**：`QqBotManager` 改用 `bot.botOpenid` 比较（原用 userId 导致机器人回复自己消息）
 - **测速排行通道显示**：AdminJs2.kt 全部按实测结果渲染（绿=通/红=不通/灰=未测），不再因 `!supportsVision` 等能力声明隐藏通道图标；`var mk = (last && m.lastHealthy) ? (m.lastChannelMask||0) : 0` 一行控制全部 5 个通道
 - **AdminApi.speedTestOneModel 全通道测速**：不再依赖 `model.supportsVision/Audio/Video/Tool` 声明，每次测速跑全部 5 个通道探针（文本/图片/语音/视频/工具），结果写入 channelMask 与 channelCount
@@ -28,7 +28,7 @@
 - **验证**：线上 health 返回 version=1.287、models_count=40、running=true；admin 页面可达
 
 ## ✅ v1.285（测速目标全生命周期 + 模型类型标记 · 已构建/已部署上线）
-> 记录时间：2026-12-01 12:2x / 部署完成：2026-12-01 20:5x（香港 103.23.149.10）
+> 记录时间：2026-12-01 12:2x / 部署完成：2026-12-01 20:5x（香港 <香港服务器>）
 - **工具通道**：`AiModel.supportsTool` + `models.supports_tool`（DDL/迁移/CRUD 全链路），`ChBit.TOOL=16`
 - **探针**：`probeModality(..., "tool")` 用必调函数 `get_time` + `tool_choice=auto` 真实判定，非 2xx 判不通
 - **测速排行**：新增「类型」列（文本/图片/语音/视频/工具，三态着色）+ 模态列 🛠
@@ -40,9 +40,9 @@
 - **验证**：`gradle compileKotlin` PASS
 
 ## ✅ v1.284（微信渠道接入 AgentRunner · 已构建/已推送/已 Release/✅ 已部署上线）
-> 记录时间：2026-11-30 08:12 / 部署完成：2026-11-30 18:1x（香港 103.23.149.10）
+> 记录时间：2026-11-30 08:12 / 部署完成：2026-11-30 18:1x（香港 <香港服务器>）
 - **部署验证全部通过**：jar MD5 `61382a6b01c2dce1f401909fe2ad0175` 双侧一致；容器 `Up (healthy)`；
-  18889/health 与 18080/api/status 双端 version=1.284；外网 `103.23.149.10:18889/health`、`:18080/admin` 均可达且页面含 v1.284；
+  18889/health 与 18080/api/status 双端 version=1.284；外网 `<香港服务器>:18889/health`、`:18080/admin` 均可达且页面含 v1.284；
   jar 内 agent 包 4 主类（AgentRunner/AgentStats/AgentTurn/AgentEvent）完整；7 步存储治理后磁盘 16G 可用（70%）、内存释放约 500M
 - **仍未做**：v2 灰度端到端八项对照（agent.engine=v2），线上当前仍为默认 v1，零回归
 - `WeixinBotManager.runWxAgentV2()`：agent.engine=v2 时走统一 AgentRunner，默认 v1 零变更
@@ -100,7 +100,7 @@
 - `AgentLimits.kt`：MAX_ROUNDS_QQ=20 / MAX_ROUNDS_WX=20 / MAX_ROUNDS_CHAT=8 / MAX_TOOLS_PER_ROUND=8 / MAX_TOOLS_PER_RUN=24
 - 三渠道循环：take(MAX_TOOLS_PER_ROUND) 单轮截断 + skippedCount + runToolCount 总预算跳出 + 轮数常量引用
 
-## ✅ 线上发布记录（服务器 103.23.149.10 /opt/qitong-gateway）
+## ✅ 线上发布记录（服务器 <香港服务器> <部署目录>）
 | 版本 | 发布 | 容器 | 备份 jar |
 |---|---|---|---|
 | P0-A v1.231 | DEPLOY_OK | healthy | qitong-gateway.jar.bak.1795283247 |
