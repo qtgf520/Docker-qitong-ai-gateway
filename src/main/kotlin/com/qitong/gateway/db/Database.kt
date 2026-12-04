@@ -1711,8 +1711,15 @@ fun updateUserLogin(id: Long) {
     fun getFreeQuota(userId: Long): Pair<Long, Long> {
         val u = getUserById(userId) ?: return 0L to 0L
         if (u.plan.isBlank() || u.plan == "free") {
-            val limit = if (u.quotaLimit > 0) u.quotaLimit else defaultFreeQuota()
-            return limit to u.quotaUsed.coerceAtLeast(0L)
+            // ★ v1.296b 免费套餐：quota_limit>0 直接就是免费额度（老语义）
+            if (u.quotaLimit > 0) return u.quotaLimit to u.quotaUsed.coerceAtLeast(0L)
+            // quota_limit=0：需区分「从未初始化」与「管理员显式设为 0」
+            val inited = getUserConfig(userId, "free_quota_inited", "")
+            if (inited == "1") return 0L to 0L
+            val init = defaultFreeQuota()
+            setUserConfig(userId, "free_quota_inited", "1")
+            stmt("UPDATE users SET quota_limit=? WHERE id=?", init, userId)
+            return init to u.quotaUsed.coerceAtLeast(0L)
         }
         // 付费套餐用户：免费额度独立配置（首次读取用默认值，标记已初始化以便展示）
         val inited = getUserConfig(userId, "free_quota_inited", "")
@@ -1734,6 +1741,8 @@ fun updateUserLogin(id: Long) {
         if (u.plan.isBlank() || u.plan == "free") {
             val used = u.quotaUsed.coerceAtLeast(0L)
             stmt("UPDATE users SET quota_limit=?, quota_used=? WHERE id=?", lim, if (used > lim) lim else used, userId)
+            // ★ v1.296b 打上已初始化标记：显式设为 0 后不会被「默认免费额度」回填
+            setUserConfig(userId, "free_quota_inited", "1")
             return true
         }
         val used = getUserConfig(userId, "free_quota_used", "0").toLongOrNull() ?: 0L

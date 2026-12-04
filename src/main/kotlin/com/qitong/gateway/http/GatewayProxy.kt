@@ -1065,7 +1065,8 @@ val targetModel = usedList[idx]
                             put("finish_reason", JsonNull)
                         })))
                     }.toString()
-                    writeFully(chunk.toByteArray(Charsets.UTF_8)); writeFully("\n\n".toByteArray(Charsets.UTF_8)); flush()
+                    // ★ v1.296b 修复：SSE 必须带 "data: " 前缀，否则客户端解析不到内容（显示空白）
+                    writeFully(("data: " + chunk + "\n\n").toByteArray(Charsets.UTF_8)); flush()
                     writeFully("data: [DONE]\n\n".toByteArray(Charsets.UTF_8)); flush()
                 }
             } catch (_: Exception) {}
