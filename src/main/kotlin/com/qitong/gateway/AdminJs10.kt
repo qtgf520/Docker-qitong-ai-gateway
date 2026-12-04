@@ -655,35 +655,122 @@ window.kbTestSearch = function(id){
   }).join('');
  });
 };
-// ===== ★ v1.300 Agent 引擎（机器人 Agent 化控制台） =====
+// ===== ★ v1.302 Agent 引擎（机器人 Agent 化控制台 · 五页签 · 已合并原子Agent） =====
+var _av2Tab = 'overview';
 loaders.agentv2 = function(){
  var box = $('view-agentv2');
  if(!box) return;
- box.innerHTML = '<div class="card"><h3>🧠 Agent 引擎 <span style="font-size:12px;color:var(--muted)">机器人 Agent 化：流水线 / 工具 / 沙盒 / 记忆 / 主动化 · 全程可审计</span></h3>' +
-  '<div id="av2Status" style="margin:10px 0;font-size:13px;color:var(--muted)">加载中…</div>' +
-  '<div class="action-bar" style="flex-wrap:wrap;gap:8px">' +
-  '  <button class="btn-ghost" onclick="loaders.agentv2()">🔄 刷新</button>' +
-  '  <button class="btn-ghost" onclick="av2Toggle()">⚡ 切换接管开关</button>' +
-  '  <button class="btn-ghost" onclick="av2ToggleShadow()">👻 切换影子模式</button>' +
-  '  <button class="btn-ghost" onclick="av2EditPersona()">🎭 编辑人设</button>' +
-  '</div></div>' +
-  '<div class="card"><h3>📋 运行轨迹（最近 50 条）</h3><div id="av2Traces"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
-  '<div class="card"><h3>🧪 沙盒执行记录</h3><div id="av2Sandbox"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
-  '<div class="card"><h3>🔧 已注册工具</h3><div id="av2Tools"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
-  '<div class="card"><h3>🧩 已加载技能</h3><div id="av2Skills"><div style="color:var(--muted);padding:12px">加载中…</div></div></div>' +
-  '<div class="card"><h3>🔬 验收试跑 <span style="font-size:12px;color:var(--muted)">完整走一遍 Agent 循环，不外发消息</span></h3>' +
-  '<div style="font-size:12px;color:var(--muted);margin:6px 0">输入一句话 + 选权限，走完整流水线，结果直接回这里，不推给 QQ/微信。</div>' +
-  '<div style="display:flex;gap:8px;margin:8px 0;flex-wrap:wrap"><input id="av2TestText" placeholder="例：把延迟最高的模型停用并告诉我原因" style="flex:1;min-width:260px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset)" />' +
-  '<select id="av2TestPerm" style="padding:6px;border:1px solid var(--border);border-radius:6px;background:var(--inset)"><option value="OWNER">OWNER</option><option value="ADMIN">ADMIN</option><option value="MEMBER">MEMBER</option></select>' +
-  '<button class="btn-ghost" onclick="av2TestRun()">🚀 试跑</button></div>' +
-  '<div id="av2TestResult" style="font-size:12px;color:var(--muted)">未执行</div></div>' ;
- av2LoadStatus(); av2LoadTraces(); av2LoadSandbox(); av2LoadTools(); av2LoadSkills();
+ var tabs = [
+  ['overview','🧠 概览'],
+  ['traces','📋 运行轨迹'],
+  ['tools','🔧 工具/技能'],
+  ['subagent','🤖 子Agent'],
+  ['test','🔬 验收试跑']
+ ];
+ box.innerHTML = '<div class="card" style="padding:16px 18px">' +
+  '<h3 style="margin:0 0 4px">🧠 Agent 引擎 <span style="font-size:12px;color:var(--muted);font-weight:400">机器人 Agent 化：流水线 / 工具 / 沙盒 / 记忆 / 主动化 · 全程可审计</span></h3>' +
+  '<div id="av2Status" style="margin:8px 0 12px;font-size:13px;color:var(--muted)">加载中…</div>' +
+  '<div class="qq-tabs" style="margin-bottom:14px">' +
+   tabs.map(function(t){
+    return '<button class="log-tab' + (_av2Tab===t[0]?' on':'') + '" onclick="av2Tab(\'' + t[0] + '\')">' + t[1] + '</button>';
+   }).join('') +
+  '</div>' +
+  '<div id="av2Pane"></div>' +
+ '</div>';
+ av2RenderPane();
 };
+
+window.av2Tab = function(t){
+ _av2Tab = t;
+ var box = $('view-agentv2');
+ if(!box) return;
+ box.querySelectorAll('.log-tab').forEach(function(b,i){
+  var names = ['overview','traces','tools','subagent','test'];
+  b.classList.toggle('on', names[i] === t);
+ });
+ av2RenderPane();
+};
+
+function av2RenderPane(){
+ var pane = $('av2Pane');
+ if(!pane) return;
+ var t = _av2Tab;
+ if(t === 'overview'){
+  pane.innerHTML =
+   '<div class="action-bar" style="flex-wrap:wrap;gap:8px;margin-bottom:12px">' +
+   '  <button class="btn-ghost" onclick="av2Reload()">🔄 刷新</button>' +
+   '  <button class="btn-ghost" onclick="av2Toggle()">⚡ 切换接管开关</button>' +
+   '  <button class="btn-ghost" onclick="av2ToggleShadow()">👻 切换影子模式</button>' +
+   '  <button class="btn-ghost" onclick="av2EditPersona()">🎭 编辑人设</button>' +
+   '</div>' +
+   '<div id="av2Overview" style="font-size:13px"><div style="color:var(--muted);padding:12px">加载中…</div></div>';
+  av2LoadOverview();
+ } else if(t === 'traces'){
+  pane.innerHTML = '<div class="action-bar" style="margin-bottom:10px"><button class="btn-ghost" onclick="av2LoadTraces()">🔄 刷新</button>' +
+   '<span style="font-size:12px;color:var(--muted);margin-left:8px">最近 50 条运行轨迹</span></div>' +
+   '<div id="av2Traces"><div style="color:var(--muted);padding:12px">加载中…</div></div>';
+  av2LoadTraces();
+ } else if(t === 'tools'){
+  pane.innerHTML = '<div class="action-bar" style="margin-bottom:10px"><button class="btn-ghost" onclick="av2LoadTools();av2LoadSkills();av2LoadSandbox()">🔄 刷新</button></div>' +
+   '<h4 style="margin:14px 0 8px;font-size:14px">🔧 已注册工具</h4><div id="av2Tools"><div style="color:var(--muted);padding:12px">加载中…</div></div>' +
+   '<h4 style="margin:18px 0 8px;font-size:14px">🧩 已加载技能</h4><div id="av2Skills"><div style="color:var(--muted);padding:12px">加载中…</div></div>' +
+   '<h4 style="margin:18px 0 8px;font-size:14px">🧪 沙盒执行记录</h4><div id="av2Sandbox"><div style="color:var(--muted);padding:12px">加载中…</div></div>';
+  av2LoadTools(); av2LoadSkills(); av2LoadSandbox();
+ } else if(t === 'subagent'){
+  pane.innerHTML = '<div class="action-bar" style="margin-bottom:10px"><button class="btn-ghost" onclick="loadSubagentTasks()">🔄 刷新</button>' +
+   '<span id="subAgentHint" style="font-size:12px;color:var(--muted);margin-left:8px">加载中…</span></div>' +
+   '<div style="font-size:12px;color:var(--muted);margin-bottom:10px;padding:8px 10px;background:var(--inset);border-radius:6px">' +
+   '主 Agent 处理复杂任务时会把子任务派给子 Agent 后台并行执行（独立上下文、独立预算、不允许嵌套）。这里可查看与清理历史子任务。</div>' +
+   '<div id="subAgentList"><div style="color:var(--muted);padding:16px">加载中…</div></div>';
+  loadSubagentTasks();
+ } else if(t === 'test'){
+  pane.innerHTML =
+   '<div style="font-size:12px;color:var(--muted);margin:0 0 10px">输入一句话 + 选权限，走完整 Agent 流水线（含工具调用与沙盒），结果只回这里，不推给 QQ/微信。</div>' +
+   '<div style="display:flex;gap:8px;margin:8px 0;flex-wrap:wrap"><input id="av2TestText" placeholder="例：把延迟最高的模型停用并告诉我原因" style="flex:1;min-width:240px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)" />' +
+   '<select id="av2TestPerm" style="padding:8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"><option value="OWNER">OWNER</option><option value="ADMIN">ADMIN</option><option value="MEMBER">MEMBER</option></select>' +
+   '<button class="btn-ghost" onclick="av2TestRun()">🚀 试跑</button>' +
+   (window._av2Status && window._av2Status.enabled ? '' :
+     '<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer"><input type="checkbox" id="av2TestAuto" style="width:auto" /> 自动确认高危</label>') +
+   '</div>' +
+   '<div id="av2TestResult" style="font-size:12px;color:var(--muted)">未执行</div>';
+  av2LoadStatus();
+ }
+}
+
+window.av2Reload = function(){ av2LoadStatus(); av2LoadOverview(); };
+
+function av2LoadOverview(){
+ api('/api/agent-v2/status').then(function(r){
+  var d = r.data || {}; window._av2Status = d;
+  var el = $('av2Overview'); if(!el) return;
+  var st = function(on, onTxt, offTxt){
+   return on ? '<span class="badge green">'+onTxt+'</span>' : '<span class="badge">'+offTxt+'</span>';
+  };
+  el.innerHTML =
+   '<div class="table-wrap"><table><tbody>' +
+   '<tr><th style="width:38%">装配状态</th><td>' + (d.installed ? '<span class="badge green">已装配</span>' : '<span class="badge red">未装配</span>') + '</td></tr>' +
+   '<tr><th>接管开关</th><td>' + st(d.enabled,'已接管 QQ/微信','未接管（走旧逻辑）') + (d.shadow ? ' <span class="badge cyan">影子模式</span>' : '') + '</td></tr>' +
+   '<tr><th>沙盒后端</th><td><b>' + esc(d.sandbox||'none') + '</b> <span style="color:var(--muted);font-size:12px">docker=强隔离 / proot=受限隔离 / none=不可用</span></td></tr>' +
+   '<tr><th>已注册工具</th><td>' + (d.toolCount==null?'-':d.toolCount) + ' 个</td></tr>' +
+   '<tr><th>已加载技能</th><td>' + (d.skillCount==null?'-':d.skillCount) + ' 个</td></tr>' +
+   '<tr><th>待触发提醒</th><td>' + (d.pendingReminders||0) + ' 个</td></tr>' +
+   '</tbody></table></div>' +
+   '<div style="margin-top:12px;font-size:12px;color:var(--muted);line-height:1.7">' +
+   '<b>接管开关</b>：开启后 QQ/微信消息改由 Agent 引擎处理（工具调用 / 中断 / 记忆）。<br>' +
+   '<b>影子模式</b>：只在后台跑一遍并记录轨迹，<u>不接管回复</u> —— 适合先观察稳定性再正式切换。' +
+   '</div>';
+ });
+}
+
 window.av2TestRun = function(){
  var t = $('av2TestText'); var p = $('av2TestPerm'); var out = $('av2TestResult');
  if(!t || !t.value.trim()){ toast('请输入要试跑的话', false); return; }
+ var autoEl = $('av2TestAuto');
+ var autoOn = autoEl && autoEl.checked;
  out.innerHTML = '⏳ 试跑中（可能 10-60 秒）…';
- api('/api/agent-v2/test-run', {method:'POST', body:JSON.stringify({text:t.value.trim(), perm: p ? p.value : 'OWNER'})}).then(function(r){
+ var payload = { text: t.value.trim(), perm: p ? p.value : 'OWNER' };
+ if(autoOn) { payload.autoConfirm = 'true'; payload.maxAutoConfirm = '2'; }
+ api('/api/agent-v2/test-run', {method:'POST', body:JSON.stringify(payload), timeout:180000}).then(function(r){
   if(r.code !== 0){ out.innerHTML = '<span style="color:var(--red)">'+esc(r.msg||'试跑失败')+'</span>'; return; }
   var d = r.data || {};
   var steps = (d.steps||[]).map(function(s,i){
@@ -829,13 +916,11 @@ function av2LoadSkills(){
  });
 }
 
-// ===== ★ v1.195 多子 Agent 调度任务查看页 =====
+// ===== ★ v1.195 多子 Agent 调度任务（v1.302 起合并进 Agent 引擎「子Agent」页签）=====
+// 保留旧路由别名：万一有旧链接/书签直接跳到 subagent 页，重定向到 Agent 引擎的子Agent页签
 loaders.subagent = function(){
- var box = $('view-subagent');
- box.innerHTML = '<div class="card"><h3>🤖 子Agent 任务 <span style="font-size:12px;color:var(--muted)">主 Agent 派生的后台子任务 · 独立上下文 · 真工具调度</span></h3>' +
-  '<div class="action-bar"><button class="btn-ghost" onclick="loadSubagentTasks()">🔄 刷新</button><span id="subAgentHint" style="font-size:12px;color:var(--muted)">加载中…</span></div>' +
-  '<div id="subAgentList" style="margin-top:12px"><div style="color:var(--muted);padding:16px">加载中…</div></div></div>';
- loadSubagentTasks();
+ _av2Tab = 'subagent';
+ switchView('agentv2');
 };
 function loadSubagentTasks(){
  api('/api/subagent/tasks').then(function(r){

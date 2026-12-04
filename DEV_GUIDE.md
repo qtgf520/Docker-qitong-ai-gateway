@@ -671,3 +671,48 @@ proot 默认 rootfs 为 `/` 时宿主绝对路径本就直接可见；此时再 
 | ⑤ 权限隔离 | ✅ 非 OWNER 的 schema 不含 `gateway.admin.*` / `host.terminal` |
 
 > 验收用的 `autoConfirm` 只存在于 `POST /api/agent-v2/test-run`（后台试跑），线上真实会话永远走「确认」二字经 `PipelineScheduler.pendingConfirm` 重入。
+
+### 19.6 踩坑 66：嵌套 view 容器 + 内联 display:none = 页面永久空白
+
+**症状**：点「Agent 引擎」菜单，主内容区一片空白，浏览器控制台**零报错**（最难查的那类）。
+
+**两个叠加的坑**：
+
+1. **嵌套 view**：`<div id="view-subagent" class="view"><div id="view-agentv2" class="view" style="display:none"></div></div>`
+   - `switchView(pg)` 只对目标容器 `classList.add('active')`，但**内联 `style="display:none"` 优先级高于 class**，永远不显示。
+   - 所有 `view-*` 容器必须是 `main` 的**直接子级**，平级排列，谁都不许嵌套谁。
+
+2. **父容器被 innerHTML 清空**：`loaders.subagent` 里有 `box.innerHTML = '...'`（box = `view-subagent`）。
+   - 执行一次「子Agent」页 → 父容器 innerHTML 被整体重写 → 嵌套在里面的 `view-agentv2` DOM 节点**被物理删除**。
+   - 之后点「Agent 引擎」：`$('view-agentv2')` 返回 `null` → loader 第一行 `if(!box) return;` → **静默退出，什么都不渲染**。这就是「空白 + 零报错」的根因。
+
+**排查口诀**（下次遇到空白页先跑这三条）：
+```js
+// 1. 容器存在吗？
+document.getElementById('view-xxx')            // null = 被删了
+// 2. 它和 active 的关系？
+document.querySelector('.view.active').id       // 是不是预期的那个
+// 3. 容器里到底有没有东西？
+document.getElementById('view-xxx').innerHTML.length   // 0 = loader 没跑或提前 return
+```
+
+**踩坑 67：单页多区块 → 一律改页签，别再纵向堆卡片**
+
+Agent 引擎初版把所有卡片（状态/轨迹/沙盒/工具/技能/试跑）纵向堆在一个页面里，一屏塞不下、接口并行发 5 个请求、移动端要滑很久。
+
+改成页签（复用已有 `.qq-tabs` + `.log-tab` 样式）后：
+- 一次只渲染一个 pane，接口按需请求，首屏快。
+- 结构：`loaders.xxx` 只画壳（标题 + 页签条 + `<div id="xxxPane">`），`renderPane()` 按当前 tab 分支渲染。
+- 页签状态存模块级变量 `var _xxxTab = 'overview'`，切页签时 `querySelectorAll('.log-tab')` 按索引 index 对齐切换 `on` 类。
+
+**踩坑 68：合并页面必须留旧路由别名**
+
+把「子Agent」合并进「Agent 引擎」时，把 `loaders.subagent` 直接删掉会让老书签/旧链接跳过来时白屏。正确做法：
+```js
+loaders.subagent = function(){ _av2Tab = 'subagent'; switchView('agentv2'); };
+```
+
+**踩坑 69：前端 api() 默认 15s 超时，Agent 试跑必须单独放宽**
+
+`api()` 默认 `timeout:15000`。Agent 试跑（含 LLM 规划 + 工具调用 + 沙盒执行）正常就要 30~60 秒，用默认值必然被 AbortController 中断并显示「网络错误」，看起来像功能坏了。
+调用必须显式传：`api(url, {method:'POST', body:..., timeout:180000})`。
