@@ -925,6 +925,43 @@ class Database(private val dbPath: String) {
             // v1.286 老库补列：end_reason（区分正常 COMPLETED vs 真断链）
             runCatching { st.executeUpdate("ALTER TABLE agent_runs ADD COLUMN end_reason TEXT NOT NULL DEFAULT ''") }.onFailure { }
 
+            // ★ v1.292 单模型订阅额度：货架包（管理员定义可购买的单模型额度包）
+            //   例：「DeepSeek-V3 · p3服务商 · 额度100万token · 6元」
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS model_sub_packs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL DEFAULT '',
+                    provider_id INTEGER NOT NULL DEFAULT 0,
+                    model_id TEXT NOT NULL DEFAULT '',
+                    quota_limit INTEGER NOT NULL DEFAULT 0,     -- 本包额度（token）
+                    price REAL NOT NULL DEFAULT 0,              -- 售价（元）
+                    days INTEGER NOT NULL DEFAULT 30,           -- 有效期（天），0=永久
+                    intro TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    sort INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                )"""
+            )
+            try { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_sub_packs_model ON model_sub_packs(model_id)") } catch (_: Exception) {}
+            // ★ v1.292 单模型订阅额度：用户已购实例（按 provider+model 维度独立额度池，priority 高过套餐额度）
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS model_subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    pack_id INTEGER NOT NULL DEFAULT 0,
+                    pack_name TEXT NOT NULL DEFAULT '',
+                    provider_id INTEGER NOT NULL DEFAULT 0,
+                    model_id TEXT NOT NULL DEFAULT '',
+                    quota_limit INTEGER NOT NULL DEFAULT 0,     -- 总额度（token）
+                    quota_used INTEGER NOT NULL DEFAULT 0,      -- 已用额度（token）
+                    price REAL NOT NULL DEFAULT 0,
+                    started_at INTEGER NOT NULL DEFAULT 0,
+                    expire_at INTEGER NOT NULL DEFAULT 0,       -- 0=永久
+                    enabled INTEGER NOT NULL DEFAULT 1
+                )"""
+            )
+            try { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_subs_user_model ON model_subscriptions(user_id, model_id)") } catch (_: Exception) {}
+
         }
     }
 
@@ -1661,6 +1698,40 @@ fun updateUserLogin(id: Long) {
         return true
     }
 
+    /** ★ v1.292 统一扣费入口：扣费优先级严格为
+     *  ① 单模型订阅额度（用户买的模型额度包，付费调用才消耗）
+     *  ② 套餐额度（users.quota_limit/quota_used）
+     *  ③ 余额（balance，按未抵扣 token 比例折算金额）
+     *  返回实际从余额扣走的金额（0 = 全部由额度抵扣 或 免费模型）。
+     *  绝不产生负余额：余额不足时只扣得起多少算多少（整笔跳过，保持原语义）。 */
+    fun chargeUsage(user: User, providerId: Long, modelId: String, tokens: Long, cost: Double, remark: String): Double {
+        // 免费模型（cost<=0，含单价 -1 永久免费）：不扣额度也不扣余额
+        if (cost <= 0) return 0.0
+        val totalTokens = if (tokens > 0) tokens else 1L
+        var remain = if (tokens > 0) tokens else 0L
+
+        // ① 单模型订阅额度（仅付费调用消耗，免费调用不吃用户买的包）
+        if (remain > 0) {
+            val usedSub = runCatching { consumeModelSubQuota(user.id, providerId, modelId, remain) }.getOrDefault(0L)
+            if (usedSub > 0) remain -= usedSub
+        }
+        // ② 套餐额度
+        if (remain > 0 && user.quotaLimit > 0) {
+            val left = (user.quotaLimit - user.quotaUsed).coerceAtLeast(0L)
+            if (left > 0) {
+                val take = minOf(left, remain)
+                runCatching { consumeQuota(user.id, take) }
+                remain -= take
+            }
+        }
+        // ③ 余额（按未抵扣比例折算金额）
+        if (remain > 0) {
+            val balCost = if (remain >= totalTokens) cost else cost * remain.toDouble() / totalTokens.toDouble()
+            if (balCost > 0 && deductBalance(user.id, balCost, remark)) return balCost
+        }
+        return 0.0
+    }
+
     /** ★ v1.192 消费分佣①：下级消费后给上级（inviter_id）返佣。
      *  在 deductBalance 成功后调用；按上级自己的 commissionRate 比例（默认10%）。
      *  上级不存在/是自己/比例为0 → 不派佣。返回是否派佣成功。 */
@@ -1782,6 +1853,150 @@ fun updateUserLogin(id: Long) {
         if (((row["builtin"] as? Number)?.toInt() ?: 0) == 1) return false  // 内置不可删
         stmt("DELETE FROM plan_defs WHERE code=?", code)
         return true
+    }
+
+    // ============ ★ v1.292 单模型订阅额度（model_sub_packs 货架 / model_subscriptions 已购） ============
+
+    private fun rowToPack(row: Map<String, Any?>): Map<String, Any?> = mapOf(
+        "id" to ((row["id"] as? Number)?.toLong() ?: 0L),
+        "name" to (row["name"] as? String ?: ""),
+        "providerId" to ((row["provider_id"] as? Number)?.toLong() ?: 0L),
+        "modelId" to (row["model_id"] as? String ?: ""),
+        "quotaLimit" to ((row["quota_limit"] as? Number)?.toLong() ?: 0L),
+        "price" to ((row["price"] as? Number)?.toDouble() ?: 0.0),
+        "days" to ((row["days"] as? Number)?.toInt() ?: 30),
+        "intro" to (row["intro"] as? String ?: ""),
+        "enabled" to (((row["enabled"] as? Number)?.toInt() ?: 1) == 1),
+        "sort" to ((row["sort"] as? Number)?.toInt() ?: 0)
+    )
+
+    /** 订阅货架列表（onlyEnabled=true 时只返回上架包） */
+    fun getSubPacks(onlyEnabled: Boolean = false): List<Map<String, Any?>> {
+        val sql = if (onlyEnabled) "SELECT * FROM model_sub_packs WHERE enabled=1 ORDER BY sort ASC, price ASC, id ASC"
+                  else "SELECT * FROM model_sub_packs ORDER BY sort ASC, price ASC, id ASC"
+        return query(sql).map { rowToPack(it) }
+    }
+
+    fun getSubPack(id: Long): Map<String, Any?>? =
+        query("SELECT * FROM model_sub_packs WHERE id=?", id).firstOrNull()?.let { rowToPack(it) }
+
+    /** 新建/编辑订阅货架包（id=0 为新建），返回包 id */
+    fun upsertSubPack(id: Long, name: String, providerId: Long, modelId: String, quotaLimit: Long,
+                      price: Double, days: Int, intro: String, enabled: Boolean, sort: Int): Long {
+        if (id > 0) {
+            stmt("UPDATE model_sub_packs SET name=?,provider_id=?,model_id=?,quota_limit=?,price=?,days=?,intro=?,enabled=?,sort=? WHERE id=?",
+                name, providerId, modelId, quotaLimit, price, days, intro, if (enabled) 1 else 0, sort, id)
+            return id
+        }
+        stmt("INSERT INTO model_sub_packs (name,provider_id,model_id,quota_limit,price,days,intro,enabled,sort,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            name, providerId, modelId, quotaLimit, price, days, intro, if (enabled) 1 else 0, sort, System.currentTimeMillis())
+        return lastInsertId()
+    }
+
+    fun deleteSubPack(id: Long): Boolean {
+        if (query("SELECT id FROM model_sub_packs WHERE id=?", id).isEmpty()) return false
+        stmt("DELETE FROM model_sub_packs WHERE id=?", id)
+        return true
+    }
+
+    /** 用户购买订阅包（扣余额 + 生成订阅实例）。返回订阅 id，失败返回 -1 */
+    fun purchaseSubPack(userId: Long, packId: Long, selfPay: Boolean = true): Long {
+        val pack = getSubPack(packId) ?: return -1
+        if (pack["enabled"] != true) return -1
+        val price = (pack["price"] as? Number)?.toDouble() ?: 0.0
+        val name = pack["name"] as? String ?: ""
+        if (selfPay && price > 0) {
+            if (!deductBalance(userId, price, "购买模型订阅·$name")) return -1
+        }
+        val now = System.currentTimeMillis()
+        val days = (pack["days"] as? Number)?.toInt() ?: 30
+        val expireAt = if (days <= 0) 0L else now + days * 24L * 3600 * 1000
+        stmt("INSERT INTO model_subscriptions (user_id,pack_id,pack_name,provider_id,model_id,quota_limit,quota_used,price,started_at,expire_at,enabled) VALUES (?,?,?,?,?,?,?,?,?,?,1)",
+            userId, packId, name,
+            (pack["providerId"] as? Number)?.toLong() ?: 0L,
+            pack["modelId"] as? String ?: "",
+            (pack["quotaLimit"] as? Number)?.toLong() ?: 0L,
+            0L, price, now, expireAt)
+        val subId = lastInsertId()
+        addOpLog(userId, getUserById(userId)?.username ?: "", "购买模型订阅", "$name（¥$price，额度${pack["quotaLimit"]}）", "")
+        return subId
+    }
+
+    /** 某用户全部订阅（含已用完/过期，供用户中心展示） */
+    fun getUserSubscriptions(userId: Long): List<Map<String, Any?>> =
+        query("SELECT * FROM model_subscriptions WHERE user_id=? ORDER BY id DESC", userId).map { row ->
+            mapOf(
+                "id" to ((row["id"] as? Number)?.toLong() ?: 0L),
+                "packId" to ((row["pack_id"] as? Number)?.toLong() ?: 0L),
+                "packName" to (row["pack_name"] as? String ?: ""),
+                "providerId" to ((row["provider_id"] as? Number)?.toLong() ?: 0L),
+                "modelId" to (row["model_id"] as? String ?: ""),
+                "quotaLimit" to ((row["quota_limit"] as? Number)?.toLong() ?: 0L),
+                "quotaUsed" to ((row["quota_used"] as? Number)?.toLong() ?: 0L),
+                "quotaLeft" to (((row["quota_limit"] as? Number)?.toLong() ?: 0L) - ((row["quota_used"] as? Number)?.toLong() ?: 0L)).coerceAtLeast(0L),
+                "price" to ((row["price"] as? Number)?.toDouble() ?: 0.0),
+                "startedAt" to ((row["started_at"] as? Number)?.toLong() ?: 0L),
+                "expireAt" to ((row["expire_at"] as? Number)?.toLong() ?: 0L),
+                "enabled" to (((row["enabled"] as? Number)?.toInt() ?: 1) == 1)
+            )
+        }
+
+    /** 管理员全量订阅（可选按用户过滤） */
+    fun getAllSubscriptions(limit: Int = 200): List<Map<String, Any?>> =
+        query("SELECT s.*, u.username AS uname FROM model_subscriptions s LEFT JOIN users u ON u.id=s.user_id ORDER BY s.id DESC LIMIT $limit").map { row ->
+            mapOf(
+                "id" to ((row["id"] as? Number)?.toLong() ?: 0L),
+                "userId" to ((row["user_id"] as? Number)?.toLong() ?: 0L),
+                "username" to (row["uname"] as? String ?: ""),
+                "packName" to (row["pack_name"] as? String ?: ""),
+                "providerId" to ((row["provider_id"] as? Number)?.toLong() ?: 0L),
+                "modelId" to (row["model_id"] as? String ?: ""),
+                "quotaLimit" to ((row["quota_limit"] as? Number)?.toLong() ?: 0L),
+                "quotaUsed" to ((row["quota_used"] as? Number)?.toLong() ?: 0L),
+                "price" to ((row["price"] as? Number)?.toDouble() ?: 0.0),
+                "expireAt" to ((row["expire_at"] as? Number)?.toLong() ?: 0L)
+            )
+        }
+
+    /** 扣某用户在该模型上的订阅额度，返回实际扣掉（消耗）的 token 数；无可用订阅返回 0 */
+    fun consumeModelSubQuota(userId: Long, providerId: Long, modelId: String, tokens: Long): Long {
+        if (tokens <= 0) return 0
+        val now = System.currentTimeMillis()
+        // 优先最早到期（先过期先用），同模型维度：优先精确 provider 匹配，其次同 modelId 任意服务商
+        val rows = query(
+            "SELECT * FROM model_subscriptions WHERE user_id=? AND model_id=? AND enabled=1 AND quota_used<quota_limit AND (expire_at=0 OR expire_at>?) ORDER BY expire_at ASC, id ASC",
+            userId, modelId, now
+        )
+        var remain = tokens
+        var used = 0L
+        for (r in rows) {
+            if (remain <= 0) break
+            val rid = (r["id"] as? Number)?.toLong() ?: continue
+            val rProvider = (r["provider_id"] as? Number)?.toLong() ?: 0L
+            if (providerId > 0 && rProvider > 0 && rProvider != providerId) continue
+            val limit = (r["quota_limit"] as? Number)?.toLong() ?: 0L
+            val usedNow = (r["quota_used"] as? Number)?.toLong() ?: 0L
+            val left = (limit - usedNow).coerceAtLeast(0L)
+            if (left <= 0) continue
+            val take = minOf(left, remain)
+            stmt("UPDATE model_subscriptions SET quota_used = quota_used + ? WHERE id=?", take, rid)
+            used += take
+            remain -= take
+        }
+        return used
+    }
+
+    /** 用户在某模型上的可用订阅额度总量（供前置检查/展示） */
+    fun getAvailableModelSubQuota(userId: Long, providerId: Long, modelId: String): Long {
+        val now = System.currentTimeMillis()
+        return query(
+            "SELECT * FROM model_subscriptions WHERE user_id=? AND model_id=? AND enabled=1 AND quota_used<quota_limit AND (expire_at=0 OR expire_at>?)",
+            userId, modelId, now
+        ).sumOf { r ->
+            val rProvider = (r["provider_id"] as? Number)?.toLong() ?: 0L
+            if (providerId > 0 && rProvider > 0 && rProvider != providerId) 0L
+            else (((r["quota_limit"] as? Number)?.toLong() ?: 0L) - ((r["quota_used"] as? Number)?.toLong() ?: 0L)).coerceAtLeast(0L)
+        }
     }
     // ============ 人格配置 ============
 
@@ -2752,6 +2967,8 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                                Triple("v1.292", "单模型订阅额度 + 计费优先级重构 + MCP 能力实装", "①计费优先级重构——扣费统一入口 Database.chargeUsage：①单模型订阅额度 → ②套餐额度 → ③余额按未抵 token 比例折算，免费调用(cost<=0)零扣减；GatewayProxy.recordUsage 改为委托 chargeUsage，分佣仅在 paidCost>0 时触发；前置检查同步放开（套餐额度有 / 该模型有订阅额度 / 余额足够 三者任一即放行），根治「买了订阅额度却被前置检查挡住」的错扣。②单模型订阅额度——新增 model_sub_packs（货架：名称/服务商/模型/额度/价格/时长/简介/启停/排序）+ model_subscriptions（实例：用户/包/额度上限/已用/有效期/启停）两表；新增 /api/sub-packs（用户看上架、管理员看全部）、/api/admin/sub-pack/save|delete、/api/sub-packs/buy（扣余额购买，管理员可指定目标用户）、/api/me/subscriptions、/api/admin/subscriptions；消费按 expire_at 升序先过期先扣，不足跨包累加；后台新增「模型额度」菜单与自购/管理页。③MCP 能力实装——此前 MCP 只有 mcp_list/mcp_call 两个泛化入口，模型不知道有哪些具体工具，且系统提示词为启动期常量根本注入不进动态清单；现改为 systemPrompt(db) 动态拼装（静态主体+实时能力清单），已启用 MCP 服务器的工具按 <服务器名>__<工具名> 形式注入清单（带 5 分钟进程内缓存 + 失败静默降级），沙盒新增 MCP 动态路由直调（参数自动按 JSON 解析，非 MCP 命名零侵入走原分支）；四渠道（内置聊天/QQ/微信/公众号）与子 Agent 全部改调 systemPrompt(db)，MCP 增删/插件热重载后立即生效。④验证：8/8 冒烟全通过（清单包含 MCP 工具/带来源标记/内置函数不丢/直调真实转发/服务器收到正确工具与参数/非 MCP 名不误伤/内置函数正常）。"),
+                                Triple("v1.291", "微信机器人听不懂话/做不成工作修复", "修复微信渠道「听不懂话、做不成工作」：①上下文与提示词注入对齐 QQ 侧追加式组装，不再 when 短路丢人格；②工具调度与执行结果回填链路补齐，回复收敛。"),
                                 Triple("v1.290", "安全统一防护层 + 真实时终端 + 智能体工作模式进化", "①新增 SecurityGuard.kt 统一安全层（292 行，零DB依赖）：IP 环形60秒滑窗限流（桶上限20000惰性清理）/ 登录防爆破同IP连续5次失败锁15分钟且在校验密码前拦截 / SSRF 校验（协议白名单+拒绝内网回环保留地址+拦十进制IP绕过2130706433+十六进制0x+禁URL内嵌认证+禁.local/.internal/.localhost）/ 入站token常量时间比较。②修复三个新漏洞：V4 /api/channels/{id}/inbound 的 secret 为空时直接放行导致免鉴权烧钱（现加限流60/min/IP+渠道id派生token校验）；V5 /api/skills/import 可SSRF内网（现加validateOutboundUrl+禁跟随重定向防302绕过+响应体2MB上限+20/min/IP限流）；V6 登录爆破只告警不锁定（现自动锁15分钟返回429并提示剩余次数）。③真实时终端：TerminalManager 异步任务改增量缓冲（读线程每读4KB立即写入线程安全缓冲，上限512KB，snapshot/deltaFrom 随时可取当前输出）；新增5接口 run-async启动返回taskId / stream SSE每300ms推增量（心跳防代理30s断连、单连接30分钟硬上限、额外接受?token=解决EventSource无法带Authorization头）/ async-status结构化轮询兜底 / async-list任务清单 / async-stop主动中止（SIGTERM→1.5s后SIGKILL）；后台终端视图新增实时终端面板（命令输入+滚动输出+状态标签+磁盘/内存/容器/负载/进程/测网速快捷按钮，SSE失败自动降级800ms轮询）；异步任务表加容量护栏（>60惰性清理、>200拒绝）并修正cleanupAsync计时口径（原来用startedAt导致长任务刚结束就被清）。④智能体工作模式进化 AgentWorkMode 五层：planFirst先规划（复杂请求产出6步内计划注入上下文）/ reflectEvery每4轮自检（已完成哪几步还差哪几步）/ selfHeal失败自愈（失败回灌结构化信息，同工具签名允许换参重试1次防死循环）/ planNudges未完成追问（looksFinished双判完成词vs待办词，最多追问2次）/ 无进展检测（连续2轮同签名触发换思路）。渠道差异：QQ/微信全开，内置聊天关规划与追问保自愈。"),
                                 Triple("v1.289", "紧急安全修复：关闭开放注册 + 收紧管理接口权限", "①V1 公开注册默认关闭：/api/auth/register 默认拒绝开放注册，仅邀请码或管理员 setConfig allow_public_register=true 可注册，杜绝「注册即得 shell」。②V2 Linux 系统接口收紧为仅管理员：/api/linux/distros|create|exec|sessions|delete 全部加 role==admin 校验，普通用户无法再经 proot 开 shell。③V3 网关配置接口仅管理员：/api/config GET 加 admin 校验，普通用户不再能读到服务商/密钥/余额等全局配置。背景：2026-12-03 检测到攻击 183.226.141.72 批量注册 probe* 账号后经 /api/linux/exec 开 shell。"),
                                 Triple("v1.288", "实测通道回写：checkbox 勾选状态与测速结果对齐", "①根因：模型编辑弹窗中 checkbox 勾选状态依赖 supportsVision/Audio/Video/Tool 四字段渲染，providerToMap 未输出这四个字段导致勾选状态丢失、与实际测速结果不一致。②修复：AdminApi.providerToMap 补 supportsVision/Audio/Video/Tool 四字段供前端渲染；测速逻辑末尾将本次实测通过的通道写回 database.updateModel(model.copy(supportsVision = visionOk, supportsAudio = audioOk, supportsVideo = videoOk, supportsTool = toolOk))，仅当任一字段与实测不一致时才更新。③日志：回写时打印 [SpeedTest] 回写实测通道 便于排查。"),

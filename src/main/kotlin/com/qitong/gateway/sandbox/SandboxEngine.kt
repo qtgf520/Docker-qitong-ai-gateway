@@ -68,11 +68,74 @@ object SandboxEngine {
         "weather_now", "translate", "news_top"   // ★ v1.218 实用内置：天气/翻译/新闻（免费无 key，开箱即用）
     )
 
-    /** ★ v1.250 能力清单 = 内置函数 + 已启用插件工具（每次请求动态拼，插件热重载后立即生效） */
-    private fun toolKnowledgeJson(): String {
+    /** ★ v1.250 能力清单 = 内置函数 + 已启用插件工具 + 已启用 MCP 服务器（每次请求动态拼，热重载后立即生效）
+     *  ★ v1.292 MCP 补全：原 MCP 能力只有 mcp_list/mcp_call 两个泛化入口，模型不知道具体有哪些 MCP 工具，
+     *    只能靠碰运气先 mcp_list 再猜。现按「已启用 MCP 服务器 → 每次抓工具清单」动态生成
+     *    `<服务器名>__<工具名>` 形式的可调用函数，模型可直接看到并调用，无需二次探查。
+     *    抓取带 5 分钟进程内缓存 + 失败静默降级（MCP 挂了不影响主流程）。 */
+    private fun toolKnowledgeJson(db: com.qitong.gateway.db.Database? = null): String {
         val base = JSONArray(KNOWLEDGE_JSON)
         runCatching { com.qitong.gateway.plugin.PluginManager.toolSpecs() }.getOrDefault(emptyList()).forEach { base.put(it) }
+        if (db != null) runCatching { mcpToolSpecs(db) }.getOrDefault(emptyList()).forEach { base.put(it) }
         return base.toString()
+    }
+
+    // MCP 工具清单缓存：serverId -> (抓取时间, JSONObject 列表)
+    @Volatile private var mcpSpecCacheAt = 0L
+    @Volatile private var mcpSpecCache: List<org.json.JSONObject> = emptyList()
+    private const val MCP_SPEC_TTL_MS = 5 * 60 * 1000L
+
+    /** 把已启用 MCP 服务器的工具转成「可被模型直接调用」的函数描述 */
+    private fun mcpToolSpecs(db: com.qitong.gateway.db.Database): List<org.json.JSONObject> {
+        val now = System.currentTimeMillis()
+        if (now - mcpSpecCacheAt < MCP_SPEC_TTL_MS && mcpSpecCache.isNotEmpty()) return mcpSpecCache
+        val out = mutableListOf<org.json.JSONObject>()
+        val servers = runCatching { McpClient.listEnabled(db) }.getOrDefault(emptyList())
+        for (srv in servers) {
+            val toolsJson = runCatching { McpClient.listToolsJson(srv) }.getOrNull() ?: continue
+            val tools = toolsJson.optJSONArray("tools") ?: continue
+            for (i in 0 until tools.length()) {
+                val t = tools.optJSONObject(i) ?: continue
+                val toolName = t.optString("name").ifBlank { continue }
+                val desc = t.optString("description").ifBlank { "MCP 工具" }.take(160)
+                val schemaText = t.optJSONObject("inputSchema")?.toString().orEmpty().take(300)
+                // 统一成 name / description / params / role / risk / returns 结构，与内置 func 完全一致
+                out.add(org.json.JSONObject()
+                    .put("function_name", "${srv.name}__$toolName")
+                    .put("desc", "[MCP·${srv.name}] $desc")
+                    .put("role", "user")
+                    .put("risk_level", "modify")
+                    .put("params", if (schemaText.isNotBlank()) "入参JSONSchema: $schemaText" else "无")
+                    .put("returns", "MCP 工具返回结果")
+                    .put("mcp_server", srv.name)
+                    .put("mcp_tool", toolName))
+            }
+        }
+        mcpSpecCache = out
+        mcpSpecCacheAt = now
+        return out
+    }
+
+    /** ★ v1.292 动态 MCP 工具直调：fn 形如 `服务器名__工具名` 时转发到对应 MCP 服务器。
+     *  非动态命名或服务器不存在返回 null（走原有分支），保证零侵入。 */
+    private suspend fun mcpCallIfDynamic(fn: String, args: Map<String, String>, db: com.qitong.gateway.db.Database): String? {
+        val idx = fn.indexOf("__")
+        if (idx <= 0 || idx >= fn.length - 2) return null
+        val srvName = fn.substring(0, idx)
+        val toolName = fn.substring(idx + 2)
+        val servers = runCatching { McpClient.listEnabled(db) }.getOrDefault(emptyList())
+        val srv = servers.firstOrNull { it.name == srvName } ?: return null
+        val argsJson = org.json.JSONObject()
+        args.forEach { (k, v) ->
+            if (k.isBlank()) return@forEach
+            // 尽量按 JSON 解析（数字/布尔/数组/对象），失败则当字符串
+            val parsed = runCatching { org.json.JSONTokener(v).nextValue() }.getOrNull()
+            if (parsed != null && (parsed is org.json.JSONObject || parsed is org.json.JSONArray ||
+                    parsed is Number || parsed is Boolean)) argsJson.put(k, parsed)
+            else argsJson.put(k, v)
+        }
+        return runCatching { McpClient.callTool(srv, toolName, argsJson) }
+            .getOrElse { "❌ MCP 工具调用失败（${srv.name}/$toolName）：${it.message}" }
     }
 
     /** 网关能力知识库（注入 qtai-sj 上下文用） */
@@ -258,8 +321,8 @@ object SandboxEngine {
     private fun param(name: String, required: Boolean, desc: String): JSONObject =
         JSONObject().put("name", name).put("required", required).put("desc", desc)
 
-    /** 沙盒专属 System Prompt（选中 qtai-sj 注入） */
-val SYSTEM_PROMPT: String = """
+    /** 沙盒 System Prompt 主体（静态，不含动态能力清单；能力清单由 systemPrompt(db) 拼在尾部） */
+    val PROMPT_BODY: String = """
 你是綦小桐，綦桐AI网关的智能助理，运行在 QQ 与微信双渠道，内置沙盒可调用网关全部功能。
 
 ## 第一步永远是：先听懂用户
@@ -305,8 +368,20 @@ E. 同一工具同一参数不要重复调用；查询类拿到的数据直接�
 - 收到消息先校验发送者身份权限，无权限操作直接拒绝并说明。
 
 ## 你内置网关能力知识库
-${toolKnowledgeJson()}
 """.trimIndent()
+    /** 进程内单例 DB（首次 systemPrompt(db) 传入时记住，供 SUBAGENT/心跳等无 DB 上下文调用） */
+    @Volatile private var cachedDb: com.qitong.gateway.db.Database? = null
+
+    /** ★ v1.292 动态 System Prompt：静态主体 + 实时能力清单（内置函数 + 插件工具 + 已启用 MCP 服务器工具）
+     *  每次组装请求时调用，MCP 增删/插件热重载后立即生效；不传 db 则退化为内置+插件清单。 */
+    fun systemPrompt(db: com.qitong.gateway.db.Database? = null): String {
+        val d = db ?: cachedDb
+        if (db != null) cachedDb = db
+        return PROMPT_BODY + "\n" + toolKnowledgeJson(d)
+    }
+
+    /** 兼容旧调用：无 DB 上下文时退化为静态主体 + 内置/插件清单 */
+    val SYSTEM_PROMPT: String get() = systemPrompt(cachedDb)
 
     /** 解析文本中的沙盒调用指令，兼容 4 种格式：
      *  1. [[沙盒:函数名(参数=值, ...)]]
@@ -431,7 +506,7 @@ ${toolKnowledgeJson()}
             val nlCalls = listOf(
                 Regex("""正在调用\s*[：:]\s*([a-zA-Z_][a-zA-Z0-9_]*)\((.*?)\)"""),     // 正在调用：sys_health()
                 Regex("""调用沙盒(?:执行|引擎|调度)?\s*[：: ]?\s*([a-zA-Z_][a-zA-Z0-9_]*)\((.*?)\)"""), // 调用沙盒执行 sys_health()
-                Regex("""(?:调用|执行|使用|准备调用)\s+(?:了)?\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)"""),  // 调用 sys_health()
+                Regex("""(?:调用|执行|使用|准备调用)\s+(?:了)?\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\\(([^)]*)\\)"""),  // 调用 sys_health()
                 Regex("""我需要调用\s*([a-zA-Z_][a-zA-Z0-9_]*)\((.*?)\)""")            // 我需要调用 sys_health()
             )
             for (nl in nlCalls) {
@@ -443,6 +518,34 @@ ${toolKnowledgeJson()}
                         if (KNOWN_FNS.contains(fn)) result.add(fn to args)
                     }
                 }
+            }
+        }
+        // v1.291 新增格式 8/9：原生 <tool_call> ... function=fn(args) 与裸 function=fn 与 {"name":"fn","arguments":{...}}
+        runCatching {
+            val tcBlocks = Regex("(?is)<tool[_\\s]*call\\s*>([\\s\\S]*?)</tool[_\\s]*call\\s*>")
+            tcBlocks.findAll(text).forEach { mm ->
+                val inner = mm.groupValues[1]
+                Regex("function\\s*=\\s*([a-zA-Z_][a-zA-Z0-9_]*)\\s*\\(([^)]*)\\)").findAll(inner).forEach { f ->
+                    if (result.none { it.first == f.groupValues[1] }) result.add(f.groupValues[1] to parseArgs(f.groupValues[2]))
+                }
+                Regex("function\\s*=\\s*([a-zA-Z_][a-zA-Z0-9_]*)").findAll(inner).forEach { f ->
+                    if (result.none { it.first == f.groupValues[1] }) result.add(f.groupValues[1] to emptyMap())
+                }
+                runCatching {
+                    val jo = JSONObject(inner.trim())
+                    val nm = jo.optString("name").ifBlank { jo.optString("function") }
+                    if (nm.isNotBlank()) {
+                        val am = mutableMapOf<String, String>()
+                        jo.optJSONObject("arguments")?.keys()?.forEach { k -> am[k] = jo.getJSONObject("arguments").optString(k) }
+                        if (result.none { it.first == nm }) result.add(nm to am)
+                    }
+                }
+            }
+        }
+        // v1.291 兜底：裸 function=fn(args) 行（无 tool_call 包裹，部分模型直接吐）
+        runCatching {
+            Regex("(?im)^\\s*function\\s*=\\s*([a-zA-Z_][a-zA-Z0-9_]*)\\s*\\(([^)]*)\\)").findAll(text).forEach { f ->
+                if (result.none { it.first == f.groupValues[1] }) result.add(f.groupValues[1] to parseArgs(f.groupValues[2]))
             }
         }
         // ★ v77 过滤无意义函数名（模型误输出的字段名，不是真实沙盒函数）
@@ -502,9 +605,17 @@ ${toolKnowledgeJson()}
         // ★ v1.169 关键新增：移除自然语言调用描述（不在原 cleanFunctionTags 处理范围 → 重复执行根因）
         out = out.replace(Regex("""正在调用\s*[：:]\s*([a-zA-Z_][a-zA-Z0-9_]*)\([^)]*\)"""), "")
         out = out.replace(Regex("""调用沙盒(?:执行|引擎|调度)?\s*[：: ]?\s*([a-zA-Z_][a-zA-Z0-9_]*)\([^)]*\)"""), "")
-        out = out.replace(Regex("""(?:调用|执行|使用|准备调用)\s+(?:了)?\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)"""), "")
+        out = out.replace(Regex("""(?:调用|执行|使用|准备调用)\s+(?:了)?\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\\(([^)]*)\\)"""), "")
         out = out.replace(Regex("""我需要调用\s*([a-zA-Z_][a-zA-Z0-9_]*)\([^)]*\)"""), "")
-        return out.trim()
+        // v1.291 修复线上泄漏（2026-12-04 weixin_logs 1474/1435 实测）：推理标签残留 + 原生 tool_call 泄漏
+        out = out.replace(Regex("(?is)<(?:thinking|think|reasoning|分析|推理)>[\\s\\S]*?</(?:thinking|think|reasoning|分析|推理)>"), "")
+        out = out.replace(Regex("(?i)</?(?:thinking|think|reasoning|分析|推理)\\s*/?>"), "")
+        out = out.replace(Regex("(?is)<tool[_\\s]*call\\s*>[\\s\\S]*?</tool[_\\s]*call\\s*>"), "")
+        out = out.replace(Regex("(?i)</?tool[_\\s]*call\\s*/?>"), "")
+        out = out.replace(Regex("(?im)^\\s*function\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*.*$"), "")
+        out = out.replace(Regex("""function\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\([^)]*\)"""), "")
+        out = out.replace(Regex("【[^】]{0,20}执行结果】"), "")
+        return out.trim().replace(Regex("\\n{3,}"), "\n\n")
     }
 
     /**
@@ -663,6 +774,8 @@ ${toolKnowledgeJson()}
         val result = try {
             // ★ v1.166 沙盒稳定性：35s 超时保护——任何函数卡住都会返回超时提示而不是挂死沙盒（Agent 循环因此丢结果=「沙盒死了」根因）
             kotlinx.coroutines.withTimeout(35_000L) {
+                // ★ v1.292 MCP 动态工具直调：模型看到的是 `<服务器名>__<工具名>`，命中则直接转发到对应 MCP 服务器
+                mcpCallIfDynamic(fn, args, db)?.let { return@withTimeout it }
                 when (fn) {
                     "help" -> "📚 沙盒可用能力：\n" + parseKnowledgeBrief()
                     "update_logs" -> {

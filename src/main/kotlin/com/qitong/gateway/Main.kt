@@ -3800,6 +3800,70 @@ fun Application.moduleWeb(database: Database) {
                 AdminApi.ok(call, null, "套餐已删除")
             } else AdminApi.fail(call, "内置套餐不可删除", 400)
         }
+        // ★ v1.292 单模型订阅额度：货架（用户看已上架 / 管理员看全部）
+        get("/api/sub-packs") {
+            val u = call.requireAuth(database) ?: return@get
+            val onlyEnabled = u.role != "admin"
+            AdminApi.ok(call, database.getSubPacks(onlyEnabled), "ok")
+        }
+        // 管理员新增/编辑订阅货架包
+        post("/api/admin/sub-pack/save") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val modelId = body["modelId"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (name.isBlank()) { AdminApi.fail(call, "请填写包名称", 400); return@post }
+            if (modelId.isBlank()) { AdminApi.fail(call, "请选择模型", 400); return@post }
+            val providerId = body["providerId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val quotaLimit = body["quotaLimit"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            if (quotaLimit <= 0) { AdminApi.fail(call, "额度必须大于 0", 400); return@post }
+            val price = body["price"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
+            val days = body["days"]?.jsonPrimitive?.content?.toIntOrNull() ?: 30
+            val intro = body["intro"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val enabled = body["enabled"]?.jsonPrimitive?.content?.toBoolean() ?: true
+            val sort = body["sort"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
+            val pid = database.upsertSubPack(id, name, providerId, modelId, quotaLimit, price, days, intro, enabled, sort)
+            database.addOpLog(u.id, u.username, "保存模型订阅包", "$name（$modelId 额度$quotaLimit ¥$price）", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("id" to pid), "订阅包已保存")
+        }
+        // 管理员删除订阅货架包
+        post("/api/admin/sub-pack/delete") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            if (id <= 0) { AdminApi.fail(call, "参数无效", 400); return@post }
+            if (database.deleteSubPack(id)) {
+                database.addOpLog(u.id, u.username, "删除模型订阅包", "包 #$id", call.request.local.remoteHost)
+                AdminApi.ok(call, null, "订阅包已删除")
+            } else AdminApi.fail(call, "订阅包不存在", 400)
+        }
+        // 用户购买订阅包（扣自己余额；管理员可为指定用户开通）
+        post("/api/sub-packs/buy") {
+            val u = call.requireAuth(database) ?: return@post
+            val body = call.receive<JsonObject>()
+            val packId = body["packId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            if (packId <= 0) { AdminApi.fail(call, "请选择额度包", 400); return@post }
+            val targetId = body["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: u.id
+            if (targetId != u.id && u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val selfPay = (targetId == u.id)
+            val subId = database.purchaseSubPack(targetId, packId, selfPay)
+            if (subId < 0) { AdminApi.fail(call, "购买失败（余额不足或订阅包已下架）", 400); return@post }
+            AdminApi.ok(call, mapOf("subscriptionId" to subId, "balance" to database.getUserBalance(targetId)), "购买成功")
+        }
+        // 我的订阅额度列表
+        get("/api/me/subscriptions") {
+            val u = call.requireAuth(database) ?: return@get
+            AdminApi.ok(call, database.getUserSubscriptions(u.id), "ok")
+        }
+        // 管理员查看全部订阅记录
+        get("/api/admin/subscriptions") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@get }
+            AdminApi.ok(call, database.getAllSubscriptions(), "ok")
+        }
         // 我的分销信息（邀请码/邀请人数/累计佣金）——空码自动生成并持久化
         get("/api/me/distribution") {
             val u = call.requireAuth(database) ?: return@get

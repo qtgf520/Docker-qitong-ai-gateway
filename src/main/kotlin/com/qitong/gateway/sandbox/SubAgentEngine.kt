@@ -113,7 +113,7 @@ object SubAgentEngine {
         var lastStep = ""
 
         // 子 Agent 系统提示（聚焦任务、自主调工具、干完才停）
-        val subPrompt = com.qitong.gateway.sandbox.SandboxEngine.SYSTEM_PROMPT +
+        val subPrompt = com.qitong.gateway.sandbox.SandboxEngine.systemPrompt(db) +
             "\n\n【子Agent任务模式】你现在是一个专注执行子任务的智能体。任务：$taskDesc\n" +
             "规则：1. 自主拆解步骤并用沙盒工具真执行（不编造）；2. 需要数据就调工具获取；3. 全部干完输出最终结论（含关键结果数字/事实）；4. 只输出最终结论，不要复述过程。\n"
 

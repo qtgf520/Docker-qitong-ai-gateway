@@ -1334,6 +1334,99 @@ window.delPlan = function(code){
   if(r.code===0){ toast(r.msg, true); loaders.plans(); } else toast(r.msg, false);
  });
 };
+// ===== v1.292 模型额度（单模型订阅额度包） =====
+loaders.subs = function(){
+ var box = $('view-subs'); if(!box) return;
+ box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:40px">加载中...</div>';
+ api('/api/auth/me').then(function(me){
+  var isAdmin = !!(me && me.code===0 && me.data && me.data.role==='admin');
+  renderSubsPage(box, isAdmin);
+ }).catch(function(){ renderSubsPage(box, false); });
+};
+function renderSubsPage(box, isAdmin){
+ api('/api/sub-packs').then(function(r){
+  var packs = (r && r.data) || [];
+  var cards = packs.map(function(p){
+   var per = (p.quotaLimit>0 && p.price>0) ? ('¥'+(p.price/p.quotaLimit*1000000).toFixed(2)+' / 百万token') : '';
+   return '<div class="card" style="margin-bottom:10px"><h3 style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">'+
+    '<span>'+esc(p.name||'未命名')+'</span><span class="badge '+(p.enabled?'green':'red')+'">'+(p.enabled?'上架':'下架')+'</span></h3>'+
+    '<div style="color:var(--muted);font-size:12px;margin:4px 0 8px">模型：'+esc(p.modelId||'—')+'　服务商ID：'+(p.providerId||'任意')+'</div>'+
+    '<div style="font-size:13px;line-height:1.9">额度：<b>'+(p.quotaLimit||0)+'</b> token　价格：<b>¥'+(p.price||0).toFixed(2)+'</b>　有效期：'+((p.days||0)>0?(p.days+' 天'):'永久')+'　'+(per?('<span style="color:var(--muted)">'+per+'</span>'):'')+'</div>'+
+    (p.intro?('<div style="color:var(--muted);font-size:12px;margin-top:6px">'+esc(p.intro)+'</div>'):'')+
+    '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">'+
+     '<button class="btn" onclick="buySubPack('+(p.id)+')">立即购买</button>'+
+     (isAdmin?('<button class="btn-ghost" onclick="editSubPack('+(p.id)+')">编辑</button><button class="btn-ghost" style="color:var(--red)" onclick="delSubPack('+(p.id)+')">删除</button>'):'')+
+    '</div></div>';
+  }).join('');
+  var mine = '<div class="card"><h3>我的模型额度</h3><div id="mySubs" style="color:var(--muted);font-size:12px">加载中...</div></div>';
+  var adminBtn = isAdmin ? '<div class="card"><h3 style="display:flex;justify-content:space-between;align-items:center">订阅包管理 <button class="btn" onclick="editSubPack()">+ 新增额度包</button></h3><div style="color:var(--muted);font-size:12px">管理员可定义「某服务商某模型 + 额度 + 价格」的额度包，用户购买后调用该模型优先抵扣额度。</div></div>' : '';
+  box.innerHTML = adminBtn + mine +
+   '<div class="card"><h3>额度包货架</h3>'+(cards||'<div style="color:var(--muted);padding:12px">暂无可购买的额度包</div>')+'</div>';
+  loadMySubs();
+ });
+};
+function loadMySubs(){
+ var el = $('mySubs'); if(!el) return;
+ api('/api/me/subscriptions').then(function(r){
+  var list = (r && r.data) || [];
+  if(!list.length){ el.innerHTML = '<div style="padding:8px">还没有购买任何模型额度包。</div>'; return; }
+  var rows = list.map(function(s){
+   var pct = s.quotaLimit>0 ? Math.min(100, Math.round(s.quotaUsed/s.quotaLimit*100)) : 0;
+   var expired = s.expireAt>0 && s.expireAt < Date.now();
+   return '<tr><td>'+esc(s.packName||'')+'</td><td>'+esc(s.modelId||'')+'</td><td>'+fmtNum(s.quotaLeft)+' / '+fmtNum(s.quotaLimit)+'</td><td>'+
+    '<div style="background:var(--bg2,#333);border-radius:4px;height:6px;width:80px;overflow:hidden"><div style="height:6px;width:'+pct+'%;background:var(--cyan,#06B6D4)"></div></div></td><td>'+
+    (s.expireAt>0 ? new Date(s.expireAt).toLocaleDateString() : '永久')+(expired?' <span class="badge red">已过期</span>':'')+'</td></tr>';
+  }).join('');
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>额度包</th><th>模型</th><th>剩余/总额</th><th>进度</th><th>到期</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+ });
+}
+window.buySubPack = function(id){
+ api('/api/sub-packs').then(function(r){
+  var pack = ((r&&r.data)||[]).find(function(x){return x.id===id;}) || {};
+  var price = (pack.price||0).toFixed(2);
+  if(!confirm('确认购买「'+(pack.name||'')+'」？\n额度 '+(pack.quotaLimit||0)+' token，价格 ¥'+price+'\n将从你的余额中扣除。')) return;
+  api('/api/sub-packs/buy', { method:'POST', body: { packId: id } }).then(function(rr){
+   if(rr.code===0){ toast('购买成功，额度已到账', true); loadMySubs(); } else toast(rr.msg||'购买失败', false);
+  });
+ });
+};
+window.editSubPack = function(id){
+ var doEdit = function(packs){
+  var p = id ? (packs.find(function(x){return x.id===id;})||{}) : {};
+  api('/api/models').then(function(mr){
+   var models = (mr&&mr.data)||[];
+   var opts = models.map(function(m){
+    var key = (m.providerId||0)+'::'+m.modelId;
+    var sel = (p.providerId===m.providerId && p.modelId===m.modelId) ? ' selected' : '';
+    return '<option value="'+esc(key)+'"'+sel+'>'+esc(m.displayName||m.modelId)+'（P'+(m.providerId||0)+'）</option>';
+   }).join('');
+   var html = [
+    '<div class="form-row"><label>额度包名称</label><input id="spName" class="input" value="'+esc(p.name||'')+'" placeholder="例：DeepSeek-V3 百万token包"></div>',
+    '<div class="form-row"><label>绑定模型</label><select id="spModel" class="input">'+opts+'</select></div>',
+    '<div class="form-row"><label>额度（token）</label><input id="spQuota" class="input" type="number" value="'+(p.quotaLimit||1000000)+'"></div>',
+    '<div class="form-row"><label>价格（元）</label><input id="spPrice" class="input" type="number" step="0.01" value="'+(p.price||6)+'"></div>',
+    '<div class="form-row"><label>有效期（天，0=永久）</label><input id="spDays" class="input" type="number" value="'+(p.days!==undefined?p.days:30)+'"></div>',
+    '<div class="form-row"><label>排序（小在前）</label><input id="spSort" class="input" type="number" value="'+(p.sort||0)+'"></div>',
+    '<div class="form-row"><label>介绍</label><textarea id="spIntro" class="input" rows="2">'+esc(p.intro||'')+'</textarea></div>',
+    '<div class="form-row"><label><input type="checkbox" id="spEnabled"'+(p.enabled!==false?' checked':'')+'>上架售卖</label></div>'
+   ].join('');
+   openModal(id?'编辑额度包':'新增额度包', html, function(){
+    var mv = $('spModel').value.split('::');
+    var body = { id: id||0, name: $('spName').value.trim(), providerId: parseInt(mv[0])||0, modelId: mv[1]||'', quotaLimit: parseInt($('spQuota').value)||0, price: parseFloat($('spPrice').value)||0, days: parseInt($('spDays').value)||0, intro: $('spIntro').value.trim(), enabled: $('spEnabled').checked, sort: parseInt($('spSort').value)||0 };
+    api('/api/admin/sub-pack/save', { method:'POST', body: body }).then(function(rr){
+     if(rr.code===0){ toast(rr.msg, true); closeModal(); loaders.subs(); } else toast(rr.msg, false);
+    });
+   });
+  });
+ };
+ if(id){ api('/api/sub-packs').then(function(r){ doEdit((r&&r.data)||[]); }); } else { doEdit([]); }
+};
+window.delSubPack = function(id){
+ if(!confirm('确定删除该额度包？（已购买用户的额度不受影响）')) return;
+ api('/api/admin/sub-pack/delete', { method:'POST', body: { id: id } }).then(function(r){
+  if(r.code===0){ toast(r.msg, true); loaders.subs(); } else toast(r.msg, false);
+ });
+};
 // ===== v1.146 卡密中心页（管理员） =====
 loaders.cards = function(){
  var box = $('view-cards'); if(!box) return;

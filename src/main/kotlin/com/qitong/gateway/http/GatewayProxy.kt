@@ -677,15 +677,16 @@ class GatewayProxy(private val database: Database) {
             val effRequestedPrice = if (requestedPrice <= 0) 0.0
                 else applyPricingRule(requestedPrice, modelId, ownerUser.role)
             val requestedPaid = effRequestedPrice > 0
-            if (requestedPaid && (ownerUser.quotaLimit <= 0 || ownerUser.quotaUsed >= ownerUser.quotaLimit)) {
+            // ★ v1.292 可用性判定：套餐额度未用尽 或 有该模型订阅额度 → 放行，无需余额
+            val hasQuotaLeft = ownerUser.quotaLimit > 0 && ownerUser.quotaUsed < ownerUser.quotaLimit
+            val subQuotaLeft = if (!hasQuotaLeft && requestedPaid) {
+                runCatching { database.getAvailableModelSubQuota(ownerUser.id, 0L, modelId) }.getOrDefault(0L)
+            } else 0L
+            if (requestedPaid && !hasQuotaLeft && subQuotaLeft <= 0) {
                 val bal = database.getUserBalance(ownerUser.id)
                 val estCost = 0.001 * effRequestedPrice * com.qitong.gateway.http.PricingTable.OUTPUT_MULTIPLIER
-                if (ownerUser.quotaLimit > 0 || bal < estCost) {
-                    val hint = if (ownerUser.quotaLimit > 0) {
-                        "您的套餐额度已用尽（已用 ${ownerUser.quotaUsed}/${ownerUser.quotaLimit} tokens），请升级套餐或充值后再使用。"
-                    } else {
-                        "您的余额不足（当前 ¥${"%.2f".format(bal)}），请先充值后再使用。模型 ${requestedModel!!.modelId} 为付费模型，需要余额才能调用。"
-                    }
+                if (bal < estCost) {
+                    val hint = "您的余额不足（当前 ¥${"%.2f".format(bal)}），请先充值、购买该模型额度包或升级套餐后再使用。模型 ${requestedModel?.modelId ?: modelId} 为付费模型。"
                     if (stream) {
                         call.response.headers.append("Content-Type", "text/event-stream; charset=utf-8")
                         call.response.headers.append("Cache-Control", "no-cache")
@@ -1109,58 +1110,42 @@ val targetModel = usedList[idx]
             val cost = estTokens / 1_000_000.0 * effPrice * PricingTable.OUTPUT_MULTIPLIER
             val userId = ownerUser?.id ?: 0
 
-            // 商业化扣款：付费模型扣自己余额（精确到分，余额不足则不扣不产生负数）；免费模型不扣
+            // ★ v1.292 统一扣费（优先级：单模型订阅额度 → 套餐额度 → 余额）
+            //   免费模型（cost<=0）不扣任何额度/余额
+            var paidCost = 0.0
             if (ownerUser != null) {
-                if (ownerUser.quotaLimit > 0) {
-                    // 有额度上限：扣额度
-                    database.consumeQuota(ownerUser.id, estTokens)
-                } else if (cost > 0) {
-                    // 余额体制：付费模型扣余额（精确 BigDecimal；余额不足则跳过，不产生负数）★v1.107 备注带模型名对账
-                    if (!database.deductBalance(ownerUser.id, cost, "模型调用扣费·${model.displayName}（${model.modelId}）")) {
-                        // 余额不足：本次不扣费（调用已成功返回，但记录cost=0）
-                        database.addTokenUsage(
-                            TokenUsage(
-                                modelKey = "${model.providerId}::${model.modelId}",
-                                modelName = model.displayName,
-                                providerId = model.providerId,
-                                promptTokens = promptTokens.toLong(),
-                                completionTokens = completionTokens.toLong(),
-                                totalTokens = totalTokens.toLong(),
-                                 uploadBytes = uploadBytes,
-                                 downloadBytes = downloadBytes,
-                                 apiKeyLabel = apiKeyLabel,
-                                 userId = userId,
-                                 cost = 0.0
-                             )
-                         )
-                         return
-                     }
-                     // ★ v1.192 消费分佣（扣费成功后才触发，双通道）：
-                     //  ① 下级消费 → 上级（inviter_id）按佣金比例返佣
-                     runCatching { database.payConsumeCommission(ownerUser.id, cost, "模型调用·${model.modelId}") }
-                     //  ② 别人用了我添加的模型（model.ownerId>0）→ 归属者按佣金比例分成
-                     if (model.ownerId > 0 && model.ownerId != ownerUser.id) {
-                         runCatching { database.payModelOwnerShare(model.ownerId, ownerUser.id, cost, "${model.displayName}（${model.modelId}）") }
-                     }
-                 }
-                 // cost == 0 → 免费模型，不扣费
-             }
+                paidCost = runCatching {
+                    database.chargeUsage(
+                        ownerUser, model.providerId, model.modelId, estTokens, cost,
+                        "模型调用扣费·${model.displayName}（${model.modelId}）"
+                    )
+                }.getOrDefault(0.0)
+                // ★ v1.192 消费分佣（仅真实扣了余额才触发，双通道）：
+                //  ① 下级消费 → 上级（inviter_id）按佣金比例返佣
+                //  ② 别人用了我添加的模型（model.ownerId>0）→ 归属者按佣金比例分成
+                if (paidCost > 0) {
+                    runCatching { database.payConsumeCommission(ownerUser.id, paidCost, "模型调用·${model.modelId}") }
+                    if (model.ownerId > 0 && model.ownerId != ownerUser.id) {
+                        runCatching { database.payModelOwnerShare(model.ownerId, ownerUser.id, paidCost, "${model.displayName}（${model.modelId}）") }
+                    }
+                }
+            }
 
-             database.addTokenUsage(
-                 TokenUsage(
-                     modelKey = "${model.providerId}::${model.modelId}",
-                     modelName = model.displayName,
-                     providerId = model.providerId,
-                     promptTokens = promptTokens.toLong(),
-                     completionTokens = completionTokens.toLong(),
-                     totalTokens = totalTokens.toLong(),
-                     uploadBytes = uploadBytes,
-                     downloadBytes = downloadBytes,
-                     apiKeyLabel = apiKeyLabel,
-                     userId = userId,
-                     cost = cost
-                 )
-             )
+            database.addTokenUsage(
+                TokenUsage(
+                    modelKey = "${model.providerId}::${model.modelId}",
+                    modelName = model.displayName,
+                    providerId = model.providerId,
+                    promptTokens = promptTokens.toLong(),
+                    completionTokens = completionTokens.toLong(),
+                    totalTokens = totalTokens.toLong(),
+                    uploadBytes = uploadBytes,
+                    downloadBytes = downloadBytes,
+                    apiKeyLabel = apiKeyLabel,
+                    userId = userId,
+                    cost = paidCost
+                )
+            )
          } catch (_: Exception) {}
     }
 

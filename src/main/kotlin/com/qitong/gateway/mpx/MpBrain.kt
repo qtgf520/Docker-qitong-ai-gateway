@@ -64,7 +64,7 @@ object MpBrain {
         }
 
         try {
-            val sandboxPrompt = com.qitong.gateway.sandbox.SandboxEngine.SYSTEM_PROMPT
+            val sandboxPrompt = com.qitong.gateway.sandbox.SandboxEngine.systemPrompt(db)
             val sysFull = if (systemPrompt.isNotBlank()) "$sandboxPrompt\n\n【公众号人设】$systemPrompt" else sandboxPrompt
 
             var content = userText

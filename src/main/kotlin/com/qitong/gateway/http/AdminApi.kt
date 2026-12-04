@@ -1098,7 +1098,7 @@ private fun providerToMap(p: Provider) = mapOf(
         //   此前内置聊天只在 QQ/微信注入沙盒提示词，AdminApi.chat 漏了，导致内置聊天模型看不到任何工具、从不输出调用标签
         messages.add(0, buildJsonObject {
             put("role", JsonPrimitive("system"))
-            put("content", JsonPrimitive(com.qitong.gateway.sandbox.SandboxEngine.SYSTEM_PROMPT))
+            put("content", JsonPrimitive(com.qitong.gateway.sandbox.SandboxEngine.systemPrompt(database)))
         })
         if (persona != null && (persona.name.isNotBlank() || persona.background.isNotBlank())) {
             val sb = StringBuilder()

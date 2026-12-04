@@ -36,6 +36,8 @@ object WeixinBotManager {
     private var db: Database? = null
     private var gatewayPort = 18889
     @Volatile private var watchdogStarted = false
+    /** v1.291 状态日志节流记录（botId -> 上次写 bot_status 的时间） */
+    private val statusLoggedAt = ConcurrentHashMap<Long, Long>()
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -165,9 +167,13 @@ object WeixinBotManager {
             api = api,
             onMessage = { msg -> runCatching { handleMessage(bot, msg) } },
             onStatusChange = { s, err ->
+                val prevSt = state.status
                 state.status = s; state.lastError = err
                 if (s == WeixinBotStatus.ONLINE) state.readyAt = System.currentTimeMillis()
-                // ★ v69e 状态写日志（后台可看连接过程）
+                // v1.291 修复日志洪水：长轮询每轮成功都回调 ONLINE，线上已累积 500万+行 bot_status；改为状态变化或 30s 节流才写
+                val nowTs = System.currentTimeMillis()
+                if (prevSt != s || nowTs - (statusLoggedAt[bot.id] ?: 0L) >= 30_000L) {
+                    statusLoggedAt[bot.id] = nowTs
                 runCatching {
                     val msg = when (s) {
                         WeixinBotStatus.ONLINE -> "✅ 微信bot已连接（长轮询在线）"
@@ -178,6 +184,7 @@ object WeixinBotManager {
                         WeixinBotStatus.LOGIN_WAIT -> "等待扫码确认"
                     }
                     db?.addWeixinLog(bot.id, "", "bot_status", msg, 0)
+                }
                 }
             }
         )
@@ -302,8 +309,10 @@ object WeixinBotManager {
         }
         // ★ v71 微信大消息自动分段推送（消息上限约 2000 字符，超长切段逐条发不丢信息）
         // ★ v1.133 发送异常保护：推送失败不中断 AI 思考/工具执行，记日志继续
-        val send = { text: String ->
+        val send = { rawText: String ->
             try {
+                // v1.291 入口统一清洗：防推理标签/tool_call/函数调用语法泄漏给用户
+                val text = com.qitong.gateway.sandbox.SandboxEngine.cleanCallTags(rawText).ifBlank { rawText.trim() }
                 runCatching { d.addPlatformMessage("weixin", bot.id, msg.from, "", "out", text, bot.aiModel) }
                 val pieces = splitMessage(text)
                 pieces.forEach { p ->
@@ -657,7 +666,7 @@ object WeixinBotManager {
         // ★ v71 人设优先：用户设置的 systemPrompt 始终注入（沙盒时追加到提示词后，不被覆盖）
         val userPrompt = bot.systemPrompt.trim()
         var baseSys = if (sandboxOn) {
-            val sb = com.qitong.gateway.sandbox.SandboxEngine.SYSTEM_PROMPT
+            val sb = com.qitong.gateway.sandbox.SandboxEngine.systemPrompt(d)
             if (userPrompt.isNotBlank()) sb + "\n\n【机器人主人设定（必须严格遵守）】\n" + userPrompt else sb
         } else {
             userPrompt.ifBlank { "你是綦桐小助理，运行在綦桐AI网关微信渠道。" }
@@ -1323,10 +1332,14 @@ object WeixinBotManager {
                         messages = msgs,
                         gatewayPort = gatewayPort,
                         onHumanLine = { line ->
-                            if (com.qitong.gateway.sandbox.StreamChatEngine.isHumanActionLine(line)) {
-                                val sp = line.removePrefix("好的").removePrefix("嗯").removePrefix("好").trim()
-                                val spc = sp.trimStart('，', '。', '、', '；', '：', ',', '.', '!', '?', '～', '~', ' ')
-                                if (spc.isNotEmpty() && spc.length < 80 && spc != lastSpoken) {
+                            if (com.qitong.gateway.sandbox.StreamChatEngine.isHumanActionLine(line) &&
+                                com.qitong.gateway.sandbox.StreamChatEngine.isGoodThoughtLine(line)) {
+                                val spc = com.qitong.gateway.sandbox.StreamChatEngine.sanitizeHumanLine(line)
+                                    .removePrefix("好的").removePrefix("嗯").removePrefix("好").trim()
+                                    .trimStart('，', '。', '、', '；', '：', ',', '.', '!', '?', '～', '~', ' ')
+                                // v1.291 过滤空承诺式思考（对齐 QQ）
+                                val emptyTalk = spc.length < 50 && (isPromiseOnly(spc) || continueIntent(spc))
+                                if (spc.isNotEmpty() && !emptyTalk && spc.length < 80 && spc != lastSpoken) {
                                     lastSpoken = spc
                                     pSend("💭 $spc")
                                 }
@@ -1357,10 +1370,15 @@ object WeixinBotManager {
         val onEvent: (com.qitong.gateway.agent.AgentEvent) -> Unit = { ev ->
             when (ev) {
                 is com.qitong.gateway.agent.AgentEvent.HumanLine -> {
-                    val t = ev.text.trim()
-                    if (t.length >= 2 && t != lastSpoken && !t.contains("工具执行结果")) {
-                        lastSpoken = t
-                        pSend("💭 $t")
+                    // v1.291 质量门控：计划清单不整段推（防刷屏）、空承诺不推、标签残留先清洗
+                    val raw = ev.text
+                    val isPlan = raw.contains("执行计划") || raw.contains("自检") || raw.contains("还有未完成步骤")
+                    val t = com.qitong.gateway.sandbox.StreamChatEngine.sanitizeHumanLine(raw)
+                    val emptyTalk = t.length < 50 && (isPromiseOnly(t) || continueIntent(t))
+                    val oneLine = t.replace(Regex("\\s*\\n\\s*"), " · ").take(120)
+                    if (!isPlan && oneLine.length >= 3 && !emptyTalk && oneLine != lastSpoken && !oneLine.contains("工具执行结果")) {
+                        lastSpoken = oneLine
+                        pSend("💭 $oneLine")
                     }
                 }
                 is com.qitong.gateway.agent.AgentEvent.ToolStart -> {
@@ -1423,6 +1441,9 @@ object WeixinBotManager {
             content = if (executedCalls) "✅ 已完成以上任务，结果已实时推送。如需继续操作，直接告诉我～"
             else "处理时出了点问题，请再试一次。"
         }
+        // v1.291 修复「做不成工作」根因：旧逗底文案「✅ 已完成，结果已实时推送…」会被外层 isEmptyShell 吞掉，
+        //   导致模型空返回时用户「一句话都收不到」（线上 12-04 02:04 实测）。改为正常可见回复。
+        if (content.startsWith("✅ 已完成以上任务")) content = "✅ 已处理完毕，结果在上面。还有什么要我做的直接说。"
         if (!executedCalls && (continueIntent(content) || isPromiseOnly(content)) && userText.isNotBlank()) {
             com.qitong.gateway.http.AgentRunTracker.update(agentRunId, action = "承诺兜底：派子 Agent 真执行")
             content = promiseFallback(d, userText, msg.from, userId, pSend)

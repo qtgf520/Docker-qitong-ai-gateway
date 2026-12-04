@@ -49,6 +49,27 @@ object StreamChatEngine {
 
     fun isHumanActionLine(s: String): Boolean = ACTION_WORDS.any { s.contains(it) }
 
+    /** v1.291 清洗推送前的思考句：剥推理标签残留（线上实测 2026-12-04 「查网关运行状态，马上看。</think>」） */
+    fun sanitizeHumanLine(s: String): String {
+        var t = s.replace(Regex("(?i)</?(?:thinking|think|reasoning|分析|推理)\\s*/?>"), "").trim()
+        t = t.replace(Regex("^[\\s\\-\\*•·#>`]+\\d*[.．]?\\s*"), "").trim()
+        return t
+    }
+
+    /** v1.291 句子配不配合当「思考过渡语」推送：列表项/代码/JSON/太短碎片都不推 */
+    fun isGoodThoughtLine(s: String): Boolean {
+        // v1.291 先看原始串：sanitize 会剥掉列表符号，导致「- ...」列表项漏过
+        val raw = s.trim()
+        if (raw.startsWith("-") || raw.startsWith("*") || raw.startsWith("•") || raw.startsWith("·")) return false
+        if (Regex("^\\d+[.．]\\s").containsMatchIn(raw)) return false
+        val t = sanitizeHumanLine(s)
+        if (t.length < 3) return false
+        if (t.startsWith("-") || t.startsWith("*") || t.startsWith("#") || t.startsWith("•")) return false
+        if (t.startsWith("{") || t.startsWith("[") || t.startsWith("「") || t.startsWith("」")) return false
+        if (Regex("^\\d+[.．]\\s*").containsMatchIn(t)) return false
+        return true
+    }
+
     /**
      * 流式调用模型，边读边回调人话思考句。
      * @param messages 请求消息（system+user+history）
@@ -122,8 +143,8 @@ object StreamChatEngine {
                                     val sentence = curFull.substring(0, idx + 1).trim()
                                     sentenceBuf.setLength(0)
                                     if (isToolTagStart(sentence)) { toolMode = true }
-                                    else if (sentence.length in 2..60 && isHumanActionLine(sentence)) {
-                                        onHumanLine(sentence)
+                                    else if (sentence.length in 2..60 && isHumanActionLine(sentence) && isGoodThoughtLine(sentence)) {
+                                        onHumanLine(sanitizeHumanLine(sentence))
                                     }
                                 }
                             }

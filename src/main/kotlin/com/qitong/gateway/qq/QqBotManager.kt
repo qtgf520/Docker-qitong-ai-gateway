@@ -1973,7 +1973,7 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
             ((db.getQqUserByGroup(userOpenid, groupOpenid)?.get("permLevel") as? Number)?.toInt() ?: 1) >= 3
         val isAdmin = effIsAdmin
         // ★ v1.166 追加式组装（对齐微信）：沙盒完整版 + 群提示词 + 用户人格 + 机器人设定 全部保留，不再 when 短路丢人格
-        var baseSys = com.qitong.gateway.sandbox.SandboxEngine.SYSTEM_PROMPT
+        var baseSys = com.qitong.gateway.sandbox.SandboxEngine.systemPrompt(db)
         if (sandboxOn) {
             // 群专属提示词（群聊时按群设定）
             if (!groupPrompt.isNullOrBlank()) {
@@ -2789,7 +2789,7 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
         val groupCfg = if (groupOpenid.isNotBlank()) db.getQqGroupConfig(groupOpenid) else null
         val groupPrompt = groupCfg?.get("groupPrompt") as? String
         val userPersona = db.getQqUser(userOpenid)?.get("persona") as? String?
-        var baseSys = com.qitong.gateway.sandbox.SandboxEngine.SYSTEM_PROMPT
+        var baseSys = com.qitong.gateway.sandbox.SandboxEngine.systemPrompt(db)
         if (!groupPrompt.isNullOrBlank()) baseSys += "\n\n【本群专属设定（必须严格遵守）】\n" + groupPrompt
         if (!userPersona.isNullOrBlank()) baseSys += "\n\n【你的人格设定（对话时请始终遵循，这决定了你说话的语气和风格）】\n" + userPersona
         if (bot.systemPrompt.isNotBlank()) baseSys += "\n\n【机器人主人设定（必须严格遵守）】\n" + bot.systemPrompt

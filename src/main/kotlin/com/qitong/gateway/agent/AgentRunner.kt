@@ -69,6 +69,11 @@ class AgentRunner(
         val turn = AgentTurn(config, stopSignal, clock)
         val runId = clock()
         val messages = mutableListOf<AgentMessage>()
+        // v1.291 P0 修复「听不懂用户讲话」（线上实测 2026-12-04）：
+        //   原实现从未把本轮 userText 加入 messages，userText 仅供 planFirst 使用；
+        //   用户话短（≤12字不走 planFirst）时模型只看到 system+旧历史，看不到用户本句话→答非所问。
+        //   铁证：02:02:27「查一下终端状态」→回「我呀，主业是陪你唠嗑…」；02:03:13「查一下网关状态」→用上一条的「终端会话」。
+        if (userText.isNotBlank()) messages.add(AgentMessage.user(userText))
 
         emit(AgentEvent.RunStart(runId, config.channel, userKey, userText))
 
@@ -79,6 +84,7 @@ class AgentRunner(
         val mode = config.workMode
         var plan = ""
         var noProgressStreak = 0
+        var emptyRetry = 0
         var lastSigs: Set<String> = emptySet()
 
         try {
@@ -136,7 +142,14 @@ class AgentRunner(
                 val raw = callModel(messages, systemPrompt)
                 if (raw.isNullOrBlank()) {
                     endReason = AgentEndReason.EMPTY_REPLY
-                    finalText = if (turn.hasExecutedTools) turn.summaryText() else "嗯…我这轮没想出回复，你再说一次？"
+                    // v1.291 修复「空回复不重试」：单次空返回很多时候是上游抽风，直接告诉用户「我没想出来」就是不干活。
+                    //   改为：尚未执行过工具且轮次<3 → 重试一次模型调用（不消耗额外轮次）
+                    if (emptyRetry < 2) {
+                        emptyRetry++
+                        messages.add(AgentMessage.user("请直接回复用户上一条消息。要予以真实回复；需要查/改就输出工具调用标签。"))
+                        continue
+                    }
+                    finalText = if (turn.hasExecutedTools) turn.summaryText() else "我这轮没拿到回复（上游返回空），要不要我再试一次？"
                     break
                 }
 
