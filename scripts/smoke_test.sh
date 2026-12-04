@@ -3,10 +3,10 @@
 # 用法: bash scripts/smoke_test.sh [服务器IP] [web端口] [网关端口] [ssh私钥]
 # 说明: /admin 页面从服务器内部抓取（公网可能限制），通过 ssh 执行
 set -u
-SRV="${1:-103.23.149.10}"
+SRV="${1:-${SMOKE_SRV:-127.0.0.1}}"
 WEB="${2:-18080}"
 GW="${3:-18889}"
-KEY="${4:-/root/.ssh/hk_server_key}"
+KEY="${4:-${SMOKE_KEY:-$HOME/.ssh/id_rsa}}"
 PASS=0; FAIL=0
 ok(){ echo "  ✅ $1"; PASS=$((PASS+1)); }
 bad(){ echo "  ❌ $1"; FAIL=$((FAIL+1)); }

@@ -12,7 +12,7 @@ services:
       WEB_PORT: "18080"
       GATEWAY_PORT: "18889"
       DB_PATH: "/data/qitong/gateway.db"
-      SERVER_IP: "103.23.149.10"
+      SERVER_IP: "${SERVER_IP:-127.0.0.1}"
     volumes:
       - ./data:/data/qitong
     healthcheck:
