@@ -225,6 +225,17 @@ Copyright 2026 綦桐 (qtgf520)
 
 ## 📝 更新日志（CHANGELOG）
 
+### v1.311（数据隔离 P0 修复 · 会话越权封堵 + 六表补属主 + 管家按用户分实例）
+
+- **P0-1 内置聊天跨用户越权（安全漏洞）**：`/api/conversations/{id}` 的读/删/改名/改消息/压缩 5 个接口原先只校验登录、从不校验会话归属，任意登录用户拿到会话 ID 即可读删他人会话。新增 `http/Ownership.kt` 统一归属层（本人/管理员可访问，他人一律 404 不泄露资源存在性，`user_id IS NULL` 的历史公共会话保持向后兼容），5 处路由全部接入；`Database.kt` 补 `getMessageById()` 做消息级双重校验。实测：他人会话 5 个接口全部 404，本人仍 200。
+- **P0-2 六表补属主列**：`qq_bots` / `weixin_bots` / `mp_bots` / `scheduled_tasks` / `mcp_configs` / `chat_messages` 补 `user_id`（0=全局、N=用户私有、chat_messages 允许 NULL 表示历史公共行），并**回填历史数据**（`UPDATE chat_messages SET user_id = conversations.user_id`，实测 8/8 全部回填，零遗漏），补 7 个索引。注：`providers`/`api_keys`/`skills`/`models`/`routing_rule` 早在 v1.173 起已用 `owner_id` 表达属主且读写层已收口，本版沿用不重复加列。
+- **P0-3 qtai-sj 管家按用户分实例（真根因）**：原实现只跑全局池（`readPoolKeys` 固定读 `forced_pool_keys`），而转发时优先读 `user:{id}:forced_pool_keys`——**普通用户配了强制池管家从来没巡检过**。改为注册表模式：`instances: userId -> Job`，启动时扫库批量挂载所有配了池的用户，用户在池上做任何操作即刻 attach/detach。实测 **11 个用户实例并行独立巡检**（user24 清掉 2 个失效 key、user31/user68 各清 1 个），互不串台。
+- **三道保护（缺一个就出事）**：①协程上限默认 200（`qtai_sj_steward_max_instances`），超出按 LRU 淘汰最久无活动实例，绝不无限开协程；②写入全部走 `ActiveModelWriter` 的版本号乐观锁，禁止裸 `setConfig`；③手动静默期默认 180 秒（`qtai_sj_steward_manual_grace_sec`），静默期内只测速不调序不切活跃。
+- **裸写 100% 收口**：`ActiveModelWriter` 新增 `versionKey(userId)` / `activeKeyName` / `poolKeyName` / `manualKeyName` / `markManual` / `manualAt`，以及后台任务专用写入口 `setActive(userId, key, reason)`（跳过池内校验但有回读验证）、`setPool` / `removeFromPool` / `appendToPool` / `reorderPool`（全部带回读校验，写失败不再报成功）。`QtaiSjSteward`（原 6 处）、`V155Ext2`（5 处）、`SkillExecutor`（3 处）、`Main.kt`（2 处）、`GatewayService`（1 处）**全部迁移**，全仓裸写清零（仅剩一行历史注释）。
+- **智能体点灯跨用户污染修复**：`gateway_forced_pool` / `gateway_active_model` / `failover_switch` 原先无论谁调用都写全局池，普通用户一次操作就能改掉全站路由。现按作用域隔离：管理员→全局，普通用户→仅自己的池。
+- **steward 接口作用域化**：`GET /api/qtai-sj/steward?userId=N` 可查指定用户状态；返回新增 `instances`/`instancesDetail`/`maxInstances`/`manualGraceSec` 运维总览，`POST` 的 `action=run` 支持 `userId` 定向巡检。
+- 修复：`Ownership.kt` 注释里 `/api/conversations/*` 的 `/*` 被 Kotlin 当作嵌套块注释起始导致编译失败（Unclosed comment），改用省略号。
+
 ### v1.310（强制池「点灯」实时切换彻底修复 · 真根因：qtai-sj 池序忽略点灯值）
 **一、🔍 排查结论：不是缓存问题**
 直改 DB 后下一条请求立刻跟随 → 转发链路本来就是实时读库、无内存缓存。

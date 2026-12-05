@@ -141,8 +141,9 @@ class GatewayServiceAdapter(private val db: Database) : GatewayService {
     }
 
     override fun clearForcePool(): Boolean = runCatching {
-        db.setConfig("forced_pool_keys", "")
-        true
+        // ★ v1.311 走统一写层：清池 + 清全局活跃（含版本号），不再是裸写
+        com.qitong.gateway.http.ActiveModelWriter.setPool(db, 0L, emptyList()) &&
+            com.qitong.gateway.http.ActiveModelWriter.clearGlobalActive(db)
     }.getOrDefault(false)
 
     override fun balance(userId: Long): BalanceInfo {

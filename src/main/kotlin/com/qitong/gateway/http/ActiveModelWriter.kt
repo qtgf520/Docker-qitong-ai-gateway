@@ -36,7 +36,6 @@ object ActiveModelWriter {
     private const val K_ACTIVE = "active_model_key"
     private const val K_POOL = "forced_pool_keys"
     private const val K_VERSION = "active_version"
-
     /** 点灯结果：调用方据此判断成功与否，禁止静默成功 */
     data class Result(
         val ok: Boolean,
@@ -49,6 +48,37 @@ object ActiveModelWriter {
         /** 失败原因（ok=false 时非空，直接给前端/工具展示） */
         val reason: String = "",
     )
+
+    // ─────────────── 键名工具（v1.311 新增） ───────────────
+
+    /**
+     * 作用域对应的版本键名。userId <= 0 表示全局。
+     * 供后台任务/管家精确读写版本号，避免各写各的键。
+     */
+    fun versionKey(userId: Long): String =
+        if (userId <= 0L) K_VERSION else "user:$userId:$K_VERSION"
+
+    /** 作用域对应的活跃模型键名（userId<=0 → 全局 active_model_key） */
+    fun activeKeyName(userId: Long): String =
+        if (userId <= 0L) K_ACTIVE else "user:$userId:$K_ACTIVE"
+
+    /** 作用域对应的强制池键名 */
+    fun poolKeyName(userId: Long): String =
+        if (userId <= 0L) K_POOL else "user:$userId:$K_POOL"
+
+    /** 手动操作打点键名（管家静默期用） */
+    fun manualKeyName(userId: Long): String =
+        if (userId <= 0L) "qtai_sj_pool_manual_at" else "user:$userId:qtai_sj_pool_manual_at"
+
+    /** 记录「用户手动动过该作用域的池」（管家据此进入静默期） */
+    fun markManual(db: Database, userId: Long): Boolean = runCatching {
+        db.setConfig(manualKeyName(userId), System.currentTimeMillis().toString()); true
+    }.getOrDefault(false)
+
+    /** 最近一次手动操作时间戳（0 = 从未） */
+    fun manualAt(db: Database, userId: Long): Long =
+        runCatching { db.getConfig(manualKeyName(userId), "0").toLong() }.getOrDefault(0L)
+
 
     // ─────────────── 读 ───────────────
 
@@ -168,6 +198,88 @@ object ActiveModelWriter {
         db.setConfig(K_VERSION, (globalVersion(db) + 1).toString())
         true
     }.getOrDefault(false)
+
+    // ─────────────── 后台任务/管家专用写入口（v1.311 新增） ───────────────
+
+    /**
+     * 直接写活跃模型，**跳过池内校验**，供后台任务（管家移出模型后收敛池首）使用。
+     *
+     * 与 [setActive] 的区别：
+     *   · setActive 面向人工点灯，要求输入必须是池内模型，防写脏；
+     *   · 本方法面向自动任务，目标 key 可能刚被移出池，不能因此拒绝写入。
+     * 仍走统一层，保证版本号 +1 与作用域键名一致，不再允许裸 setConfig。
+     *
+     * @param reason 变更原因，写进日志便于回溯「谁把 active 改了」
+     */
+    fun setActive(db: Database, userId: Long, modelKey: String, reason: String): Result {
+        val key = modelKey.trim()
+        if (key.isEmpty()) return Result(false, reason = "目标模型为空")
+        return runCatching {
+            if (userId <= 0L) {
+                db.setConfig(K_ACTIVE, key)
+                val v = globalVersion(db) + 1
+                db.setConfig(K_VERSION, v.toString())
+                val verify = db.getConfig(K_ACTIVE, "")
+                if (verify != key) return@runCatching Result(false, reason = "写入校验失败：期望 $key，实际 '$verify'")
+                if (reason.isNotBlank()) {
+                    runCatching { db.addGatewayLog("active_model", "[GLOBAL] $key ← $reason") }
+                }
+                Result(true, key, "GLOBAL", v)
+            } else {
+                db.setUserConfig(userId, K_ACTIVE, key)
+                val v = userVersion(db, userId) + 1
+                db.setUserConfig(userId, K_VERSION, v.toString())
+                val verify = db.getUserConfig(userId, K_ACTIVE, "")
+                if (verify != key) return@runCatching Result(false, reason = "写入校验失败：期望 $key，实际 '$verify'")
+                if (reason.isNotBlank()) {
+                    runCatching { db.addGatewayLog("active_model", "[USER:$userId] $key ← $reason") }
+                }
+                Result(true, key, "USER", v)
+            }
+        }.getOrElse { e -> Result(false, reason = "写入异常：${e.message}") }
+    }
+
+    /**
+     * 覆盖写某作用域的强制池（管家移出/加回/调序一律走这里，禁止裸 setConfig）。
+     * 序号语义：userId<=0 写全局 forced_pool_keys，>0 写 user:{id}:forced_pool_keys。
+     */
+    fun setPool(db: Database, userId: Long, keys: List<String>): Boolean = runCatching {
+        val value = keys.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+        if (userId <= 0L) db.setConfig(K_POOL, value) else db.setUserConfig(userId, K_POOL, value)
+        // 回读校验，避免写失败也报成功
+        val verify = if (userId <= 0L) db.getConfig(K_POOL, "") else db.getUserConfig(userId, K_POOL, "")
+        verify == value
+    }.getOrDefault(false)
+
+    /** 从池中移除某 key；若移除的正是活跃模型，一并收敛到新池首（同一作用域内） */
+    fun removeFromPool(db: Database, userId: Long, key: String, reason: String = ""): Boolean = runCatching {
+        val cur = pool(db, userId)
+        if (key !in cur) return false
+        val next = cur.filter { it != key }
+        if (!setPool(db, userId, next)) return false
+        // 活跃模型被移除 → 收敛到新池首，避免指向已不存在的模型
+        val active = if (userId <= 0L) globalActive(db) else userActive(db, userId)
+        if (active == key) {
+            val fallback = next.firstOrNull() ?: ""
+            if (fallback.isEmpty()) {
+                if (userId <= 0L) clearGlobalActive(db) else clearUserActive(db, userId)
+            } else {
+                setActive(db, userId, fallback, reason.ifBlank { "移出 $key 后收敛池首" })
+            }
+        }
+        true
+    }.getOrDefault(false)
+
+    /** 追加到池尾（已存在返回 false，不重复加） */
+    fun appendToPool(db: Database, userId: Long, key: String): Boolean = runCatching {
+        val cur = pool(db, userId)
+        if (key in cur) return false
+        setPool(db, userId, cur + key)
+    }.getOrDefault(false)
+
+    /** 整池重排（自动调序用） */
+    fun reorderPool(db: Database, userId: Long, ordered: List<String>): Boolean =
+        if (ordered.isEmpty()) false else setPool(db, userId, ordered)
 
     // ─────────────── 乐观锁（供后台自动任务使用） ───────────────
 

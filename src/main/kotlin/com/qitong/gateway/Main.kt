@@ -9,6 +9,7 @@ import com.qitong.gateway.db.Database
 import com.qitong.gateway.http.AdminApi
 import com.qitong.gateway.http.GatewayProxy
 import com.qitong.gateway.http.GatewayScheduler
+import com.qitong.gateway.http.Ownership
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.withCharset
@@ -4982,8 +4983,10 @@ fun Application.moduleWeb(database: Database) {
                 "setactive" -> {
                     val modelKey = body["modelKey"]?.jsonPrimitive?.content ?: ""
                     if (modelKey.isNotBlank()) {
-                        database.setConfig("active_model_key", modelKey)
-                        AdminApi.ok(call, mapOf("activeModel" to modelKey.substringAfter("::", modelKey)), "活跃模型已设置")
+                        // ★ v1.311 走统一写入层（管理员操作 → 全站语义）
+                        val r = com.qitong.gateway.http.ActiveModelWriter.setActive(database, 0L, modelKey, "后台设置活跃模型")
+                        if (!r.ok) AdminApi.fail(call, r.reason, 400)
+                        else AdminApi.ok(call, mapOf("activeModel" to r.activeKey.substringAfter("::", r.activeKey), "version" to r.version), "活跃模型已设置")
                     } else AdminApi.fail(call, "modelKey不能为空", 400)
                 }
                 "speedtest" -> {
@@ -5060,18 +5063,30 @@ fun Application.moduleWeb(database: Database) {
         get("/api/conversations/{id}") {
             val id = call.parameters["id"]?.toLongOrNull() ?: return@get
             val u = call.requireAuth(database) ?: return@get
-            AdminApi.ok(call, AdminApi.getConversation(database, id))
+            // ★ v1.311 P0-1 归属校验：非本人（且非管理员）一律 404，不泄露资源是否存在
+            val conv = Ownership.ownedConversationOrNull(database, id, u)
+                ?: run { AdminApi.fail(call, "会话不存在", 404); return@get }
+            AdminApi.ok(call, AdminApi.getConversation(database, conv.id))
         }
         delete("/api/conversations/{id}") {
             val id = call.parameters["id"]?.toLongOrNull() ?: return@delete
-            if (call.requireAuth(database) == null) return@delete
+            val u = call.requireAuth(database) ?: return@delete
+            // ★ v1.311 P0-1：原先连 user 都没取，任意用户可删他人会话
+            if (Ownership.ownedConversationOrNull(database, id, u) == null) {
+                AdminApi.fail(call, "会话不存在", 404); return@delete
+            }
             AdminApi.deleteConversation(database, id)
+            database.addOpLog(u.id, u.username, "删除会话", "会话$id", call.request.local.remoteHost)
             AdminApi.ok(call, null, "已删除")
         }
         // 重命名会话（自定义标题）
         post("/api/conversations/{id}/rename") {
             val id = call.parameters["id"]?.toLongOrNull() ?: return@post
             val u = call.requireAuth(database) ?: return@post
+            // ★ v1.311 P0-1 归属校验
+            if (Ownership.ownedConversationOrNull(database, id, u) == null) {
+                AdminApi.fail(call, "会话不存在", 404); return@post
+            }
             val body = call.receive<JsonObject>()
             val title = body["title"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (title.isBlank()) { AdminApi.fail(call, "标题不能为空", 400); return@post }
@@ -5087,7 +5102,10 @@ fun Application.moduleWeb(database: Database) {
             val body = call.receive<JsonObject>()
             val newContent = body["content"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (newContent.isBlank()) { AdminApi.fail(call, "内容不能为空", 400); return@post }
-            // 校验消息属于该会话
+            // ★ v1.311 P0-1 归属校验：会话必须属于本人（或管理员），消息必须属于该会话
+            if (!Ownership.ownedMessageOrNull(database, convId, mid, u)) {
+                AdminApi.fail(call, "消息不存在", 404); return@post
+            }
             val msgs = database.getMessagesByConversation(convId)
             val target = msgs.firstOrNull { it.id == mid } ?: run { AdminApi.fail(call, "消息不存在", 404); return@post }
             if (target.role != "user") { AdminApi.fail(call, "仅用户消息可编辑", 400); return@post }
@@ -5101,6 +5119,10 @@ fun Application.moduleWeb(database: Database) {
         post("/api/conversations/{id}/compact") {
             val u = call.requireAuth(database) ?: return@post
             val convId = call.parameters["id"]?.toLongOrNull() ?: return@post
+            // ★ v1.311 P0-1 归属校验
+            if (Ownership.ownedConversationOrNull(database, convId, u) == null) {
+                AdminApi.fail(call, "会话不存在", 404); return@post
+            }
             val body = call.receive<JsonObject>()
             val keepLast = body["keepLast"]?.jsonPrimitive?.content?.toIntOrNull() ?: 12
             val ok = database.compactContext(convId, keepLast.coerceIn(4, 50))
@@ -5446,10 +5468,14 @@ fun Application.moduleWeb(database: Database) {
             val body = call.receive<JsonObject>()
             val key = body["modelKey"]?.jsonPrimitive?.content ?: ""
             if (key.isNotBlank()) {
-                database.setConfig("active_model_key", key)
-                database.addOpLog(u.id, u.username, "切换模型", "设置活跃模型: ${key.substringAfter("::", key)}", call.request.local.remoteHost)
-            }
-            AdminApi.ok(call, null, "已设置活跃模型")
+                // ★ v1.311 作用域化 + 统一写层：管理员→全站语义，普通用户→只写自己的
+                val isAdm = u.role == "admin"
+                val scopeUid = if (isAdm) 0L else u.id
+                val r = com.qitong.gateway.http.ActiveModelWriter.setActive(database, scopeUid, key, "后台设置活跃模型")
+                if (!r.ok) { AdminApi.fail(call, r.reason, 400); return@post }
+                database.addOpLog(u.id, u.username, "切换模型", "设置活跃模型: ${r.activeKey.substringAfter("::", r.activeKey)}（${r.scope}）", call.request.local.remoteHost)
+                AdminApi.ok(call, mapOf("activeModel" to r.activeKey, "scope" to r.scope, "version" to r.version), "已设置活跃模型")
+            } else AdminApi.fail(call, "modelKey不能为空", 400)
         }
 
         // 强制故障池 + 点灯强制切换：管理员=全局池；用户=自己的池（按key属主隔离）
@@ -5524,6 +5550,16 @@ fun Application.moduleWeb(database: Database) {
                     }
                     else -> AdminApi.fail(call, "未知操作", 400)
                 }
+                // ★ v1.311 用户自己配池 → 挂载该用户的专属管家实例（幂等），并记录手动静默期
+                runCatching {
+                    com.qitong.gateway.http.ActiveModelWriter.markManual(database, u.id)
+                    val nowPool = com.qitong.gateway.http.ActiveModelWriter.pool(database, u.id)
+                    if (nowPool.isEmpty()) {
+                        com.qitong.gateway.sandbox.QtaiSjSteward.detach(u.id)
+                    } else {
+                        com.qitong.gateway.sandbox.QtaiSjSteward.attach(database, u.id)
+                    }
+                }
                 return@post
             }
             // 管理员：全局池（不改用户级）
@@ -5565,12 +5601,11 @@ fun Application.moduleWeb(database: Database) {
                     }
                     // ★ v1.310 点灯后清大脑决策缓存，避免 20 秒旧决策把灯盖回去
                     com.qitong.gateway.http.SmartDispatcher.invalidate(u.id, 0L)
-                    // 手动操作留痕：qtai-sj 管家据此 30 分钟内不自动覆盖用户排序
+                    // ★ v1.311 手动操作留痕：走统一层的作用域键，qtai-sj 管家据此进入静默期
+                    com.qitong.gateway.http.ActiveModelWriter.markManual(database, 0L)
+                    // ★ v1.311 该用户配了池 → 立即挂载专属管家实例（幂等）
                     runCatching {
-                        database.setConfig(
-                            com.qitong.gateway.sandbox.QtaiSjSteward.K_MANUAL_AT,
-                            System.currentTimeMillis().toString(),
-                        )
+                        com.qitong.gateway.sandbox.QtaiSjSteward.attach(database, 0L)
                     }
                     AdminApi.ok(
                         call,
@@ -5605,13 +5640,13 @@ fun Application.moduleWeb(database: Database) {
                 com.qitong.gateway.http.ActiveModelWriter.clearGlobalActive(database)
                 com.qitong.gateway.http.SmartDispatcher.invalidate(0L, 0L)
             }
-            // ★ v1.303 手动操作留痕：qtai-sj 管家据此在 30 分钟内不自动覆盖用户的排序
+            // ★ v1.303 / v1.311 手动操作留痕：走统一层作用域键，qtai-sj 管家据此进入静默期
             if (action in setOf("add", "remove", "move", "clear")) {
+                com.qitong.gateway.http.ActiveModelWriter.markManual(database, 0L)
+                // 配了池就挂载实例；清空池则卸载，省协程
                 runCatching {
-                    database.setConfig(
-                        com.qitong.gateway.sandbox.QtaiSjSteward.K_MANUAL_AT,
-                        System.currentTimeMillis().toString()
-                    )
+                    if (current.isEmpty()) com.qitong.gateway.sandbox.QtaiSjSteward.detach(0L)
+                    else com.qitong.gateway.sandbox.QtaiSjSteward.attach(database, 0L)
                 }
             }
             AdminApi.ok(call, mapOf("forcedPool" to current, "activeModel" to database.getConfig("active_model_key", "").substringAfter("::", "")), "已更新强制故障池")
@@ -5623,6 +5658,15 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@get
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@get }
             val s = com.qitong.gateway.sandbox.QtaiSjSteward
+            val wantUid = call.request.queryParameters["userId"]?.toLongOrNull()
+            if (wantUid != null && wantUid <= 0L && wantUid != 0L) {
+                AdminApi.fail(call, "userId 非法", 400); return@get
+            }
+            val scopeUid = wantUid ?: 0L
+            // ★ v1.311 作用域化：传 userId 时看该用户自己的池与状态
+            val lastRunKey = if (scopeUid <= 0L) s.K_LAST_RUN else "user:$scopeUid:${s.K_LAST_RUN}"
+            val lastSumKey = if (scopeUid <= 0L) s.K_LAST_SUMMARY else "user:$scopeUid:${s.K_LAST_SUMMARY}"
+            val lastSortKey = if (scopeUid <= 0L) s.K_LAST_SORT else "user:$scopeUid:${s.K_LAST_SORT}"
             AdminApi.ok(call, mapOf(
                 "enabled" to s.isEnabled(database),
                 "intervalMin" to s.intervalMinutes(database),
@@ -5631,11 +5675,23 @@ fun Application.moduleWeb(database: Database) {
                 "autoSort" to s.autoSort(database),
                 "autoAddFastest" to s.autoAddFastest(database),
                 "running" to s.isRunning(),
-                "lastRun" to (database.getConfig(s.K_LAST_RUN, "0").toLongOrNull() ?: 0L),
-                "lastSummary" to database.getConfig(s.K_LAST_SUMMARY, ""),
-                "manualAt" to (database.getConfig(s.K_MANUAL_AT, "0").toLongOrNull() ?: 0L),
-                "lastSort" to (database.getConfig(s.K_LAST_SORT, "0").toLongOrNull() ?: 0L),
-                "poolSize" to s.readPoolKeys(database).size,
+                "userId" to scopeUid,
+                "lastRun" to (database.getConfig(lastRunKey, "0").toLongOrNull() ?: 0L),
+                "lastSummary" to database.getConfig(lastSumKey, ""),
+                "manualAt" to com.qitong.gateway.http.ActiveModelWriter.manualAt(database, scopeUid),
+                "lastSort" to (database.getConfig(lastSortKey, "0").toLongOrNull() ?: 0L),
+                "poolSize" to s.readPoolKeys(database, scopeUid).size,
+                // ★ v1.311 多实例运维总览
+                "instances" to s.runningInstances(),
+                "instancesDetail" to s.snapshot(database).map {
+                    mapOf(
+                        "userId" to it.userId, "running" to it.running,
+                        "poolSize" to it.poolSize, "lastRunAt" to it.lastRunAt,
+                        "lastSummary" to it.lastSummary,
+                    )
+                },
+                "maxInstances" to (database.getConfig(s.K_MAX_INSTANCES, "200").toIntOrNull() ?: 200),
+                "manualGraceSec" to (database.getConfig(s.K_MANUAL_GRACE, "180").toIntOrNull() ?: 180),
                 "minIntervalMin" to 3,
             ), "ok")
         }
@@ -5648,8 +5704,9 @@ fun Application.moduleWeb(database: Database) {
             val action = body["action"]?.jsonPrimitive?.content ?: "save"
 
             if (action == "run") {
+                val runUid = body["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
                 val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    s.runOnceNow(database)
+                    s.runOnceNow(database, runUid)
                 }
                 if (report["ok"] == true) AdminApi.ok(call, report, "巡检完成")
                 else AdminApi.fail(call, (report["error"] ?: report["skipped"] ?: "巡检失败").toString(), 500)

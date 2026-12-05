@@ -68,17 +68,17 @@ object SkillExecutor {
                     if (target == null) "❌ 未找到模型: $param"
                     else {
                         val key = "${target.providerId}::${target.modelId}"
-                        if (userId > 0) {
-                            database.setUserConfig(userId, "active_model_key", key)
-                            // 同步加入用户强制池首位（点灯语义）
-                            val cur = database.getUserConfig(userId, "forced_pool_keys", "")
-                            val list = cur.split(",").map { it.trim() }.filter { it.isNotBlank() && it != key }.toMutableList()
-                            list.add(0, key)
-                            database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
-                        } else {
-                            database.setConfig("active_model_key", key)
+                        // ★ v1.311 全走统一写入层：作用域正确 + 版本号 + 落库校验
+                        val uid = if (userId > 0) userId else 0L
+                        val AMW = com.qitong.gateway.http.ActiveModelWriter
+                        if (uid > 0) {
+                            val cur = AMW.pool(database, uid).filter { it != key }.toMutableList()
+                            cur.add(0, key)
+                            AMW.setPool(database, uid, cur)
                         }
-                        "✅ 已切换活跃模型为: ${target.modelId}（qtai-sj 优先走它）"
+                        val r = AMW.setActive(database, uid, key, "技能指令切换模型")
+                        if (!r.ok) "❌ 切换失败：${r.reason}"
+                        else "✅ 已切换活跃模型为: ${target.modelId}（qtai-sj 优先走它）"
                     }
                 }
             }
@@ -101,12 +101,11 @@ object SkillExecutor {
                 }
             }
             "200005" -> {
-                if (userId > 0) {
-                    database.setUserConfig(userId, "active_model_key", "")
-                    database.setUserConfig(userId, "forced_pool_keys", "")
-                } else {
-                    database.setConfig("active_model_key", "")
-                }
+                // ★ v1.311 统一层：清池 + 清活跃（作用域无关，二者同步清）
+                val uid = if (userId > 0) userId else 0L
+                val AMW = com.qitong.gateway.http.ActiveModelWriter
+                AMW.setPool(database, uid, emptyList())
+                if (uid > 0) AMW.clearUserActive(database, uid) else AMW.clearGlobalActive(database)
                 "✅ 已恢复自动选择模型"
             }
 
@@ -271,14 +270,15 @@ object SkillExecutor {
         val newKey = pool[newIdx]
         // 新模型置首位（模拟点灯）
         val reordered = (listOf(newKey) + pool.filter { it != newKey })
-        // ★ v1.310 统一写入：写正确层级 + 版本号+1 + 校验
+        // ★ v1.311 统一写入：写正确层级 + 版本号+1 + 回读校验
+        val AMW = com.qitong.gateway.http.ActiveModelWriter
         if (userId > 0) {
-            database.setUserConfig(userId, "forced_pool_keys", reordered.joinToString(","))
-            com.qitong.gateway.http.ActiveModelWriter.setActive(database, userId, newKey, isAdmin = false)
+            AMW.setPool(database, userId, reordered)
+            AMW.setActive(database, userId, newKey, "用户在池内轮换")
             com.qitong.gateway.http.SmartDispatcher.invalidate(userId)
         } else {
-            database.setConfig("forced_pool_keys", reordered.joinToString(","))
-            com.qitong.gateway.http.ActiveModelWriter.setActive(database, 0L, newKey, isAdmin = true)
+            AMW.setPool(database, 0L, reordered)
+            AMW.setActive(database, 0L, newKey, "全局在池内轮换")
             com.qitong.gateway.http.SmartDispatcher.invalidate(0L, 0L)
         }
         return newKey

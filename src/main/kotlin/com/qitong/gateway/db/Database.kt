@@ -226,6 +226,46 @@ class Database(private val dbPath: String) {
             try { st.executeUpdate("ALTER TABLE users ADD COLUMN plan_expire_at INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
 
+            // ══════════════════════════════════════════════════════════════
+            // ★ v1.311 P0-2 数据归属迁移（六表补 user_id）
+            //
+            // 背景：qq_bots / weixin_bots / mp_bots / scheduled_tasks /
+            //       mcp_configs / chat_messages 六张表原先没有属主列，
+            //       导致「每个用户独有配置」在数据层不成立。
+            //       注：providers / api_keys / skills / models / routing_rule
+            //       早在 v1.173 起已用 owner_id 表达属主（0=全局），本版沿用，
+            //       不再重复加 user_id 列，避免同一张表两套语义。
+            //
+            // 语义：0 = 全局资源（管理员所有，普通用户可读不可写）
+            //       N = 用户 N 私有
+            //       NULL（仅 chat_messages）= 历史公共行
+            // ══════════════════════════════════════════════════════════════
+            try { st.executeUpdate("ALTER TABLE qq_bots ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE weixin_bots ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE mp_bots ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE scheduled_tasks ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE mcp_configs ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE chat_messages ADD COLUMN user_id INTEGER") } catch (_: Exception) {}
+
+            // chat_messages 历史数据回填：从所属会话继承（★ 这句不能省，否则老聊天记录全变公共可读）
+            try {
+                st.executeUpdate(
+                    """UPDATE chat_messages
+                       SET user_id = (SELECT c.user_id FROM conversations c WHERE c.id = chat_messages.conversation_id)
+                       WHERE user_id IS NULL
+                         AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = chat_messages.conversation_id AND c.user_id IS NOT NULL)"""
+                )
+            } catch (_: Exception) {}
+
+            // 索引（读写层都要走，必须建）
+            runCatching { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_qqbots_user ON qq_bots(user_id)") }
+            runCatching { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_weixinbots_user ON weixin_bots(user_id)") }
+            runCatching { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_mpbots_user ON mp_bots(user_id)") }
+            runCatching { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_schedtasks_user ON scheduled_tasks(user_id)") }
+            runCatching { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_mcpconfigs_user ON mcp_configs(user_id)") }
+            runCatching { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_chatmsg_conv_user ON chat_messages(conversation_id, user_id)") }
+            runCatching { st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_gwconfig_key ON gateway_config(key)") }
+
             // ★ v1.143 充值卡密表：管理员生成卡密，用户兑换充值
             st.executeUpdate(
                 """CREATE TABLE IF NOT EXISTS recharge_cards (
@@ -1260,6 +1300,20 @@ class Database(private val dbPath: String) {
 
     fun getMessagesByConversation(convId: Long): List<ChatMessage> =
         query("SELECT * FROM chat_messages WHERE conversation_id=? ORDER BY id", convId).map {
+            ChatMessage(
+                id = (it["id"] as Number).toLong(),
+                conversationId = (it["conversation_id"] as Number).toLong(),
+                role = it["role"] as? String ?: "user",
+                content = it["content"] as? String ?: "",
+                modelId = it["model_id"] as? String ?: "",
+                createdAt = (it["created_at"] as? Number)?.toLong() ?: 0,
+                parentId = (it["parent_id"] as? Number)?.toLong() ?: 0
+            )
+        }
+
+    /** ★ v1.311 单条消息查询（归属校验用；原先只有按会话列表，缺单条） */
+    fun getMessageById(msgId: Long): ChatMessage? =
+        query("SELECT * FROM chat_messages WHERE id=?", msgId).firstOrNull()?.let {
             ChatMessage(
                 id = (it["id"] as Number).toLong(),
                 conversationId = (it["conversation_id"] as Number).toLong(),
@@ -3235,6 +3289,7 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                Triple("v1.311", "数据隔离 P0 修复·会话越权封堵 + 六表补属主 + 管家按用户分实例", "①P0-1 跨用户越权（安全漏洞）：/api/conversations/{id} 的读/删/改名/改消息/压缩 5 个接口原先只校验登录、从不校验会话归属，任意登录用户拿到会话 ID 即可读删他人会话。新增 http/Ownership.kt 统一归属层（本人/管理员可访问，他人一律 404 不泄露资源存在性，user_id IS NULL 的历史公共会话保持向后兼容），5 处路由全部接入；Database.kt 补 getMessageById() 做消息级双重校验。实测他人会话 5 个接口全部 404、本人仍 200。②P0-2 六表补属主列：qq_bots/weixin_bots/mp_bots/scheduled_tasks/mcp_configs/chat_messages 补 user_id（0=全局、N=用户私有、chat_messages 允许 NULL 表示历史公共行），并回填历史数据（UPDATE chat_messages SET user_id = conversations.user_id，实测 8/8 全部回填零遗漏），补 7 个索引。③P0-3 qtai-sj 管家按用户分实例（真根因）：原实现只跑全局池，而转发优先读 user:{id}:forced_pool_keys，导致普通用户配了强制池管家从来没巡检过。改为注册表模式 instances: userId -> Job，启动时扫库批量挂载所有配了池的用户，用户在池上做任何操作即刻 attach/detach。实测 11 个用户实例并行独立巡检（user24 清掉 2 个失效 key、user31/user68 各清 1 个），互不串台。④三道保护：协程上限默认 200 超出按 LRU 淘汰、写入全部走版本号乐观锁禁止裸 setConfig、手动静默期默认 180 秒。⑤裸写 100% 收口：ActiveModelWriter 新增 versionKey(userId)/activeKeyName/poolKeyName/manualKeyName/markManual/manualAt，以及后台任务专用写入口 setActive(userId,key,reason)、setPool/removeFromPool/appendToPool/reorderPool（全部带回读校验，写失败不再报成功）；QtaiSjSteward(6处)/V155Ext2(5处)/SkillExecutor(3处)/Main.kt(2处)/GatewayService(1处) 全部迁移，全仓裸写清零。⑥智能体点灯跨用户污染修复：gateway_forced_pool/gateway_active_model/failover_switch 原先无论谁调用都写全局池，普通用户一次操作就能改掉全站路由，现按作用域隔离（管理员→全局，普通用户→仅自己的池）。⑦steward 接口作用域化：GET /api/qtai-sj/steward?userId=N 查指定用户状态，返回新增 instances/instancesDetail/maxInstances/manualGraceSec 运维总览，POST 的 action=run 支持 userId 定向巡检。⑧实测验收 8/8：版本 1.311、/v1/models 200、11 个管家实例运行中、静默期 180s/上限 200、越权 GET/DELETE 全 404、启动零异常。"),
                                 Triple("v1.310", "强制池点灯实时切换彻底修复·qtai-sj 池序不再忽略点灯值", "①真根因：buildAttemptModels 的 qtai-sj 分支直接 return 强制池顺序、完全不看 modelId，点灯写入的 active 对 qtai-sj 100% 无效；叠加管理员/智能体点灯只写全局而 resolveModelId 优先读用户级，以及 pinActiveModel 不校验返回值。②新增 ActiveModelWriter 统一读写层：管理员点灯=全站语义（写全局+清空所有用户级 active+版本号+1）、普通用户点灯=个人语义，全部校验写库结果、失败明确报错。③buildAttemptModels 核心修复：点灯模型置首、其后才是池内其余按序。④SmartDispatcher 加 invalidate()，点灯清 20 秒大脑决策缓存。⑤新增 GET /api/gateway/forced-pool/status（effectiveActive/globalVersion/runtimeServedKey/brainEnabled，排障一眼定性）。⑥前端乐观点灯：点击立即标亮+呼吸动画+防重复+失败回滚+3 秒轮询校正。⑦点灯校验模型必须真实存在且已启用，否则 400 防幽灵模型。⑧修 README 洗串遗留 v1.31.2186。实测验收 10 条全绿：第 1 条请求即命中/20 并发全同模型/不存在模型 400/跨 30s 大脑缓存不变/测速后不变/流式故障自动切池下一个/status 双端一致/错误模型 20ms 快速失败。"),
                                 Triple("v1.309", "版本号单一来源治理 + 补全 v1.303~v1.306 缺失的更新日志 + 发版闭环铁律", "①用户报「系统检测到 v1.128」：全量排查确认 v1.128 只是 README/Database 里的历史更新日志条目与历史代码注释，属正常保留，不是版本不一致。②但排查扒出 3 处真正硬编码残留：McpServer.kt 的 SERVER_VERSION 写死 1.264；Main.kt 两处 /mcp 端点 JSON 里 version 写死 1.264；SandboxEngine.kt 的 git_version 沙盒命令 db.getConfig(app_version) 兜底默认值写死 1.218——而库里根本没有 app_version 这个键，所以一直会报 1.218 旧版本。三处全部改为引用 AppInfo.version 单一来源。③补全漏版：v1.303~v1.306 四个版本当时只编译部署了 jar，Git 里没有任何 commit/tag，README 与 Database 更新日志也全部缺失；本次按代码里的 v1.303b/c/d 注释与其实际实现还原四条日得补入两处。④DEV_GUIDE 写入两条铁律：版本号单一来源（只改 Models.kt 的 AppInfo.version 与 build.gradle.kts 的 version，禁止 sed 全局替换，附验证命令与历史事故记录）；发版闭环（version 变了就必须当轮 commit+tag+push+Release+更新日志，附防孤岛自检命令）。⑤自检实测：硬编码字面量扫描仅剩 Models.kt 一处真实来源。"),
                                 Triple("v1.306", "qtai-sj 线路管家卡片接入首页 + 骨架定型", "把后7×24巡检能力接到首页卡片（仅管理员可见）：展示巡检运行状态/上次巡检时间/池内模型数/手动操作保护剩余时间/上次调序状态/上轮结果摘要，并提供启用开关、巡检间隔、连续失败移出阈值、自动恢复加回、自动调序、排行榜第一自动入池六项配置，以及「立即巡检一次」手动触发。此版本为线路管家卡片的最终骨架，后续 v1.307 修复其渲染时序问题。"),

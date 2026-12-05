@@ -315,12 +315,15 @@ object V155Ext2 {
         "gateway_active_model" -> {
             val key = args["modelKey"]?.trim().orEmpty()
             if (key.isBlank()) {
-                val cur = if (isAdmin) db.getConfig("active_model_key", "") else db.getUserConfig(userId, "active_model_key", "")
+                val cur = if (isAdmin) com.qitong.gateway.http.ActiveModelWriter.globalActive(db)
+                          else com.qitong.gateway.http.ActiveModelWriter.userActive(db, userId)
                 "🎯 当前活跃模型：${if (cur.isBlank()) "qtai-sj 自动" else cur.substringAfter("::", cur)}"
             } else {
-                if (isAdmin) db.setConfig("active_model_key", key)
-                else db.setUserConfig(userId, "active_model_key", key)
-                "✅ 活跃模型已切换为 ${key.substringAfter("::", key)}"
+                // ★ v1.311 走统一写入层：写对作用域 + 版本号 +1 + 落库校验，失败明确报错
+                val r = com.qitong.gateway.http.ActiveModelWriter
+                    .setActive(db, if (isAdmin) 0L else userId, key, "智能体点灯(${if (isAdmin) "全局" else "用户$userId"})")
+                if (!r.ok) "❌ 点灯失败：${r.reason}"
+                else "✅ 活跃模型已切换为 ${r.activeKey.substringAfter("::", r.activeKey)}（${r.scope}，v${r.version}）"
             }
         }
         "speedtest_rank" -> {
@@ -365,8 +368,11 @@ object V155Ext2 {
             val mid = key.substringAfter("::", "")
             val model = if (pid != null && mid.isNotBlank()) db.getModelByKey(pid, mid) else null
             if (model == null || !model.isEnabled) return "❌ 模型不存在或未启用：$key"
-            if (isAdmin) db.setConfig("active_model_key", key) else db.setUserConfig(userId, "active_model_key", key)
-            "✅ 已切换到 ${model.displayName.ifBlank { model.modelId }}"
+            // ★ v1.311 走统一写入层（作用域 + 版本号 + 落库校验）
+            val r = com.qitong.gateway.http.ActiveModelWriter
+                .setActive(db, if (isAdmin) 0L else userId, key, "故障切换点灯")
+            if (!r.ok) "❌ 切换失败：${r.reason}"
+            else "✅ 已切换到 ${model.displayName.ifBlank { model.modelId }}（${r.scope}，v${r.version}）"
         }
         "failover_toggle" -> {
             if (!isAdmin) return "⛔ 只有管理员能开关自动故障转移"
@@ -386,10 +392,12 @@ object V155Ext2 {
                 .split(",").filter { it.isNotBlank() }
             if (isAdmin) {
                 db.setConfig("forced_pool_backup", cur.joinToString(","))
-                db.setConfig("forced_pool_keys", "")
+                com.qitong.gateway.http.ActiveModelWriter.setPool(db, 0L, emptyList())
+                com.qitong.gateway.http.ActiveModelWriter.clearGlobalActive(db)
             } else {
                 db.setUserConfig(userId, "forced_pool_backup", cur.joinToString(","))
-                db.setUserConfig(userId, "forced_pool_keys", "")
+                com.qitong.gateway.http.ActiveModelWriter.setPool(db, userId, emptyList())
+                com.qitong.gateway.http.ActiveModelWriter.clearUserActive(db, userId)
             }
             "✅ 强制池已清空（清空前备份 ${cur.size} 个，可恢复）"
         }
@@ -410,7 +418,10 @@ object V155Ext2 {
             val cur = (if (isAdmin) db.getConfig("forced_pool_keys", "") else db.getUserConfig(userId, "forced_pool_keys", ""))
                 .split(",").filter { it.isNotBlank() }.toMutableList()
             valid.forEach { if (!cur.contains(it)) cur.add(it) }
-            if (isAdmin) db.setConfig("forced_pool_keys", cur.joinToString(",")) else db.setUserConfig(userId, "forced_pool_keys", cur.joinToString(","))
+            // ★ v1.311 走统一写层（含回读校验）
+            if (!com.qitong.gateway.http.ActiveModelWriter.setPool(db, if (isAdmin) 0L else userId, cur)) {
+                return "❌ 写入强制池失败（落库校验不通过），请稍后重试"
+            }
             buildString {
                 append("✅ 已加入强制池 ${valid.size} 个：${valid.joinToString(", ")}")
                 if (bad.isNotEmpty()) append("\n⚠️ 未加入（key 无效/模型未启用）：${bad.joinToString(", ")}")
@@ -421,11 +432,23 @@ object V155Ext2 {
             val modelKey = args["modelKey"]?.trim().orEmpty()
             val dir = args["dir"]?.trim() ?: "down"   // ★ v1.166 move 用：up=往前(提高优先)/down=往后
             if (modelKey.isBlank() && action != "clear") return "⚠️ 语法：gateway_forced_pool(action=add/remove/move/clear, modelKey=模型Key, dir=up/down)"
-            val key = "forced_pool_keys"
-            val current = db.getConfig(key, "").split(",").filter { it.isNotBlank() }.toMutableList()
+            // ★ v1.311 统一层：管理员操作全局池，普通用户只动自己的池（原先一律写全局，跨用户污染）
+            val scopeUid = if (isAdmin) 0L else userId
+            if (!isAdmin && userId <= 0) return "🔓 未绑定账号，无法配置强制池"
+            val AMW = com.qitong.gateway.http.ActiveModelWriter
+            val current = AMW.pool(db, scopeUid).toMutableList()
             when (action) {
-                "add" -> if (modelKey.isNotBlank()) { current.remove(modelKey); current.add(0, modelKey); db.setConfig("active_model_key", modelKey) }
-                "remove" -> current.remove(modelKey)
+                "add" -> {
+                    current.remove(modelKey); current.add(0, modelKey)
+                    if (!AMW.setPool(db, scopeUid, current)) return "❌ 写入强制池失败（落库校验不通过）"
+                    // add 同时承担点灯语义：写活跃模型（失败不静默）
+                    val r = AMW.setActive(db, scopeUid, modelKey, "智能体 gateway_forced_pool add")
+                    if (!r.ok) return "⚠️ 已加入池但点灯失败：${r.reason}"
+                }
+                "remove" -> {
+                    if (!AMW.removeFromPool(db, scopeUid, modelKey, "智能体移出池")) return "❌ 移出失败或该模型不在池内"
+                    current.clear(); current.addAll(AMW.pool(db, scopeUid))
+                }
                 "move" -> {
                     // ★ v1.166 调池内顺序（序号=切换优先）：up=往前移一位 / down=往后移一位
                     val idx = current.indexOf(modelKey)
@@ -434,6 +457,7 @@ object V155Ext2 {
                         val item = current.removeAt(idx)
                         current.add(target, item)
                     }
+                    if (!AMW.setPool(db, scopeUid, current)) return "❌ 调序写入失败"
                 }
                 "clear" -> {
                     val confirm = (args["confirm"] ?: "").trim().lowercase()
@@ -441,13 +465,21 @@ object V155Ext2 {
                         return "⚠️ 清空强制池需要用户明确确认，当前 ${current.size} 个未改动。确认后用 action=clear, confirm=true 执行。"
                     }
                     db.setConfig("forced_pool_backup", current.joinToString(","))
+                    if (!AMW.setPool(db, scopeUid, emptyList())) return "❌ 清空失败"
                     current.clear()
                 }
                 else -> return "⚠️ action 必须是 add/remove/move/clear"
             }
-            db.setConfig(key, current.joinToString(","))
-            if (action == "move") "✅ 顺序已调整（序号=切换优先）：${if (current.isEmpty()) "空（自动选择）" else current.joinToString("、")}"
-            else "✅ 强制故障池已更新：${if (current.isEmpty()) "空（自动选择）" else current.joinToString("、")}"
+            // 手动操作留痕（管家静默期）+ 挂载/卸载该作用域实例
+            runCatching {
+                AMW.markManual(db, scopeUid)
+                val nowPool = AMW.pool(db, scopeUid)
+                if (nowPool.isEmpty()) com.qitong.gateway.sandbox.QtaiSjSteward.detach(scopeUid)
+                else com.qitong.gateway.sandbox.QtaiSjSteward.attach(db, scopeUid)
+            }
+            val shown = AMW.pool(db, scopeUid)
+            if (action == "move") "✅ 顺序已调整（序号=切换优先）：${if (shown.isEmpty()) "空（自动选择）" else shown.joinToString("、")}"
+            else "✅ 强制故障池已更新：${if (shown.isEmpty()) "空（自动选择）" else shown.joinToString("、")}"
         }
         "gateway_auto_speedtest" -> {
             val enabled = (args["enabled"] ?: "").toBooleanStrictOrNull() ?: false
