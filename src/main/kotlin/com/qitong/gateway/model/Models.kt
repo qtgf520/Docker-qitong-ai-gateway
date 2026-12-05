@@ -13,7 +13,7 @@ import kotlinx.serialization.Serializable
  * 新增版本输出点时禁止再写字面量。发版只需改这一行（+ build.gradle.kts 的 version 用于产物命名）。
  */
 object AppInfo {
-    const val version: String = "1.309"
+    const val version: String = "1.310"
 }
 
 /** 服务商实体（对齐原APP providers 表） */

@@ -271,12 +271,15 @@ object SkillExecutor {
         val newKey = pool[newIdx]
         // 新模型置首位（模拟点灯）
         val reordered = (listOf(newKey) + pool.filter { it != newKey })
+        // ★ v1.310 统一写入：写正确层级 + 版本号+1 + 校验
         if (userId > 0) {
             database.setUserConfig(userId, "forced_pool_keys", reordered.joinToString(","))
-            database.setUserConfig(userId, "active_model_key", newKey)
+            com.qitong.gateway.http.ActiveModelWriter.setActive(database, userId, newKey, isAdmin = false)
+            com.qitong.gateway.http.SmartDispatcher.invalidate(userId)
         } else {
             database.setConfig("forced_pool_keys", reordered.joinToString(","))
-            database.setConfig("active_model_key", newKey)
+            com.qitong.gateway.http.ActiveModelWriter.setActive(database, 0L, newKey, isAdmin = true)
+            com.qitong.gateway.http.SmartDispatcher.invalidate(0L, 0L)
         }
         return newKey
     }

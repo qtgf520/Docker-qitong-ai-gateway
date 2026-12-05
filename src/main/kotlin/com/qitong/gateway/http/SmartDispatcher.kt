@@ -36,6 +36,27 @@ object SmartDispatcher {
     private val decisionCache = mutableMapOf<Long, Pair<String, Long>>()
     private const val DECISION_TTL = 20_000L
 
+    /**
+     * ★ v1.310 点灯时清决策缓存。
+     *
+     * 背景：点灯后 20 秒内，decisionCache 里旧的决策会把刚点的灯直接盖回去，
+     * 表现为「点了灯，前 20 秒还是老模型在答」。
+     *
+     * @param userId  用户级缓存键（点灯用户）；0 表示全局
+     * @param globalUserId 传 0 表示同时清全局（管理员点灯=全站语义时用）
+     */
+    fun invalidate(userId: Long, globalUserId: Long = -1L) {
+        synchronized(decisionCache) {
+            if (userId >= 0) decisionCache.remove(userId)
+            if (globalUserId >= 0) decisionCache.remove(globalUserId)
+        }
+    }
+
+    /** 全清（清空池 / 恢复自动选择时用） */
+    fun invalidateAll() {
+        synchronized(decisionCache) { decisionCache.clear() }
+    }
+
     /** 配置是否开启（按用户；用户未配则看全局） */
     fun isEnabled(database: Database, userId: Long): Boolean {
         val userCfg = if (userId > 0) database.getUserConfig(userId, "smart_dispatch_enabled", "") else ""

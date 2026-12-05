@@ -124,14 +124,15 @@ class GatewayServiceAdapter(private val db: Database) : GatewayService {
     }
 
     override fun pinActiveModel(model: String): Boolean {
-        val pool = forcePool()
-        if (pool.isEmpty()) return false
-        // 匹配 pool 内 key（providerId::modelId），允许只给模型名
-        val hit = pool.firstOrNull { it == model || it.substringAfter("::") == model } ?: return false
-        return runCatching {
-            db.setConfig("active_model_key", hit)
-            true
-        }.getOrDefault(false)
+        // ★ v1.310 改走统一写入层：校验模型在池内 + 校验写库真的生效 + 版本号+1（供乐观锁）
+        //   旧实现直接 db.setConfig("active_model_key", hit) 且不校验返回值，写失败也报成功；
+        //   且只写全局，对存在用户级 active 的调用方完全不生效。
+        //   智能体侧统一按「全站语义」处理（管理员才有 switchRoute 权限，perm=ADMIN）。
+        val r = com.qitong.gateway.http.ActiveModelWriter.setActive(db, 0L, model, isAdmin = true)
+        if (!r.ok) {
+            println("[pinActiveModel] 点灯失败：${r.reason}")
+        }
+        return r.ok
     }
 
     override fun forcePool(): List<String> {

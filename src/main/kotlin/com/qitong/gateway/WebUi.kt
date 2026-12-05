@@ -462,6 +462,9 @@ th .sort-ind{color:var(--primary);font-size:10px;margin-left:3px}
 .pool-dot{width:10px;height:10px;border-radius:50%;background:var(--surface2);border:1.5px solid var(--border);display:inline-block;cursor:pointer;transition:.15s;vertical-align:middle}
 .pool-dot.on{background:var(--green);border-color:var(--green)}
 .pool-dot.pooled{background:var(--amber);border-color:var(--amber)}
+/* ★ v1.310 乐观点灯：点击后 0.8 秒内呼吸闪烁，表示「正在确认」，服务端返回后落到 .on 或回滚 */
+.pool-dot.pending{animation:dotPending .8s ease-in-out infinite}
+@keyframes dotPending{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
 .pool-move{display:inline-block;font-size:9px;margin:0 2px;color:var(--primary);cursor:pointer;user-select:none;vertical-align:middle;line-height:1}
 .pool-move:hover{color:var(--cyan)}
 .pool-move.dim{color:var(--muted);opacity:.4;cursor:default}

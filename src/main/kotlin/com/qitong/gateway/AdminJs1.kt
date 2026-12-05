@@ -321,7 +321,7 @@ api('/api/status').then(function(r){
    // 池灯：点击=强制切换到此模型（点灯）；亮=正在实际服务
    var dotCls = isActive ? 'on' : (inPool ? 'pooled' : '');
    var dotTitle = isServed ? '当前实际命中，点击强制切到本模型' : (isActive ? '当前强制活跃，点击移出' : '点击强制切换到此模型');
-   var poolDot = '<span class="pool-dot ' + dotCls + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + key.replace(/'/g, '') + '\')" style="cursor:pointer"></span>';
+   var poolDot = '<span class="pool-dot ' + dotCls + '" data-key="' + key.replace(/'/g, '') + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + key.replace(/'/g, '') + '\')" style="cursor:pointer"></span>';
    var poolBtn = '<button class="btn-ghost ' + (inPool ? 'danger' : '') + '" style="padding:2px 8px;font-size:12px" onclick="toggleForcedModel(\'' + key.replace(/'/g, '') + '\')">' + (inPool ? '移出池' : '加入池') + '</button>';
    var activeBadge = isServed ? ' <span class="badge cyan">实际服务中</span>' : (isActive && !runtimeKey ? ' <span class="badge green">强制</span>' : '');
     rankRows += '<tr><td>' + poolDot + '</td><td>' + (i+1) + '</td><td>' + esc(mid) + activeBadge + '</td><td>P' + esc(pid) + '</td><td>' + ttft + '</td><td>' + tps + '</td><td>' + lat + '</td><td>' + statusBadge(h) + '</td><td>' + chTags(h) + '</td><td>' + poolBtn + '</td></tr>';
@@ -342,7 +342,7 @@ api('/api/status').then(function(r){
     var downBtn = idx < pool.length-1 ? '<button class="pool-move" title="下移（降低切换优先）" onclick="movePoolItem(\'' + k.replace(/'/g, '') + '\',\'down\',event)">▼</button>' : '<button class="pool-move dim" disabled>▼</button>';
     var dotCls = isRt ? 'on' : (isTop ? 'on' : '');
     var dotTitle = isRt ? '当前实际命中，点击强制切到本模型' : (isTop ? '当前池首，点击强制切到本模型' : '点击强制切换到此模型');
-    var poolDot = '<span class="pool-dot ' + dotCls + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + k.replace(/'/g, '') + '\')" style="cursor:pointer;display:inline-block"></span>';
+    var poolDot = '<span class="pool-dot ' + dotCls + '" data-key="' + k.replace(/'/g, '') + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + k.replace(/'/g, '') + '\')" style="cursor:pointer;display:inline-block"></span>';
     return '<tr><td>' + (idx+1) + '</td><td>' + poolDot + ' <b style="color:var(--text)">' + esc(mid) + '</b>' + (isRt ? ' <span class="badge cyan">实际</span>' : '') + (isTop ? ' <span class="badge green">池首</span>' : '') + '</td><td>P' + esc(pid) + '</td><td>' + statusBadge(h) + '</td><td style="white-space:nowrap">' + upBtn + downBtn + ' <button class="btn-ghost danger" style="padding:1px 8px;font-size:11px" onclick="if(confirm(\'移出该模型？\'))toggleForcedModel(\'' + k.replace(/'/g, '') + '\')">移出</button></td></tr>';
    }).join('');
 poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span style="font-size:12px;color:var(--muted)">序号=切换优先，越靠前越先切</span></h3>' +
@@ -703,14 +703,60 @@ window.toggleForcedModel = function(key){
  });
 };
 // 点灯=强制切换到此模型（对齐原APP：点池灯=强制切到该模型，qtai-sj 优先走它）
+// ★ v1.310 乐观点灯：点击立刻在本地标亮（不等轮询）+ 按钮置灰防重复点击 + 失败回滚并 toast 原因
 window.forceSwitchModel = function(key){
- api('/api/gateway/forced-pool', { method:'POST', body: { action: 'add', modelKey: key } }).then(function(r){
+ var dot = document.querySelector('.pool-dot[data-key="' + key + '"]');
+ var dots = document.querySelectorAll('.pool-dot');
+ // ① 乐观：先全部灭，再把这一盏立刻点亮（不等服务端）
+ dots.forEach(function(d){ d.classList.remove('on'); d.classList.remove('pending'); });
+ if(dot){ dot.classList.add('on'); dot.classList.add('pending'); }
+ // ② 防止重复点击
+ var busy = window._lightBusy;
+ if(busy){ toast('正在切换，请稍候…', false); return; }
+ window._lightBusy = true;
+ api('/api/gateway/forced-pool', { method:'POST', body: { action: 'add', modelKey: key }, timeout: 20000 }).then(function(r){
+  window._lightBusy = false;
   if(r.code === 0){
-   toast('已强制切换到 ' + ((r.data && r.data.activeModel) || key), true);
-   loaders.dashboard();
-  } else toast(r.msg, false);
+   var d = r.data || {};
+   var shown = d.activeModel || d.activeKey || key;
+   var ver = (d.activeVersion != null) ? (' v' + d.activeVersion) : '';
+   var scope = d.scope === 'GLOBAL' ? '（全站）' : (d.scope === 'USER' ? '（仅你自己）' : '');
+   toast('已切到 ' + String(shown).split('::').pop() + scope + ver, true);
+   // ③ 用服务端真实返回值校正一次，保证灯位置绝对准
+   renderPoolLightsFromServer();
+  } else {
+   // ④ 失败：回滚乐观点亮的灯
+   if(dot){ dot.classList.remove('on'); dot.classList.remove('pending'); }
+   toast(r.msg || '切换失败', false);
+   renderPoolLightsFromServer();
+  }
  });
 };
+// ★ v1.310 从服务端拉真实生效模型来校灯（不靠前端自己算谁是第一）
+window.renderPoolLightsFromServer = function(){
+ api('/api/gateway/forced-pool/status').then(function(r){
+  if(r.code !== 0 || !r.data) return;
+  var eff = r.data.effectiveActive || '';
+  var served = r.data.runtimeServedKey || '';
+  document.querySelectorAll('.pool-dot').forEach(function(d){
+   d.classList.remove('pending');
+   var k = d.getAttribute('data-key') || '';
+   var on = (k && (k === eff || k === served));
+   d.classList.toggle('on', on);
+  });
+ }).catch(function(){});
+};
+// 每 3 秒轮询校正一次（页面切回前台也拉一次），灯永远跟服务端一致
+(function(){
+ var t = setInterval(function(){
+  var box = document.getElementById('view-dashboard');
+  if(!box || !box.classList.contains('active')) return;
+  if(document.getElementById('stewardCard') || document.querySelector('.pool-dot')) renderPoolLightsFromServer();
+ }, 3000);
+ document.addEventListener('visibilitychange', function(){
+  if(!document.hidden) renderPoolLightsFromServer();
+ });
+})();
 // ★ v1.166 调整强制池顺序（序号=切换优先）：up=上移提高优先 / down=下移降低优先
 window.movePoolItem = function(key, dir, ev){
  if(ev){ ev.stopPropagation(); ev.preventDefault(); }
@@ -722,6 +768,7 @@ window.movePoolItem = function(key, dir, ev){
  });
 };
 window.clearForcedPool = function(){
+ if(!confirm('清空强制故障池？清空后 qtai-sj 恢复自动选择模型。')) return;
  api('/api/gateway/forced-pool', { method:'POST', body: { action: 'clear' } }).then(function(r){
   toast(r.msg, r.code === 0);
   loaders.dashboard();

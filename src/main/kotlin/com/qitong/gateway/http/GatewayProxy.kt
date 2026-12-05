@@ -300,13 +300,35 @@ class GatewayProxy(private val database: Database) {
             //   避免强制池内模型全部挂掉时无限循环卡死用户；对齐綦桐语义「强制列表重试超过10次
             //   从第一个到最后一个，超过10次可以跳出强制去找测速排行里面的」
             if (forcedModels.isNotEmpty()) {
+                // ★ v1.310 点灯修复（核心）：池首不再是无条件第一。
+                //   旧逻辑直接 return 池顺序，完全不看 modelId → 点灯写入的 active_model_key
+                //   对 qtai-sj 完全无效，表现为「点了灯还是池首在答」。
+                //   新逻辑：点灯选中的模型（modelId 解析结果）必须置首，其后才是池内其余按序。
+                val litKey = forcedList.firstOrNull { rk ->
+                    rk.substringAfter("::", rk) == modelId
+                } ?: forcedList.firstOrNull { rk ->
+                    rk == GatewayScheduler.routeKey(providerId ?: 0L, modelId)
+                }
+                val litModel = litKey?.let { rk ->
+                    val parts = rk.split("::")
+                    if (parts.size == 2) {
+                        available.find { it.providerId.toString() == parts[0] && it.modelId == parts[1] }
+                    } else available.find { it.modelId == rk }
+                }
                 val pool = forcedModels.take(10) // ★ v1.287 最多循环 10 次
-                val poolKeys = pool.map { it.providerId to it.modelId }.toSet()
+                // 点灯模型置首；其余保持池内原序
+                val poolOrdered = if (litModel != null) {
+                    (listOf(litModel) + pool.filterNot {
+                        it.providerId == litModel.providerId && it.modelId == litModel.modelId
+                    }).distinctBy { it.providerId to it.modelId }
+                } else pool
+                val poolKeys = poolOrdered.map { it.providerId to it.modelId }.toSet()
                 val fallback = available
                     .filter { m -> (m.providerId to m.modelId) !in poolKeys }
                     .let { GatewayScheduler.getSortedModels(it) }
-                val combined = (pool + fallback).distinctBy { it.providerId to it.modelId }
-                println("[Gateway] qtai-sj 走强制池 ${pool.size} 个（上限10）+ 测速排行兜底 ${fallback.size} 个")
+                val combined = (poolOrdered + fallback).distinctBy { it.providerId to it.modelId }
+                val litDesc = litModel?.let { "${it.modelId}(点灯置首)" } ?: "无点灯，按池序"
+                println("[Gateway] qtai-sj 走强制池 ${poolOrdered.size} 个（上限10）+ 测速排行兜底 ${fallback.size} 个 · $litDesc")
                 return combined
             }
             // 池空/池内全停用：当前解析模型置首 + 测速排行兜底
@@ -368,9 +390,9 @@ class GatewayProxy(private val database: Database) {
     /** 保存用户活跃模型（点灯/强制切换；按key属主隔离） */
     fun setUserActiveModel(userId: Long, modelKey: String) {
         if (userId <= 0) return
-        database.setUserConfig(userId, "active_model_key", modelKey)
+        // ★ v1.310 统一写入：版本号 +1，供后台自动任务乐观锁判断
+        com.qitong.gateway.http.ActiveModelWriter.setActive(database, userId, modelKey, isAdmin = false)
     }
-
     /** 用户强制池加入（★ v1.299 语义修正：点灯=立即切到该模型实时服务，但池内顺序保持不变）
      *  - 已在池中：只切活跃模型，不动顺序
      *  - 不在池中：追加到池尾（跟随其后，不再抢到顶部）
@@ -381,19 +403,31 @@ class GatewayProxy(private val database: Database) {
         val list = cur.split(",").map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
         if (!list.contains(modelKey)) list.add(modelKey) // ★ 追加到尾部，不置顶
         database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
-        database.setUserConfig(userId, "active_model_key", modelKey) // 只切活跃模型=实时命中
+        // ★ v1.310 统一写入（含校验与版本号），失败时清掉刚加的池项避免脏数据
+        val r = com.qitong.gateway.http.ActiveModelWriter.setActive(database, userId, modelKey, isAdmin = false)
+        if (!r.ok) {
+            println("[userForceModel] 点灯失败：${r.reason}")
+        } else {
+            // 点灯后清自己的大脑决策缓存
+            com.qitong.gateway.http.SmartDispatcher.invalidate(userId)
+        }
     }
-
     /** 用户强制池移除 */
     fun userUnforceModel(userId: Long, modelKey: String) {
         if (userId <= 0) return
         val cur = database.getUserConfig(userId, "forced_pool_keys", "")
         val list = cur.split(",").map { it.trim() }.filter { it.isNotBlank() && it != modelKey }
-        database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
+database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         // 若移除的是活跃模型，切到池下一个
-        val active = database.getUserConfig(userId, "active_model_key", "")
-        if (active == modelKey) {
-            database.setUserConfig(userId, "active_model_key", list.firstOrNull() ?: "")
+        val active = com.qitong.gateway.http.ActiveModelWriter.userActive(database, userId)
+        if (active.isNotBlank() && (active == modelKey || active.substringAfter("::", active) == modelKey.substringAfter("::", modelKey))) {
+            val next = list.firstOrNull() ?: ""
+            if (next.isBlank()) {
+                com.qitong.gateway.http.ActiveModelWriter.clearUserActive(database, userId)
+            } else {
+                com.qitong.gateway.http.ActiveModelWriter.setActive(database, userId, next, isAdmin = false)
+            }
+            com.qitong.gateway.http.SmartDispatcher.invalidate(userId)
         }
     }
 

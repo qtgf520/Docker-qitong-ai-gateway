@@ -1310,9 +1310,19 @@ fun Application.moduleWeb(database: Database) {
             val mid = key.substringAfter("::", "")
             val model = if (pid != null && mid.isNotBlank()) database.getModelByKey(pid, mid) else null
             if (model == null || !model.isEnabled) { AdminApi.fail(call, "模型不存在或未启用：$key", 400); return@post }
-            if (u.role == "admin") database.setConfig("active_model_key", key) else database.setUserConfig(u.id, "active_model_key", key)
-            database.addOpLog(u.id, u.username, "故障切换", "活跃模型手动切换为 $key", call.request.local.remoteHost)
-            AdminApi.ok(call, mapOf("activeModelKey" to key), "已切换到 ${model.displayName.ifBlank { model.modelId }}")
+            // ★ v1.310 改走统一写入层：校验 + 写正确层级（管理员=全局并清用户级 / 普通用户=自己）+ 版本号 +1
+            val r = com.qitong.gateway.http.ActiveModelWriter
+                .setActive(database, u.id, key, isAdmin = (u.role == "admin"))
+            if (!r.ok) { AdminApi.fail(call, r.reason, 400); return@post }
+            // 点灯后清大脑决策缓存，避免 20 秒旧决策盖回去
+            if (u.role == "admin") com.qitong.gateway.http.SmartDispatcher.invalidate(0L, 0L)
+            else com.qitong.gateway.http.SmartDispatcher.invalidate(u.id)
+            database.addOpLog(u.id, u.username, "故障切换", "活跃模型手动切换为 ${r.activeKey}（${r.scope}）", call.request.local.remoteHost)
+            AdminApi.ok(
+                call,
+                mapOf("activeModelKey" to r.activeKey, "activeVersion" to r.version, "scope" to r.scope),
+                "已切换到 ${model.displayName.ifBlank { model.modelId }}",
+            )
         }
         // 传输明细（每次调用一条：上传/下载/token，对齐原APP TokenUsage；admin=全部，普通用户=自己）
         get("/api/usage/recent") {
@@ -5443,6 +5453,45 @@ fun Application.moduleWeb(database: Database) {
         }
 
         // 强制故障池 + 点灯强制切换：管理员=全局池；用户=自己的池（按key属主隔离）
+        // ★ v1.310 点灯状态接口：前端轮询校正 + 排障一眼定性（不用翻日志）
+        //   返回：池内模型、全局/用户各自生效值、版本号、作用域、大脑缓存是否开启
+        get("/api/gateway/forced-pool/status") {
+            val u = call.requireAuth(database) ?: return@get
+            val isAdmin = u.role == "admin"
+            val globalActive = com.qitong.gateway.http.ActiveModelWriter.globalActive(database)
+            val userActive = com.qitong.gateway.http.ActiveModelWriter.userActive(database, u.id)
+            val globalPool = database.getConfig("forced_pool_keys", "")
+                .split(",").map { it.trim() }.filter { it.isNotBlank() }
+            val userPool = database.getUserConfig(u.id, "forced_pool_keys", "")
+                .split(",").map { it.trim() }.filter { it.isNotBlank() }
+            // 实际生效值按 resolveModelId 的优先链推导（避免前端自己算，算错了灯就显示歪）
+            val effective = when {
+                userActive.isNotBlank() -> userActive
+                userPool.isNotEmpty() -> userPool.first()
+                globalActive.isNotBlank() -> globalActive
+                globalPool.isNotEmpty() -> globalPool.first()
+                else -> ""
+            }
+            AdminApi.ok(
+                call,
+                mapOf(
+                    "pool" to if (userPool.isNotEmpty()) userPool else globalPool,
+                    "poolScope" to (if (userPool.isNotEmpty()) "USER" else "GLOBAL"),
+                    "globalActive" to globalActive,
+                    "userActive" to userActive,
+                    "effectiveActive" to effective,
+                    "effectiveModel" to effective.substringAfter("::", effective),
+                    "globalVersion" to com.qitong.gateway.http.ActiveModelWriter.globalVersion(database),
+                    "userVersion" to com.qitong.gateway.http.ActiveModelWriter.userVersion(database, u.id),
+                    "isAdmin" to isAdmin,
+                    "runtimeServedKey" to com.qitong.gateway.http.GatewayProxy.lastServedKey,
+                    "runtimeServedAt" to com.qitong.gateway.http.GatewayProxy.lastServedAt,
+                    "brainEnabled" to com.qitong.gateway.http.SmartDispatcher.isEnabled(database, u.id),
+                ),
+                "ok",
+            )
+        }
+
         post("/api/gateway/forced-pool") {
             val u = call.requireAuth(database) ?: return@post
             val body = call.receive<JsonObject>()
@@ -5482,11 +5531,60 @@ fun Application.moduleWeb(database: Database) {
             val current = database.getConfig(key, "").split(",").filter { it.isNotBlank() }.toMutableList()
             when (action) {
                 "add" -> {
-                    // ★ v1.299 点灯=立即切到该模型实时服务；池内顺序保持不变（已在池中不动，不在池中追加到尾部）
-                    if (modelKey.isNotBlank()) {
-                        if (!current.contains(modelKey)) current.add(modelKey) // 追加尾部，不置顶
-                        database.setConfig("active_model_key", modelKey)
+                    // ★ v1.310 本接口的 add 同时承担「加入池」和「点灯」两种语义（前端两个按钮都走它）。
+                    //   真正的安全边界不是「必须在池内」（产品语义允许不在池则追加池尾），
+                    //   而是「点灯的模型必须是真实存在且已启用的模型」——否则 active 会被写成幽灵模型，
+                    //   导致所有请求解析失败并全量故障转移（v1.310 实测过：active 被写成 nonexistent-xyz）。
+                    if (modelKey.isBlank()) {
+                        AdminApi.fail(call, "modelKey 不能为空", 400)
+                        return@post
                     }
+                    val pidCheck = modelKey.substringBefore("::").toLongOrNull()
+                    val midCheck = modelKey.substringAfter("::", "")
+                    val realModel = if (pidCheck != null && midCheck.isNotBlank()) {
+                        database.getModelByKey(pidCheck, midCheck)
+                    } else {
+                        runCatching { database.getModels() }.getOrElse { emptyList() }
+                            .firstOrNull { it.modelId == modelKey || it.modelId == midCheck }
+                    }
+                    if (realModel == null) {
+                        AdminApi.fail(call, "模型不存在：$modelKey。点灯前请先在「模型」页添加并同步该模型。", 400)
+                        return@post
+                    }
+                    if (!realModel.isEnabled) {
+                        AdminApi.fail(call, "模型已停用：$modelKey。请先启用再点灯。", 400)
+                        return@post
+                    }
+                    if (!current.contains(modelKey)) current.add(modelKey) // 追加尾部，不置顶（v1.299 语义）
+                    database.setConfig(key, current.joinToString(","))
+                    val r = com.qitong.gateway.http.ActiveModelWriter
+                        .setActive(database, u.id, modelKey, isAdmin = true)
+                    if (!r.ok) {
+                        AdminApi.fail(call, r.reason, 400)
+                        return@post
+                    }
+                    // ★ v1.310 点灯后清大脑决策缓存，避免 20 秒旧决策把灯盖回去
+                    com.qitong.gateway.http.SmartDispatcher.invalidate(u.id, 0L)
+                    // 手动操作留痕：qtai-sj 管家据此 30 分钟内不自动覆盖用户排序
+                    runCatching {
+                        database.setConfig(
+                            com.qitong.gateway.sandbox.QtaiSjSteward.K_MANUAL_AT,
+                            System.currentTimeMillis().toString(),
+                        )
+                    }
+                    AdminApi.ok(
+                        call,
+                        mapOf(
+                            "forcedPool" to current,
+                            "activeModel" to r.activeKey.substringAfter("::", r.activeKey),
+                            "activeKey" to r.activeKey,
+                            "activeVersion" to r.version,
+                            "scope" to r.scope,
+                            "note" to r.reason,
+                        ),
+                        "已切到 ${r.activeKey.substringAfter("::", r.activeKey)}（全站生效，池内顺序不变${if (r.reason.isNotBlank()) "；" + r.reason else ""}）",
+                    )
+                    return@post
                 }
                 "remove" -> current.remove(modelKey)
                 "move" -> {
@@ -5502,6 +5600,11 @@ fun Application.moduleWeb(database: Database) {
                 "clear" -> current.clear()
             }
             database.setConfig(key, current.joinToString(","))
+            if (action == "clear") {
+                // ★ v1.310 清空池时一并清掉全局点灯与版本
+                com.qitong.gateway.http.ActiveModelWriter.clearGlobalActive(database)
+                com.qitong.gateway.http.SmartDispatcher.invalidate(0L, 0L)
+            }
             // ★ v1.303 手动操作留痕：qtai-sj 管家据此在 30 分钟内不自动覆盖用户的排序
             if (action in setOf("add", "remove", "move", "clear")) {
                 runCatching {
