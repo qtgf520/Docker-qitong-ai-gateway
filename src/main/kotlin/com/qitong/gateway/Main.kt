@@ -779,7 +779,7 @@ fun Application.moduleGateway(database: Database) {
         }
         get("/mcp") {
             call.respondText(
-                """{"name":"qitong-gateway-mcp","version":"1.264","transport":"http-jsonrpc","endpoint":"POST /mcp","auth":"Authorization: Bearer <网关API Key>","tools":"POST {jsonrpc:2.0,method:tools/list}"}""",
+                "{\"name\":\"qitong-gateway-mcp\",\"version\":\"" + com.qitong.gateway.model.AppInfo.version + "\",\"transport\":\"http-jsonrpc\",\"endpoint\":\"POST /mcp\",\"auth\":\"Authorization: Bearer <网关API Key>\",\"tools\":\"POST {jsonrpc:2.0,method:tools/list}\"}",
                 ContentType.Application.Json
             )
         }
@@ -3126,7 +3126,7 @@ fun Application.moduleWeb(database: Database) {
         // GET /mcp 用于探活/说明（部分客户端会先 GET）
         get("/mcp") {
             call.respondText(
-                """{"name":"qitong-gateway-mcp","version":"1.264","transport":"http-jsonrpc","endpoint":"POST /mcp","note":"需携带 Authorization: Bearer <网关API Key>"}""",
+                "{\"name\":\"qitong-gateway-mcp\",\"version\":\"" + com.qitong.gateway.model.AppInfo.version + "\",\"transport\":\"http-jsonrpc\",\"endpoint\":\"POST /mcp\",\"note\":\"需携带 Authorization: Bearer <网关API Key>\"}",
                 ContentType.Application.Json
             )
         }

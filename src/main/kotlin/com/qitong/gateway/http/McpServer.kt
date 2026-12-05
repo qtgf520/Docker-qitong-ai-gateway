@@ -1,6 +1,6 @@
 package com.qitong.gateway.http
-
 import com.qitong.gateway.db.Database
+import com.qitong.gateway.model.AppInfo
 import kotlinx.serialization.json.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,7 +24,7 @@ object McpServer {
     /** MCP 协议版本 */
     private const val PROTOCOL_VERSION = "2024-11-05"
     private const val SERVER_NAME = "qitong-gateway"
-    private const val SERVER_VERSION = "1.264"
+    private const val SERVER_VERSION = AppInfo.version
 
     /**
      * 处理一条 MCP JSON-RPC 请求。

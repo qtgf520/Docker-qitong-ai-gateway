@@ -789,7 +789,7 @@ E. 同一工具同一参数不要重复调用；查询类拿到的数据直接�
                 "git_version" -> {
                     // ★ v1.116 查 Git 版本：当前版本 / 最新提交 / 最近 tag
                     try {
-                        val ver = db.getConfig("app_version", "1.218")
+                        val ver = db.getConfig("app_version", com.qitong.gateway.model.AppInfo.version)
                         val sb = StringBuilder("🔖 【网关 Git 版本】\n")
                         sb.append("• 当前版本：v").append(ver).append("\n")
                         runCatching {

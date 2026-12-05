@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.qitong.gateway"
-version = "1.308"
+version = "1.309"
 
 repositories {
     maven { url = uri("https://maven.aliyun.com/repository/public") }

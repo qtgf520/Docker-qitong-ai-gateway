@@ -54,29 +54,49 @@
   - 旧格式 `3.18.22-N` 已全部迁移为 `1.N`（3.18.22-1→1.1、3.18.22-2→1.2、…、3.18.22-99→1.99）
   - **3.18.22 前缀已彻底移除**，现在版本号就是 `1.N`（如 v1.99）
   - 以后每次升版本号：`1.99` → `1.100`（即 N 部分 +1）
-- 版本号分散在 **7 处**，全部要同步改：
-  1. `model/Models.kt:188` — `val version`
-  2. `Main.kt:103` — 文件头注释
-  3. `Main.kt:115` — 启动横幅
-  4. `Main.kt:192` — /health 接口
-  5. `Main.kt:1708` — 其他版本输出
-  6. `Main.kt:2460` — 其他版本输出
-  7. `WebUi.kt:12` — `private const val VER`
-  - 外加 `README.md` 更新日志（CHANGELOG 顶部插新条目）+ `build.gradle.kts:10` `version`（jar 产物名）
-- **批量升级命令（新格式）**：
-  ```bash
-  # 从 1.99 升到 1.100：
-  grep -rl '1.99' src/main/kotlin/ README.md build.gradle.kts | xargs sed -i 's/1.99/1.100/g'
-  ```
-  ⚠️ 会连 `.bak`/备份文件一起改，无妨，最后清理备份即可。
-  ⚠️ **注意**：批量替换必须用「精确旧版本号」替换（如 1.99 → 1.100），不要用通配/前缀模糊替换，避免误改历史版本号（如把 v1.9 改成 v1.100）。
+
+- **🔴 版本号单一来源铁律（2026-12-05 v1.309 起强制，取代旧的「7 处同步」做法）**
+  - **唯一改动点只有 2 个，且都必须改**：
+    1. `model/Models.kt` → `object AppInfo { const val version }` ← **这是唯一真实来源**
+    2. `build.gradle.kts` → `version`（**仅用于 jar 产物命名**，不对外显示）
+  - 所有对外输出（`/api/status`、`/health`、前端 `APP_VER`、关于页、启动横幅）**全部引用 `AppInfo.version`**，不再有硬编码字面量。
+    - `WebUi.kt` 的 `VER = "v" + AppInfo.version`，`APP_VER` 由它注入
+    - 新增任何版本输出点时，**必须引用 `AppInfo.version`，禁止再写字面量**
+  - **禁止再用 `sed 's/1.99/1.100/g'` 全局批量替换**。历史两次事故：
+    - v1.218：全局替换把 `1.218` 误改成 `1.21`（洗串，README 标题被误伤）
+    - v1.307：`Models.kt` 硬编码 `1.306` 没跟着 `build.gradle.kts` 升级，导致部署新 jar 后 `/api/status` 仍报旧版本，让人误判发布失败
+  - **验证方法（每次发版必做）**：
+    ```bash
+    # 1) 确认代码里只有这两处定义
+    grep -rn 'version' build.gradle.kts src/main/kotlin/com/qitong/gateway/model/Models.kt
+    # 2) 确认没有别的硬编码字面量（应无输出）
+    grep -rn '"1\.[0-9]\{2,3\}"' --include=*.kt src | grep -v 'Triple(' | grep -v 'AppInfo'
+    # 3) 部署后实地核对远端真实返回值
+    curl -s localhost:18080/api/status | grep -o '"version":"[^"]*"'
+    ```
+  - **v1.128 这类「系统检测到旧版本号」的正确判断方式**：先跑上面第 2 条 grep。
+    如果命中的全是 `Triple("v1.xxx", ...)` 更新日志条目或 `// ★ v1.xxx` 历史注释，那是**正常的历史记录，不是版本不一致**，不要动它。
+
+- **🔴 发版闭环铁律：版本号必须与 Git 对象对齐（2026-12-05 事故后新增）**
+  - **现象**：v1.303~v1.306 四个版本编译部署了 jar、线上也在跑，但 **Git 里完全没有这些 commit 和 tag**（`git log --all` 直接跳到 v1.302 → v1.307），`Database.kt` 和 `README.md` 的更新日志也漏了这 4 条。
+  - **后果**：用户看不到更新说明；事后无法从 Git 还原这几个版本做了什么；只能靠代码里的 `v1.303b/c/d` 注释反推。
+  - **铁律**：**发版必须当轮走完 commit → tag → push → Release → 更新日志，一个都不能攒到下一版**。
+    只要 `build.gradle.kts` 的 `version` 变了，就必须有对应的 commit + tag + Release + README/Database 条目。
+  - **自检命令**（发版后跑，确认没有版本号孤岛）：
+    ```bash
+    # 列出所有 tag，与 Model.kt 的版本对照，看有没有跳号
+    git tag | grep -E '^v1\.' | sort -V | tail -15
+    # 确认每个版本在更新日志里都有条目
+    grep -c '^### v1\.' README.md
+    ```
+
 - CHANGELOG 条目格式：`### v1.N（日期）· 一句话主题` + 每条改动一行 `- xxx`
 - **更新日志三处同步（每次发版必做，用户靠「关于网关」页看更新了啥）**：
   1. `README.md` CHANGELOG 顶部插新条目（最新在上，旧在下）
   2. `db/Database.kt` 的 `seedUpdateLogsIfEmpty()` 列表最上方加同名条目（v1.100 起每次启动自动补齐/更新，与 README 一致）
   3. GitHub Release body 写同一版本说明
   - ⚠️ **禁止只改一处**：README/关于页/Release 三处必须全同步，用户三个入口看到的一致
-  - ⚠️ 批量升版本号后必查：sed 会把 changelog 顶部版本号也改了，要确认条目内容与新版本匹配（v1.99→v1.100 踩过：内容还是旧版描述）
+  - ⚠️ **禁止漏版**：中间版本哪怕只是小修，也必须有条目。发版前先核对「上一个有日志的版本 → 当前版本」之间有没有缺号。
 - **发布版规则（每次发版必做，用户靠它收更新通知）**：
   1. 部署验证通过后先推代码：`git push origin master`
   2. 打 tag 推送：`git tag v1.N` + `git push origin v1.N`
