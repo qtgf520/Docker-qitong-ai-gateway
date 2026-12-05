@@ -209,6 +209,9 @@ fun main(args: Array<String>) {
         }
     }
 
+    // ★ v1.303 qtai-sj 自主线路管家：后台巡检（只测强制池内模型，定期刷新健康数据并自愈）
+    runCatching { com.qitong.gateway.sandbox.QtaiSjSteward.start(database) }
+        .onFailure { e -> System.err.println("[Gateway] qtai-sj 线路管家启动失败: ${e.message}") }
     // v1.300 Agent V2（机器人 Agent 化）：装配运行时（默认不接管，agent.v2.enabled=1 才接管）
     runCatching {
         com.qitong.gateway.agent.v2.AgentV2Runtime.install(
@@ -5499,7 +5502,98 @@ fun Application.moduleWeb(database: Database) {
                 "clear" -> current.clear()
             }
             database.setConfig(key, current.joinToString(","))
+            // ★ v1.303 手动操作留痕：qtai-sj 管家据此在 30 分钟内不自动覆盖用户的排序
+            if (action in setOf("add", "remove", "move", "clear")) {
+                runCatching {
+                    database.setConfig(
+                        com.qitong.gateway.sandbox.QtaiSjSteward.K_MANUAL_AT,
+                        System.currentTimeMillis().toString()
+                    )
+                }
+            }
             AdminApi.ok(call, mapOf("forcedPool" to current, "activeModel" to database.getConfig("active_model_key", "").substringAfter("::", "")), "已更新强制故障池")
+}
+
+        // ===== ★ v1.303 qtai-sj 自主线路管家（后台巡检） =====
+        // 读配置 + 运行状态 + 上轮摘要
+        get("/api/qtai-sj/steward") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@get }
+            val s = com.qitong.gateway.sandbox.QtaiSjSteward
+            AdminApi.ok(call, mapOf(
+                "enabled" to s.isEnabled(database),
+                "intervalMin" to s.intervalMinutes(database),
+                "failThreshold" to s.failThreshold(database),
+                "autoReadd" to s.autoReadd(database),
+                "autoSort" to s.autoSort(database),
+                "autoAddFastest" to s.autoAddFastest(database),
+                "running" to s.isRunning(),
+                "lastRun" to (database.getConfig(s.K_LAST_RUN, "0").toLongOrNull() ?: 0L),
+                "lastSummary" to database.getConfig(s.K_LAST_SUMMARY, ""),
+                "manualAt" to (database.getConfig(s.K_MANUAL_AT, "0").toLongOrNull() ?: 0L),
+                "lastSort" to (database.getConfig(s.K_LAST_SORT, "0").toLongOrNull() ?: 0L),
+                "poolSize" to s.readPoolKeys(database).size,
+                "minIntervalMin" to 3,
+            ), "ok")
+        }
+        // 保存配置（改了立即生效，不需重启）+ action=run 立即巡检一次
+        post("/api/qtai-sj/steward") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val s = com.qitong.gateway.sandbox.QtaiSjSteward
+            val body = call.receive<JsonObject>()
+            val action = body["action"]?.jsonPrimitive?.content ?: "save"
+
+            if (action == "run") {
+                val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    s.runOnceNow(database)
+                }
+                if (report["ok"] == true) AdminApi.ok(call, report, "巡检完成")
+                else AdminApi.fail(call, (report["error"] ?: report["skipped"] ?: "巡检失败").toString(), 500)
+                return@post
+            }
+
+            // save：逐项写配置（只写传了的字段）
+            body["enabled"]?.let {
+                val v = it.jsonPrimitive.content.toBooleanStrictOrNull() ?: return@let
+                database.setConfig(s.K_ENABLED, if (v) "1" else "0")
+            }
+            body["intervalMin"]?.let {
+                val v = it.jsonPrimitive.content.toIntOrNull() ?: return@let
+                database.setConfig(s.K_INTERVAL, v.coerceAtLeast(3).toString())
+            }
+            body["failThreshold"]?.let {
+                val v = it.jsonPrimitive.content.toIntOrNull() ?: return@let
+                database.setConfig(s.K_FAIL_THRESHOLD, v.coerceIn(1, 10).toString())
+            }
+            body["autoReadd"]?.let {
+                val v = it.jsonPrimitive.content.toBooleanStrictOrNull() ?: return@let
+                database.setConfig(s.K_AUTO_READD, if (v) "1" else "0")
+            }
+            body["autoSort"]?.let {
+                val v = it.jsonPrimitive.content.toBooleanStrictOrNull() ?: return@let
+                database.setConfig(s.K_AUTO_SORT, if (v) "1" else "0")
+            }
+            body["autoAddFastest"]?.let {
+                val v = it.jsonPrimitive.content.toBooleanStrictOrNull() ?: return@let
+                database.setConfig(s.K_AUTO_ADD_FASTEST, if (v) "1" else "0")
+            }
+            // 配置改了立刻重启巡检协程（开关关闭会立即停止）
+            runCatching { s.reload(database) }
+            AdminApi.ok(call, mapOf(
+                "enabled" to s.isEnabled(database),
+                "intervalMin" to s.intervalMinutes(database),
+                "running" to s.isRunning(),
+            ), "已保存并生效")
+        }
+        // 最近 N 条巡检日志
+        get("/api/qtai-sj/steward/logs") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@get }
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+            val all = database.getGatewayLogs(200)
+            val list = all.filter { (it["type"] as? String) == "qtai_sj_steward" }.take(limit)
+            AdminApi.ok(call, list, "ok")
         }
 
         // 自动测速开关 + 间隔：管理员=全局；用户=自己的

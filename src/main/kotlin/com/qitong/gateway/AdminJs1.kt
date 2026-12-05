@@ -166,6 +166,89 @@ function renderSmartDispatch(){
  });
 }
 window.renderSmartDispatch = renderSmartDispatch;
+// ===== ★ v1.303 qtai-sj 线路管家（后台巡检）卡片渲染 + 保存 + 立即巡检 =====
+function renderSteward(){
+ var el = $('stwBody');
+ if(!el){
+  // ★ v1.307 防御：DOM 尚未注入时不再静默 return（曾导致卡片永远停在「加载中」→12s 后变「加载超时」）
+  //   有限次重试，最多 10 次（约 3 秒），仍不存在才放弃，避免无限定时器
+  var _r = (window._stwRetry || 0);
+  if(_r < 10){ window._stwRetry = _r + 1; setTimeout(renderSteward, 300); }
+  return;
+ }
+ window._stwRetry = 0;
+ api('/api/qtai-sj/steward').then(function(r){
+  if(r.code !== 0){ el.innerHTML = '<span style="color:var(--red)">'+esc(r.msg||'读取失败')+'</span>'; return; }
+  var d = r.data || {};
+  window._stw = d;
+  var lastRun = d.lastRun ? new Date(d.lastRun) : null;
+  var lastStr = lastRun ? (lastRun.getMonth()+1)+'-'+lastRun.getDate()+' '+String(lastRun.getHours()).padStart(2,'0')+':'+String(lastRun.getMinutes()).padStart(2,'0') : '还没跑过';
+  var manualAgo = '';
+  if(d.manualAt){
+   var mins = Math.round((Date.now()-d.manualAt)/60000);
+   manualAgo = mins < 30 ? '（'+mins+' 分钟前，'+ (30-mins) +' 分钟内不自动调序）' : '（已过保护期）';
+  }
+  var runBadge = d.running ? '<span class="badge green">巡检运行中</span>' : '<span class="badge">已停止</span>';
+  var sortInfo = '';
+  if(d.lastSort){
+   var smins = Math.round((Date.now()-d.lastSort)/60000);
+   sortInfo = smins < 20 ? '（'+smins+' 分钟前调过，再过 '+(20-smins)+' 分钟可再调）' : '（已可调序）';
+  }
+  el.innerHTML =
+   '<div style="margin:8px 0 12px;font-size:13px">' + runBadge +
+    ' · 上次巡检：<b>' + lastStr + '</b>' +
+    ' · 池内模型：<b>' + (d.poolSize||0) + '</b> 个' +
+    (d.manualAt ? '<br><span style="font-size:12px;color:var(--muted)">手动操作：' + manualAgo + '</span>' : '') +
+    (sortInfo ? '<div style="font-size:12px;color:var(--muted)">上次自动调序：' + sortInfo + '</div>' : '') +
+   '</div>' +
+   (d.lastSummary ? '<div style="font-size:12px;color:var(--muted);background:var(--inset);padding:8px 10px;border-radius:6px;margin-bottom:12px;line-height:1.6">上轮结果：' + esc(d.lastSummary) + '</div>' : '') +
+   '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+    '<div><label style="font-size:12px;color:var(--muted)">启用巡检</label><div style="margin-top:6px"><input type="checkbox" id="stwEnabled" style="width:auto"' + (d.enabled?' checked':'') + '></div></div>' +
+    '<div><label style="font-size:12px;color:var(--muted)">间隔（分钟，最小3）</label><input id="stwInterval" type="number" min="3" max="120" value="' + (d.intervalMin||5) + '" style="width:110px;padding:7px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"></div>' +
+    '<div><label style="font-size:12px;color:var(--muted)">连续失败几次移出</label><input id="stwThreshold" type="number" min="1" max="10" value="' + (d.failThreshold||2) + '" style="width:110px;padding:7px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"></div>' +
+   '</div>' +
+   '<div style="display:flex;gap:16px;flex-wrap:wrap;margin:12px 0;font-size:13px">' +
+    '<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="stwAutoReadd" style="width:auto"' + (d.autoReadd?' checked':'') + '> 恢复的模型自动加回池尾</label>' +
+    '<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="stwAutoSort" style="width:auto"' + (d.autoSort?' checked':'') + '> 按测速结果自动调序（快的前）</label>' +
+    '<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="stwAddFastest" style="width:auto"' + (d.autoAddFastest?' checked':'') + '> 排行第一自动加入池尾</label>' +
+   '</div>' +
+   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+    '<button class="btn" style="width:auto;padding:8px 18px;margin-top:0" onclick="saveSteward()">保存配置</button>' +
+    '<button class="btn-ghost" style="padding:8px 14px" onclick="runStewardNow()">▶ 立即巡检一次</button>' +
+    '<button class="btn-ghost" style="padding:8px 14px" onclick="renderSteward()">刷新</button>' +
+   '</div>' +
+   '<div style="font-size:12px;color:var(--muted);margin-top:10px;line-height:1.7">' +
+    '只测<b>故障池内</b>模型（不会全站测速，避免几十分钟跑不完和打爆上游配额）。<br>' +
+    '模型确认挂了（连续失败达阈值）→ 立即移出池，<b>不受手动保护限制</b>；恢复后自动加回池尾。<br>' +
+    '你在后台手动调过顺序/点过灯 → <b>30 分钟内不自动调序</b>，避免覆盖你的选择。' +
+   '</div>';
+ });
+}
+window.renderSteward = renderSteward;
+window.saveSteward = function(){
+ var body = {
+  enabled: $('stwEnabled') ? $('stwEnabled').checked : false,
+  intervalMin: $('stwInterval') ? parseInt($('stwInterval').value, 10) : 5,
+  failThreshold: $('stwThreshold') ? parseInt($('stwThreshold').value, 10) : 2,
+  autoReadd: $('stwAutoReadd') ? $('stwAutoReadd').checked : false,
+  autoSort: $('stwAutoSort') ? $('stwAutoSort').checked : false,
+  autoAddFastest: $('stwAddFastest') ? $('stwAddFastest').checked : false
+ };
+ api('/api/qtai-sj/steward', { method:'POST', body: body }).then(function(r){
+  toast(r.msg, r.code === 0);
+  if(r.code === 0) renderSteward();
+ });
+};
+window.runStewardNow = function(){
+ toast('巡检中，池内模型逐个测速，可能要 30~120 秒…', true);
+ api('/api/qtai-sj/steward', { method:'POST', body: { action:'run' }, timeout:180000 }).then(function(r){
+  if(r.code !== 0){ toast(r.msg||'巡检失败', false); return; }
+  var d = r.data || {};
+  toast(d.summary || '巡检完成', true);
+  renderSteward();
+  if(typeof loaders.dashboard === 'function') { /* 池可能变了，稍后用户切页会重渲染 */ }
+ });
+};
 window.saveSmartDispatch = function(){
  var en = $('sdEnabled') ? $('sdEnabled').checked : false;
  var brain = $('sdBrain') ? $('sdBrain').value : '';
@@ -195,9 +278,10 @@ api('/api/status').then(function(r){
     // ★ v1.297 首页额度总览（免费/额度包/套餐合计 + 余额扣费开关状态，与个人中心同口径）
     renderDashQuota();
    });
-   // ★ v1.299 智能调度大脑卡片渲染
-   if(typeof renderSmartDispatch === 'function') renderSmartDispatch();
-  // 模型排行榜（三指标 + 全部已启用模型 + 点灯=强制切换）
+// ★ v1.307 修复「卡片永远加载中」：此处 box.innerHTML 尚未赋值，#sdBody/#stwBody 还不存在，
+//   renderXxx() 内部的 if(!el) return 会直接静默退出 → 占位符一直停在「加载中」，12s 后被全局守护改成「加载超时」。
+//   已把这两个渲染调用移到下方 innerHTML 注入之后执行。
+   // 模型排行榜（三指标 + 全部已启用模型 + 点灯=强制切换）
   var rankRows = '';
   // ★ v1.267 状态徽章：正常/冷却中/失败/待测速 四态可辨（原只有「正常/待测速」，测过但失败的也显示待测速，看不出能不能用）
   // ★ v1.273 状态徽章追加「实测通道图标」：首页与测速排行同步，一看就知道这个模型真测通了哪几个通道（🖼🎤🎬，灰=不通）
@@ -268,9 +352,12 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
    } else {
     poolHtml = '<div class="card"><h3>强制故障池 (0)</h3><div style="color:var(--muted);font-size:13px;padding:6px 0">故障池为空。在下方「模型排行榜」点 灯 把模型加入池，加入后 qtai-sj 会按池顺序自动故障转移；★灯跟随最近实际命中的模型。</div></div>';
    }
-   // ★ v1.299 智能调度大脑卡片（qtai-sj 独立决策：绑定大模型分析实时数据自动选池内最优）
-   poolHtml = '<div class="card" id="smartDispatchCard"><h3>🧠 智能调度大脑 <span style="font-size:12px;color:var(--muted)">qtai-sj 独立大脑：由你绑定的大模型分析测速数据，自主决定实时切到哪个模型</span></h3>' +
-    '<div id="sdBody" style="color:var(--muted);font-size:13px">加载中...</div></div>' + poolHtml;
+// ★ v1.299 智能调度大脑卡片（qtai-sj 独立决策：绑定大模型分析实时数据自动选池内最优）
+    poolHtml = '<div class="card" id="smartDispatchCard"><h3>🧠 智能调度大脑 <span style="font-size:12px;color:var(--muted)">qtai-sj 独立大脑：由你绑定的大模型分析测速数据，自主决定实时切到哪个模型</span></h3>' +
+     '<div id="sdBody" style="color:var(--muted);font-size:13px">加载中...</div></div>' +
+     // ★ v1.303 qtai-sj 自主线路管家卡片（后台巡检：定期测池内模型、自愈、自动调序）
+     (st.isAdmin ? ('<div class="card" id="stewardCard"><h3>🩺 qtai-sj 线路管家 <span style="font-size:12px;color:var(--muted)">后台 7×24 巡检：只测故障池内模型，自动移出挂掉的、加回恢复的、按测速调序</span></h3>' +
+      '<div id="stwBody" style="color:var(--muted);font-size:13px">加载中...</div></div>') : '') + poolHtml;
 // ★ v1.187 地址行（节点域名优先：首页隐藏 IP，默认显示节点；无节点才显示 IP 兜底 + 首次安装引导）
   var gwPort = st.gatewayPort || 18889;
   var ip = st.serverIp || '127.0.0.1';
@@ -343,8 +430,11 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
      (rankRows || '<tr><td colspan="10" style="text-align:center;color:var(--muted)">暂无启用模型，请先在服务商页添加并同步</td></tr>') +
     '</tbody></table></div></div>'
    ].join('');
-   // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）
-   startSysFeed();
+    // ★ v1.307 卡片渲染必须在 innerHTML 注入之后调用：此时 #sdBody / #stwBody 才真正存在于 DOM
+    if(typeof renderSmartDispatch === 'function') renderSmartDispatch();
+    if(st.isAdmin && typeof renderSteward === 'function') renderSteward();
+    // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）
+    startSysFeed();
   // 加载公告填充公告卡片
   api('/api/announcements').then(function(ar){
    if(ar && ar.code === 0){

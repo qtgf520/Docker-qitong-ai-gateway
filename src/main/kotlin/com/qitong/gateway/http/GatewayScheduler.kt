@@ -676,6 +676,27 @@ object GatewayScheduler {
         return results
     }
 
+    /**
+     * ★ v1.303 qtai-sj 线路管家专用：把一次单模型测速结果写进 healthCache。
+     *
+     * 与 refreshHealthCache 内部写入逻辑保持一致的两条防误伤语义：
+     *   1. 上次健康的模型，单次失败不立刻判死（保留健康，避免测速抖动误杀业务）
+     *   2. successCount 只在健康时累加，失败归零
+     * 区别：不写 speed_history（巡检频率高，会把趋势表刷爆），不触发 bestModel 更新。
+     */
+    fun applyStewardHealth(h: ModelHealth) {
+        val key = routeKey(h.providerId, h.modelId)
+        synchronized(healthCache) {
+            val existing = healthCache[key]
+            val wasHealthy = existing?.isHealthy == true
+            val effectiveHealthy = h.isHealthy || (wasHealthy && h.failReason.isBlank())
+            healthCache[key] = h.copy(
+                isHealthy = effectiveHealthy,
+                successCount = if (h.isHealthy) (existing?.successCount ?: 0) + 1 else 0,
+            )
+        }
+    }
+
     /** 构建测速排行榜 key 列表（仅健康模型，按延迟升序） */
     fun buildPipelineSortedModels(database: Database): List<String> {
         val healthList = synchronized(healthCache) {
