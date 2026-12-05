@@ -33,6 +33,7 @@ import com.qitong.gateway.agent.v2.runtime.SubAgentRunner
 import com.qitong.gateway.agent.v2.sandbox.SandboxPool
 import com.qitong.gateway.agent.v2.scheduler.CronDispatcher
 import com.qitong.gateway.agent.v2.scheduler.OutboundSessionLedger
+import com.qitong.gateway.agent.v2.skill.BuiltinSkills
 import com.qitong.gateway.agent.v2.skill.Skill
 import com.qitong.gateway.agent.v2.skill.SkillLoader
 import com.qitong.gateway.agent.v2.tool.ToolExecutor
@@ -165,6 +166,11 @@ object AgentV2Runtime {
 
             // ⑦ 技能（目录即技能）
             val skillRoot = File(System.getenv("SKILLS_DIR") ?: "skills")
+            // ★ v1.308 内置技能自动播种：首次启动时 skills/ 不存在或为空 → 自动写入一套自带技能。
+            //   解决「系统不自带工具技能绑定」——过去必须手工往容器里塞目录，容器重建就全丢。
+            //   已存在的同名技能目录一律不覆盖，用户自定义的改动不会被冲掉。
+            runCatching { BuiltinSkills.seedIfEmpty(skillRoot) }
+                .onFailure { log.warn("[AgentV2] 内置技能播种失败（不影响启动）: {}", it.message) }
             val loaded = runCatching { SkillLoader(skillRoot).loadAll() }.getOrElse { emptyList() }
             skills = loaded
             loaded.forEach { skill -> reg.registerSkillPrompt(skill.name, skill.body) }

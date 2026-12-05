@@ -676,7 +676,11 @@ loaders.agentv2 = function(){
    }).join('') +
   '</div>' +
   '<div id="av2Pane"></div>' +
- '</div>';
+  '</div>';
+ // ★ v1.308 修复「Agent 引擎页永远显示加载超时」：av2LoadStatus() 此前只在「验收试跑」页签分支里调用，
+ //   默认的「概览」页签从不调用它 → #av2Status 占位「加载中…」永不替换，12 秒后被全局守护改成「加载超时」。
+ //   现在进页面立刻拉一次状态，与页签切换无关。
+ av2LoadStatus();
  av2RenderPane();
 };
 

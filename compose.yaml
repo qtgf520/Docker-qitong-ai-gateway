@@ -13,6 +13,9 @@ services:
       GATEWAY_PORT: "18889"
       DB_PATH: "/data/qitong/gateway.db"
       SERVER_IP: "${SERVER_IP:-127.0.0.1}"
+      # ★ v1.308 技能目录持久化：指向已挂载的 /data/qitong 卷内，
+      #   容器重建不会丢技能；首次启动由 BuiltinSkills 自动播种内置技能。
+      SKILLS_DIR: "/data/qitong/skills"
     volumes:
       - ./data:/data/qitong
     healthcheck:

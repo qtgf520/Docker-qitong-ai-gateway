@@ -10,7 +10,7 @@ function $(id){ return document.getElementById(id); }
 function esc(s){ if(s==null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/'/g,'&#39;').replace(/\"/g,'&quot;'); }
 // ★ v1.218 修复「页面加载中…加载不完」：JS 误用 Kotlin 的 .take(N)——String 无此方法，渲染列表抛 TypeError 卡死；补 polyfill 全局生效（subagent/MP关键词/知识库 3 处）
 String.prototype.take = function(n){ return this.length > n ? this.slice(0, n) : this; };
-function toast(msg, ok){ var t=$('toast'); t.textContent=msg; t.className='toast show '+(ok?'ok':'err'); setTimeout(function(){ t.className='toast'; }, 2600); }
+function toast(msg, ok){ var t=$('toast'); if(!t){ console.warn('[toast] 元素缺失:', msg); return; } t.textContent=msg; t.className='toast show '+(ok?'ok':'err'); setTimeout(function(){ t.className='toast'; }, 2600); }
 function fmtBytes(b){ b=b||0; if(b<1024)return b+'B'; if(b<1048576)return(b/1024).toFixed(1)+'KB'; if(b<1073741824)return(b/1048576).toFixed(1)+'MB'; return(b/1073741824).toFixed(2)+'GB'; }
 function fmtNum(n){ n=n||0; return n.toLocaleString?n.toLocaleString():String(n); }
 function fmtUptime(s){ s=s||0; if(s<60)return s+'秒'; if(s<3600)return Math.floor(s/60)+'分钟'; if(s<86400)return Math.floor(s/3600)+'小时'; return Math.floor(s/86400)+'天'; }
