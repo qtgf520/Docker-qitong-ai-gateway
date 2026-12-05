@@ -1675,6 +1675,12 @@ api('/api/auth/me').then(function(r){
  } else { localStorage.removeItem('qt_token'); location.href='/login'; }
 });
 applyLang();
-switchView('dashboard');
+// ★ v1.311 双壳入口：/dev?p=xxx 直接落地到指定运维页；否则默认首页
+(function(){
+  var m = /[?&]p=([^&]+)/.exec(location.search);
+  var initial = m ? decodeURIComponent(m[1]) : 'dashboard';
+  if (!document.getElementById('view-' + initial)) initial = 'dashboard';
+  switchView(initial);
+})();
 """
 }

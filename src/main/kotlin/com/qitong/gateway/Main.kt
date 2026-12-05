@@ -26,6 +26,7 @@ import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respondBytesWriter
+import io.ktor.server.response.respondRedirect
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
@@ -807,6 +808,22 @@ fun Application.moduleWeb(database: Database) {
         }
         get("/login") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.loginHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
         get("/admin") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.adminHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
+        // ★ v1.311 开发者面板（双壳）：仅 admin/dev 角色可进，页面骨架复用但导航为运维分组
+        get("/dev") {
+            call.response.headers.append("Cache-Control", "no-store")
+            // 未登录 → 直接跳登录页（页面请求不返回裸 401 JSON）
+            val u = call.authUser(database)
+            if (u == null) { call.respondRedirect("/login"); return@get }
+            if (!com.qitong.gateway.http.Ownership.isAdmin(u)) {
+                // 非管理员直输 /dev → 拒绝访问（不重定向，避免误导）
+                call.respondText(
+                    WebUi.forbiddenHtml("该页面仅开发者可见"),
+                    ContentType.Text.Html.withCharset(Charsets.UTF_8)
+                )
+                return@get
+            }
+            call.respondText(WebUi.devHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
+        }
         get("/app") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.adminHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
 
         // 认证
@@ -4057,6 +4074,160 @@ fun Application.moduleWeb(database: Database) {
             val id = call.request.queryParameters["userId"]?.toLongOrNull() ?: 0L
             if (id <= 0) { AdminApi.fail(call, "用户无效", 400); return@get }
             AdminApi.ok(call, database.getUserQuotaOverview(id), "ok")
+        }
+        // ★ v1.311 管理员：余额 加 / 减 / 覆盖 + 改名（四接口，reason 必填、全程留痕）
+        post("/api/admin/user/balance/add") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val b = call.receive<JsonObject>()
+            val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val amount = b["amount"]?.jsonPrimitive?.content?.toDoubleOrNull()
+            val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (targetId <= 0) { AdminApi.fail(call, "userId 缺失", 400); return@post }
+            if (amount == null || amount <= 0) { AdminApi.fail(call, "amount 必须为正数", 400); return@post }
+            if (reason.isBlank()) { AdminApi.fail(call, "请填写变动原因", 400); return@post }
+            if (database.getUserById(targetId) == null) { AdminApi.fail(call, "用户不存在", 404); return@post }
+            val r = database.adjustBalance(targetId, amount, allowNegative = false, adminId = u.id, adminName = u.username, reason = reason)
+            if (!r.ok) { AdminApi.fail(call, r.reason, 400); return@post }
+            database.addOpLog(u.id, u.username, "余额增加", "#$targetId +%.2f：%s".format(amount, reason), call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("balanceAfter" to r.balanceAfter), "已加 ${"%.2f".format(amount)}")
+        }
+        post("/api/admin/user/balance/sub") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val b = call.receive<JsonObject>()
+            val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val amount = b["amount"]?.jsonPrimitive?.content?.toDoubleOrNull()
+            val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (targetId <= 0) { AdminApi.fail(call, "userId 缺失", 400); return@post }
+            if (amount == null || amount <= 0) { AdminApi.fail(call, "amount 必须为正数", 400); return@post }
+            if (reason.isBlank()) { AdminApi.fail(call, "请填写变动原因", 400); return@post }
+            if (database.getUserById(targetId) == null) { AdminApi.fail(call, "用户不存在", 404); return@post }
+            val r = database.adjustBalance(targetId, -kotlin.math.abs(amount), allowNegative = false, adminId = u.id, adminName = u.username, reason = reason)
+            if (!r.ok) { AdminApi.fail(call, r.reason, 400); return@post }
+            database.addOpLog(u.id, u.username, "余额扣减", "#$targetId -%.2f：%s".format(amount, reason), call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("balanceAfter" to r.balanceAfter), "已减 ${"%.2f".format(amount)}")
+        }
+        post("/api/admin/user/balance/set") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val b = call.receive<JsonObject>()
+            val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val balance = b["balance"]?.jsonPrimitive?.content?.toDoubleOrNull()
+            val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (targetId <= 0) { AdminApi.fail(call, "userId 缺失", 400); return@post }
+            if (balance == null || balance < 0) { AdminApi.fail(call, "balance 必须为非负数", 400); return@post }
+            if (reason.isBlank()) { AdminApi.fail(call, "请填写变动原因", 400); return@post }
+            // 改自己余额需二次确认（防手滑把自己清零）
+            if (targetId == u.id && b["confirmSelf"]?.jsonPrimitive?.content != "true") {
+                AdminApi.fail(call, "修改自己的余额需二次确认（confirmSelf=true）", 400); return@post
+            }
+            if (database.getUserById(targetId) == null) { AdminApi.fail(call, "用户不存在", 404); return@post }
+            val before = database.getUserBalance(targetId)
+            if (!database.setBalance(targetId, balance, u.id, u.username, reason)) {
+                AdminApi.fail(call, "操作失败（用户不存在或余额非法）", 400); return@post
+            }
+            database.addOpLog(u.id, u.username, "覆盖余额", "#$targetId %.2f → %.2f：%s".format(before, balance, reason), call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("balanceBefore" to before, "balanceAfter" to balance), "余额已覆盖为 ${"%.2f".format(balance)}")
+        }
+        post("/api/admin/user/rename") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val b = call.receive<JsonObject>()
+            val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val name = b["username"]?.jsonPrimitive?.content.orEmpty()
+            if (targetId <= 0) { AdminApi.fail(call, "userId 缺失", 400); return@post }
+            val old = database.getUserById(targetId)?.username ?: ""
+            val r = database.renameUser(targetId, name)
+            if (!r.ok) { AdminApi.fail(call, r.reason, 400); return@post }
+            database.addOpLog(u.id, u.username, "改名", "#$targetId $old → ${name.trim()}", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("username" to name.trim()), "用户名已更新")
+        }
+        // ★ v1.311 额度包：管理员覆盖某订阅实例剩余额度
+        post("/api/admin/user/sub/quota/set") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
+            val b = call.receive<JsonObject>()
+            val subId = b["subId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val remain = b["remaining"]?.jsonPrimitive?.content?.toLongOrNull()
+            val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (subId <= 0) { AdminApi.fail(call, "subId 缺失", 400); return@post }
+            if (remain == null || remain < 0) { AdminApi.fail(call, "remaining 必须为非负数", 400); return@post }
+            if (reason.isBlank()) { AdminApi.fail(call, "请填写变动原因", 400); return@post }
+            if (!database.setSubQuotaRemaining(subId, remain, u.id, reason)) {
+                AdminApi.fail(call, "操作失败（订阅不存在或剩余超过上限）", 400); return@post
+            }
+            database.addOpLog(u.id, u.username, "调整额度包剩余", "订阅#$subId → $remain：$reason", call.request.local.remoteHost)
+            AdminApi.ok(call, null, "剩余额度已设为 $remain")
+        }
+        // ★ v1.311 额度包全站水位（管理员）
+        get("/api/admin/subs/watermark") {
+            val u = call.requireAuth(database) ?: return@get
+            if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@get }
+            val rows = database.subPackWatermark()
+            var totalQuota = 0L; var totalSold = 0L; var cnt = 0L
+            rows.forEach {
+                totalQuota += (it["quota"] as? Number)?.toLong() ?: 0L
+                totalSold += (it["sold"] as? Number)?.toLong() ?: 0L
+                cnt += (it["cnt"] as? Number)?.toLong() ?: 0L
+            }
+            AdminApi.ok(call, mapOf(
+                "totalQuota" to totalQuota,
+                "totalSold" to totalSold,
+                "activeCount" to cnt,
+                "byPack" to rows,
+            ), "ok")
+        }
+        // ★ v1.311 我的额度包（用户视图：只返回自己的，不含价格与全站数据）
+        get("/api/me/subscriptions") {
+            val u = call.requireAuth(database) ?: return@get
+            val rows = database.userSubscriptions(u.id).map { m ->
+                m.filterKeys { k -> k != "price" }   // 用户侧屏蔽货架价
+            }
+            AdminApi.ok(call, rows, "ok")
+        }
+        // ★ v1.311 Agent 执行轨迹回放（只读，含归属校验，防止越权读他人轨迹）
+        get("/api/agent/runs/active") {
+            val u = call.requireAuth(database) ?: return@get
+            AdminApi.ok(call, com.qitong.gateway.http.AgentReplay.activeTracesOf(database, u), "ok")
+        }
+        get("/api/agent/traces/recent") {
+            val u = call.requireAuth(database) ?: return@get
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 30
+            AdminApi.ok(call, com.qitong.gateway.http.AgentReplay.recentTracesOf(database, u, limit), "ok")
+        }
+        get("/api/agent/runs/{runId}/replay") {
+            val u = call.requireAuth(database) ?: return@get
+            val runId = call.parameters["runId"].orEmpty()
+            if (runId.isBlank()) { AdminApi.fail(call, "runId 缺失", 400); return@get }
+            // 归属校验：非本人且非管理员 → 404，不泄露存在性
+            if (!com.qitong.gateway.http.AgentReplay.ownsTrace(database, runId, u)) {
+                AdminApi.fail(call, "任务不存在", 404); return@get
+            }
+            val replay = com.qitong.gateway.http.AgentReplay.buildReplayOrNull(database, runId)
+            if (replay == null) { AdminApi.fail(call, "任务不存在", 404); return@get }
+            AdminApi.ok(call, com.qitong.gateway.http.AgentReplay.toMap(replay), "ok")
+        }
+        post("/api/agent/runs/{runId}/cancel") {
+            val u = call.requireAuth(database) ?: return@post
+            val runId = call.parameters["runId"].orEmpty()
+            if (runId.isBlank()) { AdminApi.fail(call, "runId 缺失", 400); return@post }
+            if (!com.qitong.gateway.http.AgentReplay.ownsTrace(database, runId, u)) {
+                AdminApi.fail(call, "任务不存在", 404); return@post
+            }
+            // 复用现有中断机制：按 sessionKey 取消（trace 记录里带 session_key）
+            val sessionKey = runCatching {
+                database.v2Query("SELECT session_key FROM agent_traces WHERE trace_id=?", runId)
+                    .firstOrNull()?.get("session_key") as? String
+            }.getOrNull().orEmpty()
+            val ok = if (sessionKey.isNotBlank()) {
+                runCatching {
+                    com.qitong.gateway.agent.v2.AgentV2Runtime.cancelSession(sessionKey)
+                }.getOrDefault(false)
+            } else false
+            database.addOpLog(u.id, u.username, "中断Agent", "trace=$runId 结果=${if (ok) "已中断" else "未找到活动任务"}",
+                call.request.local.remoteHost)
+            if (ok) AdminApi.ok(call, null, "已发送中断信号") else AdminApi.fail(call, "任务已结束或不存在", 409)
         }
         // 当前用户余额账单（充值/扣费/返佣流水）
         get("/api/me/balance-logs") {

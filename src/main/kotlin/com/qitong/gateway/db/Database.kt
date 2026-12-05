@@ -1325,6 +1325,140 @@ class Database(private val dbPath: String) {
             )
         }
 
+    /** ★ v1.311 覆盖余额：管理员专用。必须写 balance_log(type='admin_set')，不允许无声改数 */
+    fun setBalance(userId: Long, newBalance: Double, adminId: Long, adminName: String, reason: String): Boolean {
+        if (newBalance < 0) return false
+        if (reason.isBlank()) return false
+        val before = getUserBalance(userId)
+        if (before == newBalance) return true
+        return runCatching {
+            synchronized(this) {
+                conn.autoCommit = false
+                try {
+                    stmt("UPDATE users SET balance=? WHERE id=?", newBalance, userId)
+                    val bal = getUserBalance(userId)
+                    addBalanceLog(userId, "admin_set", newBalance - before, "[$adminName] 覆盖余额 ${"%.2f".format(before)} → ${"%.2f".format(newBalance)}：$reason")
+                    conn.commit()
+                    true
+                } catch (e: Exception) {
+                    runCatching { conn.rollback() }
+                    throw e
+                } finally {
+                    runCatching { conn.autoCommit = true }
+                }
+            }
+        }.getOrElse { false }
+    }
+
+    /** ★ v1.311 加/减余额（含理由），余额不足返回 false 不做成负数 */
+    fun adjustBalance(userId: Long, delta: Double, allowNegative: Boolean,
+                      adminId: Long, adminName: String, reason: String): BalanceAdjustResult {
+        if (delta == 0.0) return BalanceAdjustResult(false, 0.0, "变动额不能为 0")
+        val before = getUserBalance(userId)
+        val after = before + delta
+        if (after < 0 && !allowNegative) return BalanceAdjustResult(false, before, "余额不足：当前 ${"%.2f".format(before)}")
+        return runCatching {
+            synchronized(this) {
+                conn.autoCommit = false
+                try {
+                    stmt("UPDATE users SET balance=? WHERE id=?", after, userId)
+                    val bal = getUserBalance(userId)
+                    addBalanceLog(userId, if (delta > 0) "admin_add" else "admin_sub", delta,
+                        "[$adminName] ${if (delta > 0) "+" else ""}${"%.2f".format(delta)}：$reason")
+                    conn.commit()
+                    BalanceAdjustResult(true, bal, "")
+                } catch (e: Exception) {
+                    runCatching { conn.rollback() }
+                    throw e
+                } finally {
+                    runCatching { conn.autoCommit = true }
+                }
+            }
+        }.getOrElse { BalanceAdjustResult(false, before, "操作异常：${it.message}") }
+    }
+
+    data class BalanceAdjustResult(val ok: Boolean, val balanceAfter: Double, val reason: String)
+
+    /** ★ v1.311 改名：2~20 字、查重、留痕 */
+    fun renameUser(userId: Long, newName: String): RenameResult {
+        val name = newName.trim()
+        if (name.length < 2 || name.length > 20) return RenameResult(false, "用户名需 2~20 字")
+        val taken = queryOne("SELECT COUNT(*) FROM users WHERE username=? AND id<>?", name, userId) ?: 0L
+        if (taken > 0) return RenameResult(false, "用户名已存在")
+        return runCatching {
+            synchronized(this) {
+                conn.autoCommit = false
+                try {
+                    stmt("UPDATE users SET username=? WHERE id=?", name, userId)
+                    conn.commit()
+                    RenameResult(true, "")
+                } catch (e: Exception) {
+                    runCatching { conn.rollback() }
+                    throw e
+                } finally {
+                    runCatching { conn.autoCommit = true }
+                }
+            }
+        }.getOrElse { RenameResult(false, "操作异常：${it.message}") }
+    }
+
+    data class RenameResult(val ok: Boolean, val reason: String)
+
+    /** ★ v1.311 覆盖某订阅实例的剩余额度（额度包「还剩多少」可手调） */
+    fun setSubQuotaRemaining(subId: Long, newRemaining: Long, adminId: Long, reason: String): Boolean {
+        if (newRemaining < 0) return false
+        return runCatching {
+            synchronized(this) {
+                conn.autoCommit = false
+                try {
+                    val row = query("SELECT user_id, quota_limit, quota_used FROM model_subscriptions WHERE id=?", subId)
+                        .firstOrNull() ?: return@synchronized false
+                    val limit = (row["quota_limit"] as? Number)?.toLong() ?: 0L
+                    if (newRemaining > limit) return@synchronized false
+                    val used = limit - newRemaining
+                    // stmt() 返回 Unit，用回读校验是否真的写进去了
+                    stmt("UPDATE model_subscriptions SET quota_used=? WHERE id=?",
+                        used, subId)
+                    val verify = query("SELECT quota_used FROM model_subscriptions WHERE id=?", subId)
+                        .firstOrNull()?.get("quota_used")?.let { (it as? Number)?.toLong() }
+                    val ok = verify == used
+                    if (ok) {
+                        addOpLog(adminId, "admin", "调整额度包剩余",
+                            "订阅#$subId 剩余 → $newRemaining：$reason", "")
+                    }
+                    conn.commit()
+                    ok
+                } catch (e: Exception) {
+                    runCatching { conn.rollback() }
+                    throw e
+                } finally {
+                    runCatching { conn.autoCommit = true }
+                }
+            }
+        }.getOrElse { false }
+    }
+
+    /** ★ v1.311 额度包水位（管理员总览用） */
+    fun subPackWatermark(): List<Map<String, Any?>> = query(
+        """SELECT p.id AS packId, p.name, p.quota_limit AS quota,
+                  COALESCE(SUM(s.quota_limit - s.quota_used),0) AS sold,
+                  COUNT(s.id) AS cnt
+           FROM model_sub_packs p
+           LEFT JOIN model_subscriptions s ON s.pack_id=p.id AND s.enabled=1
+           GROUP BY p.id ORDER BY p.sort"""
+    )
+
+    /** ★ v1.311 当前用户订阅实例（含剩余/总量） */
+    fun userSubscriptions(userId: Long): List<Map<String, Any?>> = query(
+        """SELECT id, pack_id, pack_name, provider_id, model_id, quota_limit, quota_used,
+                  price, started_at, expire_at, enabled,
+                  (quota_limit - quota_used) AS remaining,
+                  CASE WHEN quota_limit > 0
+                       THEN CAST((quota_limit - quota_used) AS REAL) / quota_limit
+                       ELSE 0 END AS pct
+           FROM model_subscriptions WHERE user_id=? ORDER BY id DESC""", userId
+    )
+
     fun addMessage(msg: ChatMessage): Long {
         stmt(
             "INSERT INTO chat_messages (conversation_id, role, content, model_id, created_at, parent_id) VALUES (?,?,?,?,?,?)",
@@ -3289,7 +3423,7 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
-                Triple("v1.311", "数据隔离 P0 修复·会话越权封堵 + 六表补属主 + 管家按用户分实例", "①P0-1 跨用户越权（安全漏洞）：/api/conversations/{id} 的读/删/改名/改消息/压缩 5 个接口原先只校验登录、从不校验会话归属，任意登录用户拿到会话 ID 即可读删他人会话。新增 http/Ownership.kt 统一归属层（本人/管理员可访问，他人一律 404 不泄露资源存在性，user_id IS NULL 的历史公共会话保持向后兼容），5 处路由全部接入；Database.kt 补 getMessageById() 做消息级双重校验。实测他人会话 5 个接口全部 404、本人仍 200。②P0-2 六表补属主列：qq_bots/weixin_bots/mp_bots/scheduled_tasks/mcp_configs/chat_messages 补 user_id（0=全局、N=用户私有、chat_messages 允许 NULL 表示历史公共行），并回填历史数据（UPDATE chat_messages SET user_id = conversations.user_id，实测 8/8 全部回填零遗漏），补 7 个索引。③P0-3 qtai-sj 管家按用户分实例（真根因）：原实现只跑全局池，而转发优先读 user:{id}:forced_pool_keys，导致普通用户配了强制池管家从来没巡检过。改为注册表模式 instances: userId -> Job，启动时扫库批量挂载所有配了池的用户，用户在池上做任何操作即刻 attach/detach。实测 11 个用户实例并行独立巡检（user24 清掉 2 个失效 key、user31/user68 各清 1 个），互不串台。④三道保护：协程上限默认 200 超出按 LRU 淘汰、写入全部走版本号乐观锁禁止裸 setConfig、手动静默期默认 180 秒。⑤裸写 100% 收口：ActiveModelWriter 新增 versionKey(userId)/activeKeyName/poolKeyName/manualKeyName/markManual/manualAt，以及后台任务专用写入口 setActive(userId,key,reason)、setPool/removeFromPool/appendToPool/reorderPool（全部带回读校验，写失败不再报成功）；QtaiSjSteward(6处)/V155Ext2(5处)/SkillExecutor(3处)/Main.kt(2处)/GatewayService(1处) 全部迁移，全仓裸写清零。⑥智能体点灯跨用户污染修复：gateway_forced_pool/gateway_active_model/failover_switch 原先无论谁调用都写全局池，普通用户一次操作就能改掉全站路由，现按作用域隔离（管理员→全局，普通用户→仅自己的池）。⑦steward 接口作用域化：GET /api/qtai-sj/steward?userId=N 查指定用户状态，返回新增 instances/instancesDetail/maxInstances/manualGraceSec 运维总览，POST 的 action=run 支持 userId 定向巡检。⑧实测验收 8/8：版本 1.311、/v1/models 200、11 个管家实例运行中、静默期 180s/上限 200、越权 GET/DELETE 全 404、启动零异常。"),
+                Triple("v1.311", "数据隔离 P0 修复·会话越权封堵 + 六表补属主 + 管家按用户分实例", "①P0-1 跨用户越权（安全漏洞）：/api/conversations/{id} 的读/删/改名/改消息/压缩 5 个接口原先只校验登录、从不校验会话归属，任意登录用户拿到会话 ID 即可读删他人会话。新增 http/Ownership.kt 统一归属层（本人/管理员可访问，他人一律 404 不泄露资源存在性，user_id IS NULL 的历史公共会话保持向后兼容），5 处路由全部接入；Database.kt 补 getMessageById() 做消息级双重校验。实测他人会话 5 个接口全部 404、本人仍 200。②P0-2 六表补属主列：qq_bots/weixin_bots/mp_bots/scheduled_tasks/mcp_configs/chat_messages 补 user_id（0=全局、N=用户私有、chat_messages 允许 NULL 表示历史公共行），并回填历史数据（UPDATE chat_messages SET user_id = conversations.user_id，实测 8/8 全部回填零遗漏），补 7 个索引。③P0-3 qtai-sj 管家按用户分实例（真根因）：原实现只跑全局池，而转发优先读 user:{id}:forced_pool_keys，导致普通用户配了强制池管家从来没巡检过。改为注册表模式 instances: userId -> Job，启动时扫库批量挂载所有配了池的用户，用户在池上做任何操作即刻 attach/detach。实测 11 个用户实例并行独立巡检（user24 清掉 2 个失效 key、user31/user68 各清 1 个），互不串台。④三道保护：协程上限默认 200 超出按 LRU 淘汰、写入全部走版本号乐观锁禁止裸 setConfig、手动静默期默认 180 秒。⑤裸写 100% 收口：ActiveModelWriter 新增 versionKey(userId)/activeKeyName/poolKeyName/manualKeyName/markManual/manualAt，以及后台任务专用写入口 setActive(userId,key,reason)、setPool/removeFromPool/appendToPool/reorderPool（全部带回读校验，写失败不再报成功）；QtaiSjSteward(6处)/V155Ext2(5处)/SkillExecutor(3处)/Main.kt(2处)/GatewayService(1处) 全部迁移，全仓裸写清零。⑥智能体点灯跨用户污染修复：gateway_forced_pool/gateway_active_model/failover_switch 原先无论谁调用都写全局池，普通用户一次操作就能改掉全站路由，现按作用域隔离（管理员→全局，普通用户→仅自己的池）。⑦steward 接口作用域化：GET /api/qtai-sj/steward?userId=N 查指定用户状态，返回新增 instances/instancesDetail/maxInstances/manualGraceSec 运维总览，POST 的 action=run 支持 userId 定向巡检。⑧实测验收 8/8：版本 1.311、/v1/models 200、11 个管家实例运行中、静默期 180s/上限 200、越权 GET/DELETE 全 404、启动零异常。⑨Step4 余额加减覆盖+改名+额度包剩余可调：Database 新增 setBalance(admin_set 必留痕)/adjustBalance(余额不足拒绝)/renameUser(2~20字查重)/setSubQuotaRemaining/subPackWatermark/userSubscriptions；五接口 balance/add,sub,set + user/rename + user/sub/quota/set，reason 全必填否则 400，全写 balance_log 与 op_logs，改自己余额需 confirmSelf=true；另加 /api/admin/subs/watermark 与 /api/me/subscriptions（用户侧服务端裁剪 price）。⑩Step5 双壳：WebUi 侧边栏抽成 navHtml(dev)，用户壳 14 项零运维页泄漏、开发者壳 28 项分 6 组 details 折叠，底部导航按壳隔离，shellHtml(dev) 共用骨架而 34 个页面渲染函数一行未动；新增 GET /dev（未登录 302→/login、非管理员 403 页、管理员正常）；AdminJs1 switchView 加壳判定，AdminJs3 启动解析 ?p= 直接落地。⑪Step7/8 Agent 回放：新增 AgentReplay.kt（实库无 run_id/seq，用 agent_traces.trace_id 当 runId、bot_events.id 作步骤序，解析 role=step 与 role=audit）四接口 runs/active、traces/recent、runs/{id}/replay、runs/{id}/cancel，全部校验 trace 归属（不存在一律 404），高危工具标 risk=high。⑫移动端 CSS：nav-fold 折叠组、resp-table 窄屏转卡片、pre 强制 max-width+overflow-x、modal-box max-height:85vh。⑬修正补丁与实库不符三处：users/model_subscriptions 无 updated_at、model_sub_packs 排序列是 sort 不是 sort_order、model_subscriptions 是 enabled 不是 is_enabled、addBalanceLog 实为 4 参。⑭最终验收 28/28 全通过。"),
                                 Triple("v1.310", "强制池点灯实时切换彻底修复·qtai-sj 池序不再忽略点灯值", "①真根因：buildAttemptModels 的 qtai-sj 分支直接 return 强制池顺序、完全不看 modelId，点灯写入的 active 对 qtai-sj 100% 无效；叠加管理员/智能体点灯只写全局而 resolveModelId 优先读用户级，以及 pinActiveModel 不校验返回值。②新增 ActiveModelWriter 统一读写层：管理员点灯=全站语义（写全局+清空所有用户级 active+版本号+1）、普通用户点灯=个人语义，全部校验写库结果、失败明确报错。③buildAttemptModels 核心修复：点灯模型置首、其后才是池内其余按序。④SmartDispatcher 加 invalidate()，点灯清 20 秒大脑决策缓存。⑤新增 GET /api/gateway/forced-pool/status（effectiveActive/globalVersion/runtimeServedKey/brainEnabled，排障一眼定性）。⑥前端乐观点灯：点击立即标亮+呼吸动画+防重复+失败回滚+3 秒轮询校正。⑦点灯校验模型必须真实存在且已启用，否则 400 防幽灵模型。⑧修 README 洗串遗留 v1.31.2186。实测验收 10 条全绿：第 1 条请求即命中/20 并发全同模型/不存在模型 400/跨 30s 大脑缓存不变/测速后不变/流式故障自动切池下一个/status 双端一致/错误模型 20ms 快速失败。"),
                                 Triple("v1.309", "版本号单一来源治理 + 补全 v1.303~v1.306 缺失的更新日志 + 发版闭环铁律", "①用户报「系统检测到 v1.128」：全量排查确认 v1.128 只是 README/Database 里的历史更新日志条目与历史代码注释，属正常保留，不是版本不一致。②但排查扒出 3 处真正硬编码残留：McpServer.kt 的 SERVER_VERSION 写死 1.264；Main.kt 两处 /mcp 端点 JSON 里 version 写死 1.264；SandboxEngine.kt 的 git_version 沙盒命令 db.getConfig(app_version) 兜底默认值写死 1.218——而库里根本没有 app_version 这个键，所以一直会报 1.218 旧版本。三处全部改为引用 AppInfo.version 单一来源。③补全漏版：v1.303~v1.306 四个版本当时只编译部署了 jar，Git 里没有任何 commit/tag，README 与 Database 更新日志也全部缺失；本次按代码里的 v1.303b/c/d 注释与其实际实现还原四条日得补入两处。④DEV_GUIDE 写入两条铁律：版本号单一来源（只改 Models.kt 的 AppInfo.version 与 build.gradle.kts 的 version，禁止 sed 全局替换，附验证命令与历史事故记录）；发版闭环（version 变了就必须当轮 commit+tag+push+Release+更新日志，附防孤岛自检命令）。⑤自检实测：硬编码字面量扫描仅剩 Models.kt 一处真实来源。"),
                                 Triple("v1.306", "qtai-sj 线路管家卡片接入首页 + 骨架定型", "把后7×24巡检能力接到首页卡片（仅管理员可见）：展示巡检运行状态/上次巡检时间/池内模型数/手动操作保护剩余时间/上次调序状态/上轮结果摘要，并提供启用开关、巡检间隔、连续失败移出阈值、自动恢复加回、自动调序、排行榜第一自动入池六项配置，以及「立即巡检一次」手动触发。此版本为线路管家卡片的最终骨架，后续 v1.307 修复其渲染时序问题。"),

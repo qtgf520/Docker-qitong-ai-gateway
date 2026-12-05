@@ -99,7 +99,21 @@ function apiL(url, opts, loadingEl){
 }
 // ===== 导航 =====
 var loaders = {};
+// ★ v1.311 双壳：判断当前处于哪个壳（/dev 开头 = 开发者壳）
+function currentShell(){ return location.pathname.indexOf('/dev') === 0 ? 'dev' : 'user'; }
+// ★ v1.311 仅开发者壳承载的运维页（用户壳里误入时引导跳转，而不是渲染空白）
+var DEV_PAGES = ['providers','models','speedtest','qqbot','weixin','mp','botsettings',
+  'channels','msgcenter','agentv2','plugins','mcp','terminal','settings','announcements',
+  'users','plans','cards','logs'];
+
 function switchView(pg){
+ // ★ v1.311 壳判定：用户壳里点到 dev 页 → 确认后跳 /dev?p=xxx
+ if (currentShell() === 'user' && DEV_PAGES.indexOf(pg) >= 0) {
+   if (confirm('该页面属于开发者面板，是否切换过去？')) {
+     location.href = '/dev?p=' + encodeURIComponent(pg);
+   }
+   return;
+ }
  document.querySelectorAll('.view').forEach(function(v){ v.classList.remove('active'); });
  var el = $('view-' + pg); if(el) el.classList.add('active');
  document.querySelectorAll('.sidebar nav a, .bottom-nav a').forEach(function(a){
