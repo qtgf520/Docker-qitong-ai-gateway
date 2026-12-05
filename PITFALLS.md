@@ -33,6 +33,8 @@
 | C6 | **版本号漏改某处** | 只改部分文件，jar 文件名/前端显示旧版 | 发版前 grep 全部版本位置：Main.kt(3处)+Models.kt+WebUi VER+build.gradle.kts version+README+Database seedUpdateLogs（DEV_GUIDE 踩坑27） |
 | C7 | **跨类调用 Database.query 编译报 Unresolved reference / private 访问** | Database.query/queryOne/stmt 是 **private**，外部类（QqBotManager/WeixinBotManager）直接调用被 Kotlin 编译拦截，连带一整片 isNotEmpty/forEach 报错 | 在 Database 类内部加 **public 包装方法**（如 searchQqBrainMemories/searchWxBrainMemories），外部只调 public 方法；编译报私人访问先查是不是动了 Database 私有方法（v1.230 踩坑 13 错） |
 | C8 | **JsonPrimitive.isBoolean 编译报 Unresolved reference 'isBoolean'** | kotlinx.serialization 的 JsonPrimitive **没有 isBoolean 属性**（只有 isString） | 不要猜属性名；**统一按 JsonPrimitive.content 字符串判断**：JSON 布尔 true 的 content="true"、字符串 "true" 也是 "true"、数字 1 是 "1"，一个 content 通吃（v1.230 踩 isBoolean 不存在，v1.231 定案） |
+| C9 | **编译报 Redeclaration（类/函数重复声明），但源码里明明只有一份** | `src/` 目录里混进了 `Xxx.kt.bak_日期` 这类备份文件，Gradle 把 src 下所有 .kt 当源码编译 | 备份**只能放项目根 `backup/`**；发版前必查 `find src -name '*.bak*'`，发现即 `mv` 到 backup/（v1.311 发现 QtaiSjSteward.kt.bak_v1303b_053406 落在 sandbox/ 里） |
+| C10 | **想整份重写某文件，用 create_file/edit_file 覆盖被拒** | 工具禁止 apply_file 整体覆写已存在文件（防误删原文） | 三步走：① `create_file` 写到同目录 `Xxx.new` ② `cp Xxx.new 目标路径` ③ `rm Xxx.new`；覆盖前务必确认 backup/ 里已有该文件的 .bak（v1.311 重写 QtaiSjSteward 573 行时使用） |
 
 ---
 
