@@ -479,8 +479,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .sidebar.open{transform:translateX(0)}
 .side-brand{padding:16px 18px 14px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border)}
 .side-brand-sub{font-size:10px;color:var(--muted);font-weight:400;margin-top:2px;letter-spacing:.3px}
-.nav-group{padding:16px 18px 6px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:600}
-.sidebar nav a{display:flex;align-items:center;gap:11px;padding:11px 18px;color:var(--muted);text-decoration:none;font-size:15px;cursor:pointer;transition:.12s;border-left:2px solid transparent}
+/* ★ v1.313.3 分组标题（「模型供给」这类）应该弱化，不能抢一级菜单的视觉 */
+.nav-group{padding:14px 18px 5px;font-size:10px;color:var(--muted);opacity:.75;letter-spacing:.02em;font-weight:400}
+/* ★ v1.313.3 一级菜单（服务商/模型…）：放大并提高对比度，视觉主体 */
+.sidebar nav a{display:flex;align-items:center;gap:11px;padding:11px 18px;color:var(--text);text-decoration:none;font-size:16px;cursor:pointer;transition:.12s;border-left:2px solid transparent}
 .sidebar nav a b{font-weight:500}
 .sidebar nav a svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 /* ★ v1.313.2 首页独立置顶项：与分组项视觉区分 */
@@ -783,7 +785,8 @@ background:var(--surface);-webkit-backdrop-filter:none;backdrop-filter:none;box-
 .nav-fold>summary::-webkit-details-marker{display:none}
 .nav-fold>summary::after{content:"›";margin-left:auto;color:var(--muted);font-size:12px;transition:transform .15s}
 .nav-fold[open]>summary::after{transform:rotate(90deg)}
-.nav-fold[open]>summary{color:var(--text)}
+/* ★ v1.313.3 展开状态的分组标题保持弱化，不再变成 --text 亮色（原先会抢一级菜单视觉） */
+.nav-fold[open]>summary{color:var(--muted)}
 .dev-entry{margin-top:6px;opacity:.72}
 .dev-entry:hover{opacity:1}
 /* ===== ★ v1.311 移动端自适应：表格转卡片（需 td 带 data-label）===== */
