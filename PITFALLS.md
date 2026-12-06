@@ -215,3 +215,10 @@
 - **根因**：healthCache 是纯内存，重启即空；`Main.kt` 自动测速有 30s 延迟（v1.262 设计，防抢上游配额），这段窗口无数据。v1.274 的回落只覆盖 channelMask，其它字段（lastHealthy/lastCheckTime/ttft/tps）仍返回默认值，造成「有图标却显示未测速」自相矛盾。
 - **修复**：①`AdminApi` 的 getModelSpeedStatus 全字段回落 speed_history；②`Database.getLatestSpeedHistoryPerModel()` 取每模型最近一条；③`GatewayScheduler.warmupFromHistory()` 在 Ktor 监听前用历史预热 healthCache（零网络零 token），日志 `[Gateway] history warmup healthCache: N`；④rank 接口补齐 channelMask/channelCount。
 - **验证**：重启 14s 后 46 模型 lastCheckTime=0 的数量为 0，通道图标立即显示。
+
+## A17 浮动层 z-index 必须守住层级基线（抽屉被顶栏/底部导航盖住、被玻璃半透明糊住）
+- **现象（v1.313.5 线上）**：手机上点三道杠，侧边抽屉被顶栏与底部导航盖住；玻璃模式下抽屉半透明，主内容文字从背后透出来，整片模糊。
+- **根因**：①`.sidebar` 的 `z-index:951`，低于 `.topbar`/`.bottom-nav` 的 `1000`；②`[data-glass="on"] .sidebar` 套用了统一玻璃规则，`background:rgba(var(--surface-rgb),.62)` + `backdrop-filter:blur(18px)`，抽屉成半透明片。
+- **修复（v1.313.6）**：①`.sidebar` z-index → **1080**；②新增 `[data-glass="on"] .sidebar,[data-theme="light"][data-glass="on"] .sidebar{background:var(--surface);backdrop-filter:none}` 覆盖规则，抽屉无论主题/玻璃开关都保持实心。
+- **基线（今后新增浮层照此取值）**：遮罩 950 < 顶栏/底部导航 1000 < **抽屉 1080** < modal 1200 < cmdk 1400 < toast 1500。
+- **验证方法**：`curl` 线上 `/admin` 后 `grep -o '\.sidebar{[^}]*}'` 看 z-index 实际值，`sed -n '/抽屉面板必须实心/,+6p'` 看覆盖规则是否在线上 HTML 里。只查本地源码不算验证。
