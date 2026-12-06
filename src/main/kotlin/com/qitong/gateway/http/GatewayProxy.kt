@@ -222,6 +222,18 @@ class GatewayProxy(private val database: Database) {
     /** 构建故障转移尝试列表（对齐原APP：qtai-sj 走强制池顺序；具体模型=请求模型置首+池其余按序作候选）
      *  ★ v1.160 修复 v1.160 把强制池错误接管到所有请求：只有原始请求是 qtai-sj 才整体走强制池；
      *    具体模型请求 → 请求模型置首 + 池其余按序作候选（APP 版 1817 行语义），无池时测速排行兜底 */
+    /**
+     * ★ v1.313.8 取该作用域的强制池 key（与 buildAttemptModels 同源规则：用户池优先，qtai-sj 回退全局池）。
+     * 只用于把「智能调度大脑」的候选收窄到用户自己配的池子，不参与实际转发排序。
+     */
+    private fun forcedPoolKeysOf(userId: Long, isQtaiSj: Boolean): List<String> {
+        fun split(s: String) = s.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        if (userId <= 0) return split(database.getConfig("forced_pool_keys", ""))
+        val userPool = split(database.getUserConfig(userId, "forced_pool_keys", ""))
+        if (userPool.isNotEmpty()) return userPool
+        return if (isQtaiSj) split(database.getConfig("forced_pool_keys", "")) else emptyList()
+    }
+
     fun buildAttemptModels(
         models: List<AiModel>,
         modelId: String,
@@ -678,10 +690,27 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         if (isQtaiSj && SmartDispatcher.isEnabled(database, ownerId)) {
             val brainKey = SmartDispatcher.brainModelKey(database, ownerId)
             if (brainKey.isNotBlank()) {
-                val candidates = buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj, need)
+                val attempts = buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj, need)
                     .filter { it.isEnabled && !CapabilityRouter.excluded(it, need, database) }
                     .map { GatewayScheduler.routeKey(it.providerId, it.modelId) }
                     .distinct()
+                // ★ v1.313.8 候选收窄：用户配了强制池，且池内还有健康模型时，大脑只能在池内挑。
+                //   为什么：attemptModels 为了故障转移把池外几十个模型挂在后面，大脑看到的是"全库候选"，
+                //   于是会出现綦桐说的「明明池里好好的，它突然跳去别的模型」。池外模型保留给故障转移用，
+                //   但不该由大脑主动选。
+                val poolKeys = forcedPoolKeysOf(ownerId, isQtaiSj)
+                val poolCandidates = if (poolKeys.isEmpty()) attempts else attempts.filter { k ->
+                    poolKeys.any { pk -> pk == k || pk.substringAfter("::", pk) == k.substringAfter("::", k) }
+                }
+                val healthyPoolCandidates = poolCandidates.filter { k ->
+                    val parts = k.split("::")
+                    val h = GatewayScheduler.healthOf(parts.getOrNull(0)?.toLongOrNull() ?: 0L, parts.getOrNull(1) ?: "")
+                    h == null || h.isHealthy
+                }
+                val candidates = if (poolCandidates.isNotEmpty() && healthyPoolCandidates.isNotEmpty()) {
+                    println("[SmartDispatch] 候选收窄到强制池 ${healthyPoolCandidates.size} 个（另有 ${attempts.size - healthyPoolCandidates.size} 个池外/不健康模型仅作故障转移）")
+                    healthyPoolCandidates
+                } else attempts
                 val decided: String? = runCatching {
                     kotlinx.coroutines.withTimeoutOrNull(14_000) {
                         // ★ v1.313.8 把「能力需求 + 真实调用成功率」一起交给大脑，并做输出校验

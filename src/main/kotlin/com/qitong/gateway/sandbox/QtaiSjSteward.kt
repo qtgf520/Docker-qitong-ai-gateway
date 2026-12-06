@@ -56,6 +56,13 @@ object QtaiSjSteward {
     const val K_MAX_INSTANCES = "qtai_sj_steward_max_instances"      // ★ v1.311 协程上限，默认 200
     const val K_MANUAL_GRACE = "qtai_sj_steward_manual_grace_sec"    // ★ v1.311 手动静默期秒，默认 180
     const val K_TOOL_PROBE_HOURS = "qtai_sj_steward_tool_probe_hours" // ★ v1.313.8 工具通道实测间隔小时，默认 6（0=关）
+    /** ★ v1.313.9 被管家移出池、等待复检加回的 key 清单（逗号分隔，按作用域存），上限 8 个 */
+    const val K_PENDING_READD = "qtai_sj_steward_pending_readd"
+
+    /** ★ v1.313.9 待加回模型的复检间隔：被移出的模型每 30 分钟复测一次，健康就加回池尾 */
+    private const val READD_RETRY_MS = 30 * 60 * 1000L
+    /** ★ v1.313.9 待复检清单上限（防池抖动时无限膨胀） */
+    private const val READD_MAX = 8
 
     /** 最小巡检间隔（分钟）：8 个模型测速本身就要 30~120 秒，再小会自己踩自己 */
     private const val MIN_INTERVAL_MIN = 3
@@ -77,6 +84,8 @@ object QtaiSjSteward {
     private val failStreak = ConcurrentHashMap<String, Int>()
     /** ★ v1.313.8 工具通道探针最近一次时间：routeKey -> 时间戳（内存态，重启清零=重启后补测一轮，合理） */
     private val toolProbeAt = ConcurrentHashMap<String, Long>()
+    /** ★ v1.313.9 待加回模型最近一次复检时间：作用域|routeKey -> 时间戳（内存态，重启清零=重启后立刻补测一轮） */
+    private val readdRetryAt = ConcurrentHashMap<String, Long>()
     /** 上一轮是否正在跑（防重入：测速可能比间隔还久）。★ v1.311 按作用域隔离，避免多用户互相跳过 */
     private val patrolInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
     /** 最近一次巡检摘要（供接口/UI 展示，不落库也能看） */
@@ -150,6 +159,21 @@ object QtaiSjSteward {
     /** 作用域化配置键：全局原样，用户级加 user:{id}: 前缀 */
     private fun scopedKey(base: String, userId: Long): String =
         if (userId <= 0L) base else "user:$userId:$base"
+
+    /**
+     * ★ v1.313.9 待复检清单读取/写入。
+     * 为什么需要：巡检只测「池内模型」，而模型一旦被移出池就不再是池内模型 → 永远不会被重测，
+     * 于是 auto_readd（恢复自动加回）变成死代码，綦桐要的「加回恢复的」根本不会发生。
+     */
+    private fun pendingReaddKeys(db: Database, userId: Long): List<String> =
+        runCatching { db.getConfig(scopedKey(K_PENDING_READD, userId), "") }.getOrDefault("")
+            .split(",").map { it.trim() }.filter { it.isNotBlank() }.distinct().take(READD_MAX)
+
+    private fun savePendingReaddKeys(db: Database, userId: Long, keys: List<String>) {
+        runCatching {
+            db.setConfig(scopedKey(K_PENDING_READD, userId), keys.distinct().take(READD_MAX).joinToString(","))
+        }
+    }
 
     private fun maxInstances(db: Database): Int =
         (runCatching { db.getConfig(K_MAX_INSTANCES, "$DEFAULT_MAX_INSTANCES").toIntOrNull() }
@@ -411,6 +435,42 @@ object QtaiSjSteward {
                 }
             }.onFailure { println("[QtaiSteward] 工具通道探针异常: ${it.message}") }
 
+            // ========== 动作 A3：★ v1.313.9 待复检（被移出池的模型，每 30 分钟补测一次） ==========
+            // 为什么必须单独有这一步：v1.303 的 auto_readd 逻辑写的是「不在池内、但这次测速健康 → 加回」，
+            // 可巡检只测池内模型 —— 被移出的模型永远不在 measured 里，条件恒不成立，
+            // 「加回恢复的」等于没实现。这里维护一份待复检清单，定期把它们补测一遍。
+            var pendingCount = 0
+            runCatching {
+                if (autoReadd(db)) {
+                    val pendingKeys = pendingReaddKeys(db, userId)
+                    val now = System.currentTimeMillis()
+                    val stillPending = mutableListOf<String>()
+                    for (k in pendingKeys) {
+                        val m = modelMap[k]
+                        // 模型被删/停用 → 从待复检里剔除，避免清单被死 key 卡住
+                        val provider = m?.let { runCatching { db.getProviderById(it.providerId) }.getOrNull() }
+                        if (m == null || provider == null || !provider.isEnabled) continue
+                        if (k in poolKeys) continue   // 已经在池里了（可能用户手动加回）→ 无需待复检
+                        stillPending.add(k)
+                        if (now - (readdRetryAt["$userId|$k"] ?: 0L) < READD_RETRY_MS) continue
+                        readdRetryAt["$userId|$k"] = now
+                        val h = runCatching { GatewayScheduler.measureModel(m, provider) }
+                            .getOrElse {
+                                GatewayScheduler.ModelHealth(
+                                    m.modelId, m.providerId, Long.MAX_VALUE,
+                                    lastCheckTime = System.currentTimeMillis(),
+                                    isHealthy = false, failReason = "复检异常:${it.message?.take(20) ?: ""}",
+                                )
+                            }
+                        measured.add(h)
+                        GatewayScheduler.applyStewardHealth(h)
+                        delay(PER_MODEL_GAP_MS)
+                    }
+                    pendingCount = stillPending.size
+                    savePendingReaddKeys(db, userId, stillPending)
+                }
+            }.onFailure { println("[QtaiSteward] 待复检异常: ${it.message}") }
+
             // ========== 动作 B：健康处置（移出 / 加回 / 加最快的） ==========
             val threshold = failThreshold(db)
             val removed = mutableListOf<String>()
@@ -429,12 +489,20 @@ object QtaiSjSteward {
                         if (ActiveModelWriter.removeFromPool(db, userId, key, "连续${n}次失败")) {
                             removed.add("${h.modelId}（连续${n}次失败: ${h.failReason.ifBlank { "不可用" }}）")
                             failStreak.remove(streakKey)
+                            // ★ v1.313.9 记入待复检清单，否则被移出后再也不会被重测/加回
+                            runCatching {
+                                val pend = pendingReaddKeys(db, userId)
+                                if (key !in pend) savePendingReaddKeys(db, userId, pend + key)
+                            }
+                            readdRetryAt["$userId|$key"] = System.currentTimeMillis()
                         }
                     }
                 }
             }
 
             // 恢复的模型：不在池内、但这次测速健康 → 加回池尾
+            // ★ v1.313.9 注意：measured 里现在既有「池内模型」也有「动作 A3 补测的待复检模型」，
+            //   后者正是被移出过的模型 —— 这一支才真正能触发（旧实现里它恒为空集）。
             if (autoReadd(db)) {
                 val currentPool = ActiveModelWriter.pool(db, userId)
                 val candidates = measured.filter {
@@ -446,6 +514,12 @@ object QtaiSjSteward {
                     if (ActiveModelWriter.appendToPool(db, userId, key)) {
                         readded.add(h.modelId)
                         failStreak.remove(scopeStreak(userId, key))
+                        // 加回成功 → 从待复检清单移除
+                        runCatching {
+                            val pend = pendingReaddKeys(db, userId)
+                            if (key in pend) savePendingReaddKeys(db, userId, pend - key)
+                        }
+                        readdRetryAt.remove("$userId|$key")
                     }
                 }
             }
@@ -512,10 +586,13 @@ object QtaiSjSteward {
 
             // ========== 动作 D：只在有变更时写日志 ==========
             val changed = removed.isNotEmpty() || readded.isNotEmpty() || sorted.isNotEmpty()
-            val healthyCount = measured.count { it.isHealthy }
+            // ★ v1.313.9 measured 里含了"A3 补测的池外待复检模型"，统计口径要分开，否则摘要会虚报巡检数量
+            val poolMeasuredCount = measured.count { routeKey(it.providerId, it.modelId) in poolKeys }
+            val healthyCount = measured.count { it.isHealthy && routeKey(it.providerId, it.modelId) in poolKeys }
             val elapsed = ((System.currentTimeMillis() - startedAt) / 1000).toString()
             val parts = mutableListOf<String>()
-            parts.add("巡检 ${measured.size} 个（健康 $healthyCount）")
+            parts.add("巡检 $poolMeasuredCount 个（健康 $healthyCount）")
+            if (pendingCount > 0) parts.add("待复检 $pendingCount 个")
             if (removed.isNotEmpty()) parts.add("移出: ${removed.joinToString("、")}")
             if (readded.isNotEmpty()) parts.add("加回: ${readded.joinToString("、")}")
             if (sorted.isNotEmpty()) parts.add("已按测速调序")
@@ -541,8 +618,9 @@ object QtaiSjSteward {
             report["trigger"] = trigger
             report["userId"] = userId
             report["poolSize"] = poolKeys.size
-            report["measured"] = measured.size
+            report["measured"] = poolMeasuredCount
             report["healthy"] = healthyCount
+            report["pendingReadd"] = pendingCount
             report["removed"] = removed
             report["readded"] = readded
             report["sorted"] = sorted
