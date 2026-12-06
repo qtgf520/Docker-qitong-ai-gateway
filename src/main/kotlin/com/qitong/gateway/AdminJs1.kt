@@ -132,8 +132,15 @@ function applyShell(){
       group.style.display = any ? '' : 'none';
     }
   });
+  // ★ v1.313 入口按钮：按当前壳显示对应文案
+  //   dev 壳 → 「查看用户视角」；user 壳 → 「开发者面板」；非管理员在 user 壳应隐藏整个入口
   var ent = document.querySelector('.sidebar .dev-entry');
-  if (ent) ent.style.display = '';
+  if (ent) {
+    var canSwitch = (_role === 'admin' || _role === 'dev');
+    ent.style.display = canSwitch ? '' : 'none';
+    var label = ent.querySelector('b');
+    if (label) label.textContent = isDev ? '查看用户视角' : '开发者面板';
+  }
   document.body.setAttribute('data-shell', sh);
 }
 // 拉取真实角色并刷新壳（登录后 / 刷新页面时调用）
