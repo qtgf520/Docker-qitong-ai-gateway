@@ -485,11 +485,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .sidebar.open{transform:translateX(0)}
 .side-brand{padding:16px 18px 14px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border)}
 .side-brand-sub{font-size:10px;color:var(--muted);font-weight:400;margin-top:2px;letter-spacing:.3px}
-/* ★ v1.313.3 分组标题（「模型供给」这类）应该弱化，不能抢一级菜单的视觉 */
-.nav-group{padding:14px 18px 5px;font-size:10px;color:var(--muted);opacity:.75;letter-spacing:.02em;font-weight:400;-webkit-text-size-adjust:none;text-size-adjust:none}
-/* ★ v1.313.3 一级菜单（服务商/模型…）：放大并提高对比度，视觉主体 */
-.sidebar nav a{display:flex;align-items:center;gap:11px;padding:11px 18px;color:var(--text);text-decoration:none;font-size:16px;cursor:pointer;transition:.12s;border-left:2px solid transparent;-webkit-text-size-adjust:none;text-size-adjust:none}
-.sidebar nav a b{font-weight:500;font-size:16px;-webkit-text-size-adjust:none;text-size-adjust:none}
+/* ★ v1.313.5 比例回调：浏览器自动放大已被禁用，之前为对抗放大设的极端比例（10 vs 16）反而失衡
+   现在进入正常范围：分组标题 12px、菜单项 15px，与历史上好看的版本一致 */
+.nav-group{padding:14px 18px 6px;font-size:12px;color:var(--muted);letter-spacing:0;font-weight:500;-webkit-text-size-adjust:none;text-size-adjust:none}
+/* 一级菜单（服务商/模型…）：主体，15px 常规字重 */
+.sidebar nav a{display:flex;align-items:center;gap:11px;padding:10px 18px;color:var(--text);text-decoration:none;font-size:15px;cursor:pointer;transition:.12s;border-left:2px solid transparent;-webkit-text-size-adjust:none;text-size-adjust:none}
+.sidebar nav a b{font-weight:400;font-size:15px;-webkit-text-size-adjust:none;text-size-adjust:none}
 .sidebar nav a svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 /* ★ v1.313.2 首页独立置顶项：与分组项视觉区分 */
 .sidebar nav a.nav-home{margin:6px 10px 2px;padding:11px 14px;border-radius:9px;color:var(--text);font-weight:600;background:var(--surface2);border-left:none}
