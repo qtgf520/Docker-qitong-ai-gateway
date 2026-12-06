@@ -164,7 +164,8 @@ object SmartDispatcher {
             "3) 若请求估算上下文超过候选的 ctx，不能选。\n" +
             "排序偏好：在满足硬规则后，realRate（真实调用成功率）高 > healthy=true 且不 cooling > failStreak 小 > ttft 低/TPS 高 > channels 多。\n" +
             "realRate=-1 表示还没有真实调用数据，按中性看待，不要因为“没数据”就优先它。\n" +
-            "只能从给定候选中选择。严格只输出 JSON：{\"key\":\"providerId::modelId\",\"why\":\"不超过12字的中文理由\"}，不要输出任何解释。"
+            "只能从给定候选中选择。key 必须**原样照抄**候选数组里的 \"key\" 字段（形如 \"7::gpt-4o\"），不要只写模型名、不要加引号外的内容。\n" +
+            "严格只输出 JSON：{\"key\":\"providerId::modelId\",\"why\":\"不超过12字的中文理由\"}，不要输出任何解释。"
         val userPrompt = "本次请求需求：$needStr\n候选实时数据（JSON数组）：\n$metrics"
 
         val payload = buildJsonObject {
@@ -206,7 +207,7 @@ object SmartDispatcher {
                         json.parseToJsonElement(body).jsonObject["choices"]!!.jsonArray[0]
                             .jsonObject["message"]!!.jsonObject["content"]!!.jsonPrimitive.content
                     }.getOrNull() ?: return@withContext null
-                    val chosen = extractKey(content) ?: return@withContext null
+                    val chosen = extractKey(content)?.let { normalizeChosen(it, candidates) } ?: return@withContext null
                     // 1) 必须在候选中
                     if (!candidates.contains(chosen)) {
                         println("[SmartDispatch] 大脑选了候选外的 $chosen，作废")
@@ -228,17 +229,46 @@ object SmartDispatcher {
     }
 
     /** 从模型回复里提取 providerId::modelId */
+    /**
+     * ★ v1.313.10 大脑输出归一化。
+     * 为什么需要：小模型当大脑时经常只回模型名（"deepseek-flash"）而不是完整 key（"2::deepseek-flash"），
+     * 原实现直接判"候选外"作废 → 白烧一轮 LLM 还退化成确定性排序。这里把裸模型名按候选项后缀反查，
+     * 唯一命中就补全成完整 key；若同名多服务商（有歧义）则不猜，照原样返回让校验作废。
+     */
+    private fun normalizeChosen(raw: String, candidates: List<String>): String {
+        val k = raw.trim().trim('"', '\'', '`', ' ')
+        if (k.isBlank()) return k
+        if (k in candidates) return k
+        // 已带 providerId 前缀但格式不对（空格/大小写等）→ 按 routeKey 直接比对不猜
+        val suffix = k.substringAfter("::", k)
+        val byName = candidates.filter { it.substringAfter("::", it) == suffix }
+        if (byName.size == 1) {
+            if (byName[0] != k) println("[SmartDispatch] 大脑输出归一化：$k → ${byName[0]}")
+            return byName[0]
+        }
+        return k
+    }
+
     private fun extractKey(text: String): String? {
-        // 先尝试 JSON
+        // 0) 全角引号先归一（小模型常把 “key” 写成中文引号，导致 JSON 解析失败）
+        val cleaned = text.replace('“', '"').replace('”', '"').replace('‘', '"').replace('’', '"')
+        // 1) 严格 JSON
         runCatching {
-            val s = text.substringAfter("{", "").substringBeforeLast("}", "")
+            val s = cleaned.substringAfter("{", "").substringBeforeLast("}", "")
             val obj = json.parseToJsonElement("{$s}").jsonObject
             val k = obj["key"]?.jsonPrimitive?.content
             if (!k.isNullOrBlank()) return k.trim()
         }
-        // 退化：正则匹配 x::y 或裸 modelId
-        val m = Regex("([0-9]+::)?[A-Za-z0-9._/\\-]+").find(text.trim())
-        return m?.value?.trim()
+        // 2) 正则只取 "key" 的**值**（★ v1.313.11：旧实现直接扫裸标识符，会把字段名 "key" 当成模型名，
+        //    表现为日志「大脑选了候选外的 key，作废」—— 白白烧掉一轮 LLM）
+        Regex("\"key\"\\s*:\\s*\"([^\"]+)\"").find(cleaned)?.groupValues?.getOrNull(1)
+            ?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        // 3) 形如 7::gpt-4o 的完整 key
+        Regex("[0-9]+::[A-Za-z0-9._/\\-]+").find(cleaned)?.value?.let { return it.trim() }
+        // 4) 裸模型名兜底：跳过 JSON 字段名/说明词，避免再把 "key"/"why" 当模型
+        val reserved = setOf("key", "why", "model", "reason", "json", "null", "true", "false")
+        return Regex("[A-Za-z0-9._/\\-]{2,}").findAll(cleaned).map { it.value }
+            .firstOrNull { it.lowercase() !in reserved }?.trim()
     }
 
     private fun resolveModel(database: Database, key: String): com.qitong.gateway.model.AiModel? {
