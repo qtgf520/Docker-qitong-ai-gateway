@@ -36,6 +36,15 @@
 | C9 | **编译报 Redeclaration（类/函数重复声明），但源码里明明只有一份** | `src/` 目录里混进了 `Xxx.kt.bak_日期` 这类备份文件，Gradle 把 src 下所有 .kt 当源码编译 | 备份**只能放项目根 `backup/`**；发版前必查 `find src -name '*.bak*'`，发现即 `mv` 到 backup/（v1.311 发现 QtaiSjSteward.kt.bak_v1303b_053406 落在 sandbox/ 里） |
 | C10 | **想整份重写某文件，用 create_file/edit_file 覆盖被拒** | 工具禁止 apply_file 整体覆写已存在文件（防误删原文） | 三步走：① `create_file` 写到同目录 `Xxx.new` ② `cp Xxx.new 目标路径` ③ `rm Xxx.new`；覆盖前务必确认 backup/ 里已有该文件的 .bak（v1.311 重写 QtaiSjSteward 573 行时使用） |
 
+
+## 🚨 架构改造事故
+
+| # | 症状 | 根因 | 正确做法 |
+|---|------|------|----------|
+| A1 | **站长登录后台，左侧导航只剩十几项，运维功能全部消失，第一反应是"源码被删了"** | 「双壳改造」只改了导航数组，**没改登录落地页的角色分流**。`adminHtml()` 被改成用户壳后，`get("/")`/`get("/admin")` 仍然对所有登录用户返回 `adminHtml()`，管理员被降级；叠加 `get("/")` 只读 `Authorization` 头不读 `qt_session` cookie，浏览器登录直接落到官网首页 | ①**改动「谁能看到什么」之前，先 grep 所有落地页路由**（`get("/")`、`get("/admin")`、`/dev`），逐个确认按角色分流；②**凭证读取必须统一走 `call.authUser(database)`**（同时支持 Authorization 头 + qt_session cookie），禁止手写 `call.request.headers["Authorization"]` 单通道读取；③壳类型由后端注入 `window.__SHELL__`，前端不许靠 URL 猜壳（v1.311.2 事故） |
+| A2 | **改造后"感觉功能少了"，但不确定少了哪些** | 只对比了导航条数（33→28 看着像少 5 项），没有逐页 diff | 用 `git show <老commit>:文件 \| grep -o 'data-page="[a-z]*"'` 与当前 `grep` 结果做 **`sort -u` 差集**，逐项核实每个页面在哪个壳、是否可达（v1.311.2 查出 chat/keys/memory/kb/tickets 5 项被划走） |
+| A3 | **拿 `Authorization` 头 curl 通过，但浏览器里就是不行** | 浏览器登录态只放 `qt_session` cookie，不发 Authorization 头。用 curl 加 `-H "Authorization: Bearer xxx"` 测出来的结果不代表浏览器真实行为 | 验证登录态页面必须用 **cookie**：`T=$(sqlite3 data/gateway.db "SELECT token FROM sessions WHERE user_id=N ORDER BY expires_at DESC LIMIT 1")` 然后 `curl -H "Cookie: qt_session=$T"`。管理员、普通用户、未登录**三种身份都必须各测一遍** |
+
 ---
 
 ## 🎨 前端 JS / UI 坑
