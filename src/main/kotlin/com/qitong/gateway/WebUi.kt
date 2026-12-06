@@ -451,7 +451,13 @@ a{display:inline-block;padding:8px 18px;border-radius:8px;background:#3E7BFA;col
   --surface-rgb:255,255,255;--primary-rgb:47,107,223;
 }
 html,body{height:100%}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);overflow-x:hidden;-webkit-font-smoothing:antialiased}
+/* ★★★ v1.313.4 关键修复：禁用移动端浏览器自动字体放大（Font Boosting / Text Autosizing）
+   手机 Chrome / 夸克 / UC 等会在「窄容器 + 短文本块」时把字号自动放大 2~3 倍来"方便阅读"。
+   本站侧边栏只有 238px 宽，「服务商」这种 3 字条目会被放大到 40px+，
+   而「模型供给」因在 <summary> 里宽度不同只放大到 15px —— 这就是用户看到的荒唐比例。
+   全部三个前缀都要写：-webkit-（Chrome/Safari）、-moz-（Firefox）、-ms-（IE/Edge Legacy）。 */
+html{-webkit-text-size-adjust:100%!important;-moz-text-size-adjust:100%!important;-ms-text-size-adjust:100%!important;text-size-adjust:100%!important}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);overflow-x:hidden;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%!important;text-size-adjust:100%!important}
 #app{min-height:100vh;display:flex;flex-direction:column}
 /* ===== 顶栏 ===== */
 .topbar{position:fixed;top:10px;left:16px;right:16px;height:52px;background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.18),0 1px 3px rgba(0,0,0,.12);display:flex;align-items:center;padding:0 14px;z-index:1000;max-width:calc(100vw - 32px);overflow:hidden;transition:box-shadow .2s ease}
@@ -480,10 +486,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .side-brand{padding:16px 18px 14px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border)}
 .side-brand-sub{font-size:10px;color:var(--muted);font-weight:400;margin-top:2px;letter-spacing:.3px}
 /* ★ v1.313.3 分组标题（「模型供给」这类）应该弱化，不能抢一级菜单的视觉 */
-.nav-group{padding:14px 18px 5px;font-size:10px;color:var(--muted);opacity:.75;letter-spacing:.02em;font-weight:400}
+.nav-group{padding:14px 18px 5px;font-size:10px;color:var(--muted);opacity:.75;letter-spacing:.02em;font-weight:400;-webkit-text-size-adjust:none;text-size-adjust:none}
 /* ★ v1.313.3 一级菜单（服务商/模型…）：放大并提高对比度，视觉主体 */
-.sidebar nav a{display:flex;align-items:center;gap:11px;padding:11px 18px;color:var(--text);text-decoration:none;font-size:16px;cursor:pointer;transition:.12s;border-left:2px solid transparent}
-.sidebar nav a b{font-weight:500}
+.sidebar nav a{display:flex;align-items:center;gap:11px;padding:11px 18px;color:var(--text);text-decoration:none;font-size:16px;cursor:pointer;transition:.12s;border-left:2px solid transparent;-webkit-text-size-adjust:none;text-size-adjust:none}
+.sidebar nav a b{font-weight:500;font-size:16px;-webkit-text-size-adjust:none;text-size-adjust:none}
 .sidebar nav a svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 /* ★ v1.313.2 首页独立置顶项：与分组项视觉区分 */
 .sidebar nav a.nav-home{margin:6px 10px 2px;padding:11px 14px;border-radius:9px;color:var(--text);font-weight:600;background:var(--surface2);border-left:none}

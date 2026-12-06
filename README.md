@@ -225,6 +225,22 @@ Copyright 2026 綦桐 (qtgf520)
 
 ## 📝 更新日志（CHANGELOG）
 
+### v1.313.4（紧急修复 · 禁用移动端浏览器自动字体放大）
+
+- **现象**：分组标题「模型供给」15px，而它下面的「服务商 / 模型」却是 **45px** —— 这个比例光靠 CSS 写不出来，因为 CSS 里写的是 10px 和 16px。
+- **真根因**：手机 Chrome / 夸克 / UC 等浏览器在「**窄容器 + 短文本块**」时会自动把字号放大 2~3 倍来"方便阅读"。本站侧边栏只有 238px 宽，「服务商」这种 3 字条目被放大到 40px+，而「模型供给」因在 `<summary>` 里宽度不同只放大到 15px —— 两种元素被浏览器做了**不同倍数**的放大，才出现荒唐比例。
+- **修复**：
+
+| 位置 | 改动 |
+|---|---|
+| `html` | `-webkit-text-size-adjust:100%!important` / `-moz-text-size-adjust:100%!important` / `-ms-text-size-adjust:100%!important` / `text-size-adjust:100%!important` |
+| `body` | 同上（含 `-webkit-` 前缀） |
+| `.nav-group` | 追加 `-webkit-text-size-adjust:none; text-size-adjust:none` |
+| `.sidebar nav a` | 同上 |
+| `.sidebar nav a b` | 同上 |
+
+- **教训**：CSS 里写的 `font-size` 只是**请求值**，手机浏览器可以改。排查「字号不对」时，**第一件事不是改 CSS，而是先查 `text-size-adjust` 是否被浏览器覆盖**。
+
 ### v1.313.3（UI 修复 · 分组标题与一级菜单的层级关系纠正）
 
 - **问题**：分组标题「模型供给」那几个字太大太抢眼，而它下面的服务商 / 模型等一级菜单反而偏小 —— 视觉层级颠倒。
