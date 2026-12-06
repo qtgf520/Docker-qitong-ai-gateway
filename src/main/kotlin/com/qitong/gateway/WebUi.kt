@@ -226,6 +226,7 @@ async function doRegister(){
     private fun navHtml(dev: Boolean): String = if (dev) """  <aside class="sidebar" id="sidebar">
     <div class="side-brand">綦桐AI网关<div class="side-brand-sub">AI API Gateway Console</div></div>
     <nav>
+      <a data-page="dashboard" class="nav-home"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
       <details class="nav-fold" open><summary class="nav-group">模型供给</summary>
       <a data-page="providers"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg><b>服务商</b></a>
       <a data-page="models"><svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg><b>模型</b></a>
@@ -271,15 +272,13 @@ async function doRegister(){
       </details>
       <details class="nav-fold" open><summary class="nav-group">账户</summary>
       <a data-page="profile"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><b>个人中心</b></a>
-      <a data-page="dashboard"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
       </details>
       <a href="javascript:void(0)" onclick="toggleShellView()" class="dev-entry"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><b>查看用户视角</b></a>
     </nav>
   </aside>""" else """  <aside class="sidebar" id="sidebar">
     <div class="side-brand">綦桐AI网关<div class="side-brand-sub">AI API Gateway Console</div></div>
     <nav>
-      <div class="nav-group">概览</div>
-      <a data-page="dashboard"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
+      <a data-page="dashboard" class="nav-home"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
       <div class="nav-group">用量与额度</div>
       <a data-page="usage"><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><b>用量统计</b></a>
       <a data-page="subs"><svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8"/><rect x="2" y="7" width="20" height="5" rx="1"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg><b>模型额度</b></a>
@@ -378,10 +377,13 @@ ${adminCss()}
     <div id="view-cards" class="view"></div>
     <div id="view-about" class="view"></div>
   </main>
-  <!-- 底部导航（移动端）· 精简为4个核心 -->
-  <nav class="bottom-nav" id="bottomNav">
-    ${if (dev) """    <a data-page="dashboard" class="active"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>    <a data-page="providers"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg><b>服务商</b></a>    <a data-page="models"><svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg><b>模型</b></a>""" else """    <a data-page="dashboard" class="active"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>    <a data-page="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><b>内置聊天</b></a>"""}
-  </nav>
+  <!-- 底部导航（移动端）· 两壳统一 4 项：首页 / 聊天 / 用量 / 我的 -->
+   <nav class="bottom-nav" id="bottomNav">
+     <a data-page="dashboard"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
+     <a data-page="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><b>聊天</b></a>
+     <a data-page="usage"><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><b>用量</b></a>
+     <a data-page="profile"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><b>我的</b></a>
+   </nav>
 </div>
 <!-- 命令面板 (Ctrl+K) -->
 <div class="cmdk" id="cmdk" onclick="if(event.target===this)closePalette()">
@@ -472,14 +474,18 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:950}
 .mask.show{display:block}
 /* ===== 侧边栏（默认收起，三道杠展开悬浮最前） ===== */
-.sidebar{position:fixed;top:72px;left:0;bottom:0;width:212px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;z-index:951;transform:translateX(-100%);transition:transform .24s ease;box-shadow:6px 0 28px rgba(0,0,0,.22);display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
+.sidebar{position:fixed;top:72px;left:0;bottom:0;width:238px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;z-index:951;transform:translateX(-100%);transition:transform .24s ease;box-shadow:6px 0 28px rgba(0,0,0,.22);display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
 .sidebar nav{flex:1;overflow-y:auto;padding-bottom:24px;-webkit-overflow-scrolling:touch}
 .sidebar.open{transform:translateX(0)}
 .side-brand{padding:16px 18px 14px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border)}
 .side-brand-sub{font-size:10px;color:var(--muted);font-weight:400;margin-top:2px;letter-spacing:.3px}
-.nav-group{padding:14px 18px 5px;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em}
-.sidebar nav a{display:flex;align-items:center;gap:10px;padding:8px 18px;color:var(--muted);text-decoration:none;font-size:13px;cursor:pointer;transition:.12s;border-left:2px solid transparent}
-.sidebar nav a svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.nav-group{padding:16px 18px 6px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:600}
+.sidebar nav a{display:flex;align-items:center;gap:11px;padding:11px 18px;color:var(--muted);text-decoration:none;font-size:15px;cursor:pointer;transition:.12s;border-left:2px solid transparent}
+.sidebar nav a b{font-weight:500}
+.sidebar nav a svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+/* ★ v1.313.2 首页独立置顶项：与分组项视觉区分 */
+.sidebar nav a.nav-home{margin:6px 10px 2px;padding:11px 14px;border-radius:9px;color:var(--text);font-weight:600;background:var(--surface2);border-left:none}
+.sidebar nav a.nav-home.active{color:var(--primary);background:var(--surface2);box-shadow:inset 0 0 0 1px var(--primary)}
 .sidebar nav a:hover{background:var(--surface2);color:var(--text)}
 .sidebar nav a.active{background:var(--surface2);color:var(--primary);border-left-color:var(--primary);font-weight:600}
 /* ===== 内容区（全宽，侧边栏悬浮） ===== */
@@ -710,10 +716,12 @@ h1.md-h{font-size:17px}h2.md-h{font-size:16px}h3.md-h{font-size:15px}h4.md-h,h5.
   .sidebar nav{padding-bottom:80px}
   .content{margin-left:0;padding:74px 14px 76px;max-width:100%}
   .grid-3,.grid-2,.grid-4{grid-template-columns:1fr}
-  .bottom-nav{display:flex;position:fixed;bottom:0;left:0;right:0;background:var(--surface);border-top:1px solid var(--border);z-index:1000}
-  .bottom-nav a{flex:1;display:flex;flex-direction:column;align-items:center;padding:7px 2px;color:var(--muted);text-decoration:none;font-size:10px;gap:2px}
-  .bottom-nav a svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .bottom-nav{display:flex;position:fixed;bottom:0;left:0;right:0;background:var(--surface);border-top:1px solid var(--border);z-index:1000;padding-bottom:env(safe-area-inset-bottom,0)}
+  .bottom-nav a{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:9px 2px 7px;color:var(--muted);text-decoration:none;font-size:12px;gap:3px;line-height:1.2}
+  .bottom-nav a svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .bottom-nav a b{font-weight:500}
   .bottom-nav a.active{color:var(--primary)}
+  .bottom-nav a.active b{font-weight:600}
   .topbar-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
   .topbar-right{flex-shrink:0}
   .topbar-title .ver{display:none}
