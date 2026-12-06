@@ -479,8 +479,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 /* ===== 遮罩 ===== */
 .mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:950}
 .mask.show{display:block}
-/* ===== 侧边栏（默认收起，三道杠展开悬浮最前） ===== */
-.sidebar{position:fixed;top:72px;left:0;bottom:0;width:238px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;z-index:951;transform:translateX(-100%);transition:transform .24s ease;box-shadow:6px 0 28px rgba(0,0,0,.22);display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
+/* ===== 侧边栏（默认收起，三道杠展开悬浮最前） ★ v1.313.6 z-index 951→1080：必须高于 topbar/bottom-nav(1000)，低于 modal(1200) ===== */
+.sidebar{position:fixed;top:72px;left:0;bottom:0;width:238px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;z-index:1080;transform:translateX(-100%);transition:transform .24s ease;box-shadow:6px 0 28px rgba(0,0,0,.22);display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
 .sidebar nav{flex:1;overflow-y:auto;padding-bottom:24px;-webkit-overflow-scrolling:touch}
 .sidebar.open{transform:translateX(0)}
 .side-brand{padding:16px 18px 14px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border)}
@@ -780,6 +780,12 @@ border-color:rgba(255,255,255,.6)}
 background:rgba(var(--surface-rgb),.68);
 -webkit-backdrop-filter:blur(26px) saturate(1.7);
 backdrop-filter:blur(26px) saturate(1.7)}
+/* ★ v1.313.6 抽屉面板必须实心：玻璃模式下侧栏半透明，主内容文字会从抽屉背后透出，整片糊成一片 */
+[data-glass="on"] .sidebar,[data-theme="light"][data-glass="on"] .sidebar{
+background:var(--surface);
+-webkit-backdrop-filter:none;
+backdrop-filter:none;
+box-shadow:6px 0 28px rgba(0,0,0,.22)}
 /* 系统级减少透明度偏好：自动退回实心面板 */
 @media (prefers-reduced-transparency: reduce){
 [data-glass="on"] .topbar,[data-glass="on"] .sidebar,[data-glass="on"] .modal-box,[data-glass="on"] .cmdk-box,[data-glass="on"] .toast,[data-glass="on"] .bottom-nav{
