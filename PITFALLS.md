@@ -51,6 +51,9 @@
 | A8 | **编辑 HTML 字符串时把 `<!--` 打成 `&gte;` 之类** | 手输 HTML 注释符/转义实体容易错，且 Kotlin 三引号里不会被 IDE 拦下 | 改完 HTML 模板立刻 `grep -n '&gte;\|&lte;\|&amp;gt'` 复查；注释能不用就不用 |
 | A9 | **scp 传 39M jar 时 stalled 后 exit 255** | 跨境链路对多连接并发不友好，scp 单流中途易被掐 | 用 DEV_GUIDE 的 **gzip 管道**：`gzip -c file \| ssh host 'cat > /path/x.gz && gunzip -f /path/x.gz && mv x target'`。git bundle 上传同理，实测稳定 |
 | A10 | **远端跑含大量引号的 shell 报 `syntax error near unexpected token`** | 多层嵌套引号在 ssh 转义后被打乱 | 写成本地脚本 → `base64 -w0 file > f.b64` → `ssh host "base64 -d > /tmp/x.sh && bash /tmp/x.sh" < f.b64`。**一劳永逸，不再与引号搏斗** |
+| A11 | **分组标题（「模型供给」）看起来比一级菜单还大，视觉层级颠倒** | 两个坑叠加：①`font-size` 小不代表视觉小 —— 中文 + `font-weight:600` + `letter-spacing:.08em` 会让 11px 的字**看起来比 15px 常规体更重**；②`.nav-fold[open]>summary{color:var(--text)}` 让展开态标题从灰变亮白，7 组默认全展开 = 7 个标题全部高亮 | 分组标题这类**弱化元素**：`font-size` 小 + `font-weight:400` + **不要 letter-spacing** + 加 `opacity:.75`；展开态**不要改 color**（保持 muted）。判断"哪个更显眼"不能只看 font-size，要同时看 weight/letter-spacing/color/opacity（v1.313.3 实测） |
+| A12 | **gzip 管道传 git bundle 报 `unexpected end of file`** | git bundle 本身已是压缩数据，再 gzip 只从 34M 降到 2.1M 但传输中途仍可能被截断，且**截断后 gunzip 才报错，前面的 sha 校验没用上** | 大文件（>30M）不要 gzip 管道，直接 `scp -C -o ServerAliveInterval=15 -o ServerAliveCountMax=6`（`-C` 让 ssh 自己压缩，带 keepalive 防断）。上传后**必须先 `ls -lh` 核对大小**再消费，别直接 gunzip |
+| A13 | **`docker compose up -d --build` 报容器名冲突 `Conflict. The container name "/xxx" is already in use`** | 上一次 SSH 连接在重建容器途中被中断，留下一个半成品容器占着名字 | `docker rm -f <冲突名的完整名称>` 后 `docker compose down && up -d --build`。**ssh 长时间操作必须带 `-o ServerAliveInterval=20`**，否则中途断连会留下脏容器（v1.313.3 踩） |
 
 ---
 
