@@ -44,6 +44,9 @@
 | A1 | **站长登录后台，左侧导航只剩十几项，运维功能全部消失，第一反应是"源码被删了"** | 「双壳改造」只改了导航数组，**没改登录落地页的角色分流**。`adminHtml()` 被改成用户壳后，`get("/")`/`get("/admin")` 仍然对所有登录用户返回 `adminHtml()`，管理员被降级；叠加 `get("/")` 只读 `Authorization` 头不读 `qt_session` cookie，浏览器登录直接落到官网首页 | ①**改动「谁能看到什么」之前，先 grep 所有落地页路由**（`get("/")`、`get("/admin")`、`/dev`），逐个确认按角色分流；②**凭证读取必须统一走 `call.authUser(database)`**（同时支持 Authorization 头 + qt_session cookie），禁止手写 `call.request.headers["Authorization"]` 单通道读取；③壳类型由后端注入 `window.__SHELL__`，前端不许靠 URL 猜壳（v1.311.2 事故） |
 | A2 | **改造后"感觉功能少了"，但不确定少了哪些** | 只对比了导航条数（33→28 看着像少 5 项），没有逐页 diff | 用 `git show <老commit>:文件 \| grep -o 'data-page="[a-z]*"'` 与当前 `grep` 结果做 **`sort -u` 差集**，逐项核实每个页面在哪个壳、是否可达（v1.311.2 查出 chat/keys/memory/kb/tickets 5 项被划走） |
 | A3 | **拿 `Authorization` 头 curl 通过，但浏览器里就是不行** | 浏览器登录态只放 `qt_session` cookie，不发 Authorization 头。用 curl 加 `-H "Authorization: Bearer xxx"` 测出来的结果不代表浏览器真实行为 | 验证登录态页面必须用 **cookie**：`T=$(sqlite3 data/gateway.db "SELECT token FROM sessions WHERE user_id=N ORDER BY expires_at DESC LIMIT 1")` 然后 `curl -H "Cookie: qt_session=$T"`。管理员、普通用户、未登录**三种身份都必须各测一遍** |
+| A4 | **管理员登录后导航只剩十几项 / 点「开发者面板」被踢回登录页（连续两次）** | **页面路由做了服务端鉴权，但浏览器页面导航根本不带凭证**。本项目登录态 = `localStorage.qt_token` + JS `fetch` 手动加 `Authorization` 头；登录接口从未 `Set-Cookie`。浏览器发起的页面跳转既无头也无 cookie，`call.authUser()` 恒为 null | **页面路由一律只发页面，不做身份判断**（`/`、`/admin`、`/dev` 全部返回全量骨架）。身份由前端调 `/api/auth/me` 拿，壳切换纯前端。安全边界只放在 **API 层**。任何时候想把"谁能看某页"放服务端，先问一句：**这个请求带凭证吗？** 不带就别做（v1.311 + v1.311.2 两次雪崩同一个根） |
+| A5 | **页面层鉴权"看起来更安全"，实际毫无收益** | HTML 是公开资源，改 URL、改 JS、直接调 API 都能绕过；而它却能可靠地把合法管理员拦在外面 | 页面层做体验（隐藏导航项），API 层做安全（校验 token + 角色）。**判断"能不能看"的最佳位置永远是数据出口（API），不是页面入口（HTML）**。实测普通用户调 `/api/admin/cards` 403、管理员 200、未登录 401 —— 这才是真边界 |
+| A6 | **用 `location.href` 做壳切换，切完全局状态丢失** | 整页跳转是一次全新请求，localStorage 还在但页面路由拿不到身份，服务端一判就踢登录 | 双壳/视角切换一律**纯前端** `applyShell()` + `toggleShellView()` 改 DOM，不整页跳转。「开发者面板 / 查看用户视角」用 `javascript:void(0)` + onclick，不用 `<a href="/dev">` |
 
 ---
 
