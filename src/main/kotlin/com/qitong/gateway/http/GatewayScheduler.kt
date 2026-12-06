@@ -661,7 +661,11 @@ object GatewayScheduler {
                     healthCache[key] = ModelHealth(
                         model.modelId, model.providerId, Long.MAX_VALUE,
                         lastCheckTime = now,
-                        isHealthy = if (wasHealthy) true else false   // 上次健康则保留健康，避免单次抖动误杀
+                        isHealthy = if (wasHealthy) true else false,   // 上次健康则保留健康，避免单次抖动误杀
+                        // ★ v1.313.8 异常分支同样必须继承实测掩码：否则一次测速异常就把「工具/图片已测通」
+                        //   的证据抹掉，能力感知路由又退化成只看声明（A20 那一类坑的最后一个漏点）。
+                        channelMask = existing?.channelMask ?: 0,
+                        channelCount = existing?.channelCount ?: 0,
                     )
                 }
                 results.add(healthCache[key]!!)
@@ -690,9 +694,32 @@ object GatewayScheduler {
             val existing = healthCache[key]
             val wasHealthy = existing?.isHealthy == true
             val effectiveHealthy = h.isHealthy || (wasHealthy && h.failReason.isBlank())
+            // ★ v1.313.8 关键修复：巡检只测「文本」通道，而 measureModel 返回的 channelMask 恒为 0。
+            //   原实现用 h.copy() 整体覆盖，等于每 5 分钟把一次全通道测速（图片/语音/视频/**工具**）
+            //   的结果全部抹掉 —— 这正是「能力感知路由」拿不到可信工具能力、只能退回声明的根因。
+            //   现在：新记录没带实测位时，继承旧掩码，只更新延迟/健康。
             healthCache[key] = h.copy(
                 isHealthy = effectiveHealthy,
                 successCount = if (h.isHealthy) (existing?.successCount ?: 0) + 1 else 0,
+                channelMask = if (h.channelMask != 0) h.channelMask else (existing?.channelMask ?: 0),
+                channelCount = if (h.channelMask != 0) h.channelCount else (existing?.channelCount ?: 0),
+            )
+        }
+    }
+
+    /**
+     * ★ v1.313.8 给某模型补一个实测通道位（工具/图片等探针通过后调用）。
+     * 只增不减：探针失败不会把已有实测位清掉（避免一次抖动让能力判定回落）。
+     */
+    fun mergeChannelBit(providerId: Long, modelId: String, bit: Int) {
+        val key = routeKey(providerId, modelId)
+        synchronized(healthCache) {
+            val cur = healthCache[key] ?: return
+            if ((cur.channelMask and bit) != 0) return
+            val mask = cur.channelMask or bit
+            healthCache[key] = cur.copy(
+                channelMask = mask,
+                channelCount = Integer.bitCount(mask)
             )
         }
     }

@@ -295,6 +295,11 @@ function renderSteward(){
     '<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="stwAutoSort" style="width:auto"' + (d.autoSort?' checked':'') + '> 按测速结果自动调序（快的前）</label>' +
     '<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="stwAddFastest" style="width:auto"' + (d.autoAddFastest?' checked':'') + '> 排行第一自动加入池尾</label>' +
    '</div>' +
+   '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end;margin:0 0 12px">' +
+    '<div><label style="font-size:12px;color:var(--muted)">工具通道实测间隔（小时，0=关）</label><input id="stwToolProbe" type="number" min="0" max="168" value="' + (d.toolProbeHours==null?6:d.toolProbeHours) + '" style="width:120px;padding:7px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"></div>' +
+    '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="stwCapStrict" style="width:auto"' + (d.capStrict!==false?' checked':'') + '> 工具类请求优先「实测通过」的模型</label>' +
+   '</div>' +
+   poolDetailHtml(d.poolDetail) +
    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
     '<button class="btn" style="width:auto;padding:8px 18px;margin-top:0" onclick="saveSteward()">保存配置</button>' +
     '<button class="btn-ghost" style="padding:8px 14px" onclick="runStewardNow()">▶ 立即巡检一次</button>' +
@@ -307,6 +312,28 @@ function renderSteward(){
    '</div>';
  });
 }
+// ★ v1.313.8 池内能力明细表：每行=池内一个模型，显示 能力(实测/声明/未知) + 真实调用成功率 + 综合分
+function poolDetailHtml(list){
+ if(!list || !list.length) return '';
+ var srcTag = function(ok, src, icon, name){
+  if(!ok) return '<span style="color:var(--muted)" title="'+name+'：未测也未声明">'+icon+' ?</span>';
+  return (src>=2) ? '<span style="color:var(--green)" title="'+name+'：实测通过">'+icon+' ✓</span>'
+                  : '<span style="color:var(--cyan)" title="'+name+'：仅声明支持（未实测）">'+icon+' ~</span>';
+ };
+ var rows = list.map(function(m){
+  var real = (m.realCalls>0)
+    ? '<b style="color:'+((m.realRate>=0.8)?'var(--green)':((m.realRate>=0.5)?'var(--cyan)':'var(--red)'))+'">'+Math.round((m.realRate||0)*100)+'%</b><span style="color:var(--muted);font-size:11px"> /'+(m.realCalls||0)+'次</span>'
+    : '<span style="color:var(--muted)" title="还没被真实调用过">—</span>';
+  var sc = (typeof m.score==='number')?m.score:0;
+  return '<tr><td class="st-rank">'+(m.index||'')+'</td><td>'+esc(m.displayName||m.modelId)+'<div style="font-size:11px;color:var(--muted)">'+esc(m.modelId)+'</div></td>'+
+   '<td style="white-space:nowrap">'+srcTag(m.capTool,m.capToolSrc,'🛠','工具')+srcTag(m.capVision,m.capVisionSrc,'🖼','图片')+srcTag(m.capAudio,m.capAudioSrc,'🎤','语音')+srcTag(m.capVideo,m.capVideoSrc,'🎬','视频')+'</td>'+
+   '<td>'+(m.healthy?'<span class="badge green">正常</span>':'<span class="badge red">异常</span>')+'</td>'+
+   '<td>'+real+'</td>'+
+   '<td><b style="color:'+(sc>=70?'var(--green)':(sc>=50?'var(--cyan)':'var(--muted)'))+'">'+sc.toFixed(1)+'</b></td></tr>';
+ }).join('');
+ return '<div style="margin-bottom:12px"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">池内模型能力与真实表现（✓实测 ~仅声明 ?未知）</div>'+
+  '<div class="table-wrap"><table><thead><tr><th>#</th><th>模型</th><th>能力</th><th>健康</th><th>真实成功率</th><th>综合分</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
+}
 window.renderSteward = renderSteward;
 window.saveSteward = function(){
  var body = {
@@ -315,7 +342,9 @@ window.saveSteward = function(){
   failThreshold: $('stwThreshold') ? parseInt($('stwThreshold').value, 10) : 2,
   autoReadd: $('stwAutoReadd') ? $('stwAutoReadd').checked : false,
   autoSort: $('stwAutoSort') ? $('stwAutoSort').checked : false,
-  autoAddFastest: $('stwAddFastest') ? $('stwAddFastest').checked : false
+  autoAddFastest: $('stwAddFastest') ? $('stwAddFastest').checked : false,
+  toolProbeHours: $('stwToolProbe') ? parseInt($('stwToolProbe').value, 10) : 6,
+  capStrict: $('stwCapStrict') ? $('stwCapStrict').checked : true
  };
  api('/api/qtai-sj/steward', { method:'POST', body: body }).then(function(r){
   toast(r.msg, r.code === 0);

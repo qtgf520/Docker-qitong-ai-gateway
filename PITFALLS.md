@@ -234,3 +234,20 @@
 - **修复基线（v1.313.7 定型，后续不要再改回去）**：分组标题与一级项统一 17px / stroke 1.8 / gap 11px 线性图标同轴；分组标题 14px / 600 / `var(--text)`；chevron 单字符 `›` + `rotate(90deg)` 过渡 .2s，`min-height:44px`；子项 `padding-left:24px` / 14px / muted，hover+active 转 primary；首页卡 active 改左 2px primary 竖条 + surface2 背景、无描边。
 - **抽屉下半屏空白**：底部必须有 `.side-foot{flex-shrink:0;border-top}` 固定区（版本号 `$VER` + 帮助入口），否则短菜单时下半屏是死白。
 - **折叠状态陷阱**：`<details>` 手点收起后刷新会全部收起，整屏只剩几行标题 → 必须 localStorage 记忆（`qt_nav_folds`），并强制展开当前页所在组。
+
+## A20 巡检把「全通道测速」的工具/图片实测位每 5 分钟抹掉（能力数据永远不可信）
+- **现象**：全通道测速跑完，排行榜工具图标绿了；过几分钟再看变回「未测」，而模型明明没换。能力感知路由因此永远只能退回「声明」，声明又经常是错的。
+- **根因**：`GatewayScheduler.applyStewardHealth()` 用 `h.copy(...)` **整体覆盖** `healthCache[key]`，而巡检 `measureModel()` 只测文本通道、返回的 `channelMask` 恒为 0。于是每轮巡检（默认 5 分钟）都把一次全通道测速（文本/图片/语音/视频/**工具**）的结果清成 0。
+- **修复（v1.313.8）**：`applyStewardHealth` 里 `channelMask = if (h.channelMask != 0) h.channelMask else existing?.channelMask ?: 0`，`channelCount` 同理；只更新延迟/健康，**永不覆盖已有的实测位**。
+- **必查**：任何用 `h.copy()` 写 healthCache 的新代码，都要确认自己有没有带 channelMask；没带就必须继承旧值。
+
+## A21 调度「只按速度选模型」必然出事：工具调用请求被切到不会用工具的模型
+- **现象（綦桐亲述）**：Agent 任务要调工具，qtai-sj 跳到一个速度很快的模型，结果「啥也干不了」；失败转移后又跳到另一个同类模型，任务彻底崩。排行榜第一的模型不一定能干活。
+- **根因两层**：①`SmartDispatcher` 的 Prompt 只写了「优先延迟低/TPS高」，候选数据里只有 TTFT/TPS/health/channels，**没有能力字段**；②`buildAttemptModels` 的兜底池按 `getSortedModels`（纯延迟）取前 12 个，即便池首做了能力分层，兜底那一步又会把不会用工具的塞回来。
+- **修复基线（v1.313.8 定死，不要退化）**：
+  1. 先识别 Need：`tools`/`functions`/`tool_choice`/role=tool/tool_calls 任一 → 工具调用；内容块 image_url/input_audio/video_url → 多模态；估算 token → 上下文。
+  2. 能力来源优先级 **实测(channelMask 位) > 声明(supports*)**，三档 2/1/0，排序按「上下文 > 能力档 > 健康 > 综合分」。
+  3. 强制池顺序可以尊重用户，但「能干的」必须整体在「未知的」之前；兜底池同样要过能力关。
+  4. 大脑输出必须程序级校验：选中模型不满足 Need 一律作废，回退确定性排序。
+  5. 综合分 = 真实成功率 40% + 速度 30% + 能力可信度 20% + 权重 10%，管家调序也用这个，不再用纯 TPS。
+- **数据来源提醒**：合成探针只证明「能回一句话」，证明不了「能干活」。真实调用成功率（`ModelUsageStats`，每次转发都记）才是主依据。

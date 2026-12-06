@@ -228,7 +228,8 @@ class GatewayProxy(private val database: Database) {
         providerId: Long? = null,
         userId: Long = 0L,
         modality: String = "",   // ★ v1.123 多模态：vision/audio/video，空=纯文本
-        isQtaiSj: Boolean = false // ★ v1.160 原始请求是否为 qtai-sj（决定是否整体走强制池）
+        isQtaiSj: Boolean = false, // ★ v1.160 原始请求是否为 qtai-sj（决定是否整体走强制池）
+        need: CapabilityRouter.Need = CapabilityRouter.Need() // ★ v1.313.8 能力需求（工具/图片/语音/视频/上下文）
     ): List<AiModel> {
         // ★ v1.166 模态路由：管理员指定了该模态的模型 → 直接只用它（不走故障转移，保证转发的模型就是用户配的）
         val routed = modalityRouteModel(modality, modelId)
@@ -322,19 +323,29 @@ class GatewayProxy(private val database: Database) {
                         it.providerId == litModel.providerId && it.modelId == litModel.modelId
                     }).distinctBy { it.providerId to it.modelId }
                 } else pool
-                val poolKeys = poolOrdered.map { it.providerId to it.modelId }.toSet()
+                // ★ v1.313.8 能力分层：池序仍尊重用户排布，但「这次请求要工具/图片，而池首不会」时
+                //   必须先把能干的排前面，再轮到"能力未知"的 —— 否则就是綦桐说的「换了个快啥也干不了的」。
+                val (poolCapOk, poolCapUnknown) = CapabilityRouter.splitByCapability(poolOrdered, need)
+                val poolFinal = if (need.needsCapability) poolCapOk + poolCapUnknown else poolOrdered
+                val poolKeys = poolFinal.map { it.providerId to it.modelId }.toSet()
                 val fallback = available
                     .filter { m -> (m.providerId to m.modelId) !in poolKeys }
-                    .let { GatewayScheduler.getSortedModels(it) }
-                val combined = (poolOrdered + fallback).distinctBy { it.providerId to it.modelId }
+                    .let { CapabilityRouter.order(it, need, database) }
+                val combined = (poolFinal + fallback).distinctBy { it.providerId to it.modelId }
                 val litDesc = litModel?.let { "${it.modelId}(点灯置首)" } ?: "无点灯，按池序"
-                println("[Gateway] qtai-sj 走强制池 ${poolOrdered.size} 个（上限10）+ 测速排行兜底 ${fallback.size} 个 · $litDesc")
+                if (need.needsCapability) {
+                    println("[Gateway] qtai-sj 池能力分层：能干=${poolCapOk.size} 未知=${poolCapUnknown.size} 需求=${need.describe()}")
+                }
+                println("[Gateway] qtai-sj 走强制池 ${poolFinal.size} 个（上限10）+ 测速排行兜底 ${fallback.size} 个 · $litDesc")
                 return combined
             }
             // 池空/池内全停用：当前解析模型置首 + 测速排行兜底
             val primary = available.firstOrNull { m -> m.modelId == modelId && (providerId == null || m.providerId == providerId) }
             val others = available.filter { it.modelId != (primary?.modelId) || it.providerId != (primary?.providerId) }
-            val fallback = (listOfNotNull(primary) + GatewayScheduler.getSortedModels(others)).distinctBy { it.providerId to it.modelId }
+            val primaryOk = primary != null && CapabilityRouter.satisfies(primary, need)
+            val ranked = CapabilityRouter.order(others, need, database)
+            val fallback = (if (primary == null) ranked else if (primaryOk) listOf(primary) + ranked else ranked + primary)
+                .distinctBy { it.providerId to it.modelId }
             println("[Gateway] qtai-sj 池空/全停用 → 回退兜底 ${fallback.size} 个")
             return fallback
         }
@@ -346,19 +357,24 @@ class GatewayProxy(private val database: Database) {
         val others = available.filter { it.modelId != (primary?.modelId) || it.providerId != (primary?.providerId) }
         // ★ v1.160 快速失败优化：候选先只放健康模型（测速排行），健康的全失败才兜底不健康的
         //   避免请求不存在的模型/上游挂起的模型时，逐个 connect 8s+read 20s 卡死用户
-        val healthySorted = GatewayScheduler.getSortedModels(others)
+        // ★ v1.313.8 排序换成「能力感知」：能力满足度 → 健康 → 真实成功率/速度/权重综合分，
+        //   并用上下文护栏剔掉明显装不下这次请求的模型。
+        val healthySorted = CapabilityRouter.order(others, need, database)
             .filter { m -> GatewayScheduler.healthCache[GatewayScheduler.routeKey(m.providerId, m.modelId)]?.isHealthy == true }
-            .sortedWith(compareByDescending<AiModel> { it.weight }.thenBy { GatewayScheduler.healthCache[GatewayScheduler.routeKey(it.providerId, it.modelId)]?.latencyMs ?: Long.MAX_VALUE })
         // 不健康模型兜底（排在健康之后；仅当健康全部失败才轮到）
-        val unhealthySorted = GatewayScheduler.getSortedModels(others)
+        val unhealthySorted = CapabilityRouter.order(others, need, database)
             .filter { m -> GatewayScheduler.healthCache[GatewayScheduler.routeKey(m.providerId, m.modelId)]?.isHealthy != true }
         // ★ v1.160 primary 是否健康：不健康的 primary 不置首（避免卡 28s），排到健康候选之后
+        // ★ v1.313.8 primary 还得过能力关：请求要工具但 primary 不会 → 别置首，让它排队尾
         val primaryHealthy = primary != null &&
             GatewayScheduler.healthCache[GatewayScheduler.routeKey(primary.providerId, primary.modelId)]?.isHealthy == true
-        val ordered = if (primaryHealthy) {
+        val primaryOk = primary != null && CapabilityRouter.satisfies(primary, need)
+        val ordered = if (primaryHealthy && primaryOk) {
             listOfNotNull(primary) + healthySorted + unhealthySorted
-        } else {
+        } else if (primaryOk) {
             healthySorted + listOfNotNull(primary) + unhealthySorted
+        } else {
+            healthySorted + unhealthySorted + listOfNotNull(primary)
         }
         var sortedRest = ordered.distinctBy { it.providerId to it.modelId }
         // ★ v1.166 强制故障转移池内循环（不跳出池）：用户/全局配了强制池时，故障转移候选 = 请求模型置首 + 池内其余按序
@@ -583,6 +599,12 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         val body = try { json.parseToJsonElement(bodyStr).jsonObject } catch (_: Exception) { buildJsonObject { } }
         // ★ v1.166 多模态检测：按 path + body 识别（图片/视频/语音/嵌入接口无 messages 也正确识别；纯文本默认 text）
         val modality = detectModality(body, path)
+        // ★ v1.313.8 能力需求识别：这次请求到底需要工具调用 / 图片 / 语音 / 视频 / 多大上下文
+        val need = CapabilityRouter.needOf(
+            body, modality, bodyStr,
+            body["stream"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
+        )
+        if (need.needsCapability) println("[CapRouter] 请求需求=${need.describe()}")
 
         // 解析模型ID
         var modelId = body["model"]?.jsonPrimitive?.content ?: body["prompt"]?.let { "text-completion" } ?: ""
@@ -656,18 +678,19 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         if (isQtaiSj && SmartDispatcher.isEnabled(database, ownerId)) {
             val brainKey = SmartDispatcher.brainModelKey(database, ownerId)
             if (brainKey.isNotBlank()) {
-                val candidates = buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj)
-                    .filter { it.isEnabled }
+                val candidates = buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj, need)
+                    .filter { it.isEnabled && !CapabilityRouter.excluded(it, need, database) }
                     .map { GatewayScheduler.routeKey(it.providerId, it.modelId) }
                     .distinct()
                 val decided: String? = runCatching {
                     kotlinx.coroutines.withTimeoutOrNull(14_000) {
-                        SmartDispatcher.decide(database, ownerId, candidates)
+                        // ★ v1.313.8 把「能力需求 + 真实调用成功率」一起交给大脑，并做输出校验
+                        SmartDispatcher.decide(database, ownerId, candidates, need)
                     }
                 }.getOrNull()
                 if (!decided.isNullOrBlank()) {
                     modelId = decided.substringAfter("::", decided)
-                    println("[SmartDispatch] 大脑决策 → $decided（候选${candidates.size}个）")
+                    println("[SmartDispatch] 大脑决策 → $decided（候选${candidates.size}个 · 需求=${need.describe()}）")
                 }
             }
         }
@@ -689,15 +712,15 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
                 if (parts.size == 2) models.firstOrNull { it.isEnabled && it.providerId.toString() == parts[0] && it.modelId == parts[1] }
                 else models.firstOrNull { it.isEnabled && it.modelId == rk }
             }.distinctBy { it.providerId to it.modelId }.ifEmpty {
-                buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj)
+                buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj, need)
             }
         } else if (groupFilter != null) {
             // 渠道分组：只在该组内按健康/权重排序选
             val grpModels = models.filter { it.isEnabled && it.channelGroup == groupFilter }
             if (grpModels.isNotEmpty()) {
                 grpModels.sortedWith(compareByDescending<AiModel> { it.weight }.thenBy { GatewayScheduler.healthCache[GatewayScheduler.routeKey(it.providerId, it.modelId)]?.latencyMs ?: Long.MAX_VALUE })
-            } else buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj)
-        } else buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj)
+            } else buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj, need)
+        } else buildAttemptModels(models, modelId, targetProviderOverride, ownerId, modality, isQtaiSj, need)
 
         if (attemptModels.isEmpty()) {
             // ★ v1.296 额度耗尽体验：付费模型被额度过滤掉时，回「额度用完」提示而不是 404
@@ -754,13 +777,18 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         val poolExtended = run {
             val poolKeys = attemptModels.map { it.providerId to it.modelId }.toSet()
             // ★ v1.265 兜底池：排除首选已含的 + 排除冷却中的（避免反复撞 429/故障模型），只取测速排行前 12
-            val extra = models.filter {
+            // ★ v1.313.8 兜底池也必须过能力关：要工具的请求，兜底时同样优先「实测/声明有工具」的模型，
+            //   否则兜底那一步就会把「快但不会用工具」的模型塞进来，等于前面的能力分层白做。
+            val raw = models.filter {
                 it.isEnabled && (it.providerId to it.modelId) !in poolKeys &&
-                    !GatewayScheduler.isCoolingDown(it.modelId, it.providerId)
+                    !GatewayScheduler.isCoolingDown(it.modelId, it.providerId) &&
+                    !CapabilityRouter.excluded(it, need, database)
             }
-                .let { GatewayScheduler.getSortedModels(it) }
-                .take(12)
-            (attemptModels + extra).distinctBy { it.providerId to it.modelId }
+            val (capOk, capUnknown) = CapabilityRouter.splitByCapability(raw, need)
+            val ordered = if (need.needsCapability) {
+                CapabilityRouter.order(capOk, need, database) + CapabilityRouter.order(capUnknown, need, database)
+            } else CapabilityRouter.order(raw, need, database)
+            (attemptModels + ordered.take(12)).distinctBy { it.providerId to it.modelId }
         }
         var lastError: String? = null
         var lastStatusCode = 502
@@ -778,6 +806,8 @@ val targetModel = usedList[idx]
                 idx++; continue
             }
             attemptedModels.add(targetModel.modelId)
+            // ★ v1.313.8 真实调用计时：成功/失败都记进 ModelUsageStats（调度大脑与管家按它排序）
+            val attemptStartMs = System.currentTimeMillis()
             try {
                 // ★ v1.126 每次上游尝试加 320s 总超时（流式读超时 300s + 余量）：上游挂起直接判失败走下一模型，杜绝卡死
                 // ★ v1.262 非流式收紧到 25s：模型挂起时快速切换，避免用户等 100+ 秒看到空白/超时
@@ -789,9 +819,13 @@ val targetModel = usedList[idx]
                     lastStatusCode = 504
                     GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
                     GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                    ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
+                        System.currentTimeMillis() - attemptStartMs, 504)
                     false
                 }
                 if (success) {
+                    ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, true,
+                        System.currentTimeMillis() - attemptStartMs, if (lastUpstreamCode > 0) lastUpstreamCode else 200)
                     // 记录实际命中的模型，首页灯跟随它
                     lastServedKey = "${targetModel.providerId}::${targetModel.modelId}"
                     lastServedAt = System.currentTimeMillis()
@@ -810,6 +844,8 @@ val targetModel = usedList[idx]
                 // ★ v1.265 失败分类冷却：优先用真实上游状态码（429→3min / 5xx→2min / 401→10min），否则用兜底 502
                 val realCode = if (lastUpstreamCode > 0) lastUpstreamCode else lastStatusCode
                 GatewayScheduler.markModelCooldown(targetModel.modelId, targetModel.providerId, realCode)
+                ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
+                    System.currentTimeMillis() - attemptStartMs, realCode)
                 println("[Gateway] 上游失败 ${targetModel.providerId}::${targetModel.modelId} code=$realCode err=${lastError ?: "空响应/非2xx"}")
                 lastUpstreamCode = 0
                 if (idx < usedList.size - 1) {
@@ -823,6 +859,8 @@ val targetModel = usedList[idx]
                 println("[Gateway] 上游异常 ${targetModel.providerId}::${targetModel.modelId} → ${e.message}")
                 GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
                 GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
+                    System.currentTimeMillis() - attemptStartMs, 502)
             }
             idx++
             // ★ v1.262 首选池试完仍无命中 → 自动扩到全量兜底池继续（彻底解决池小全挂就空白）

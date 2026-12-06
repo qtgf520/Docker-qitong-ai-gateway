@@ -477,12 +477,24 @@ function loadSpeedModels(quiet){
       if(!last) stateCell = '<span class="badge gray">未测速</span>';
       else if(usable) stateCell = '<span class="badge green">✅ 可用·'+cc+'通道</span>';
       else stateCell = '<span class="badge red" title="'+esc(m.lastFailReason||'全通道不可用')+'">❌ '+(m.lastFailReason?esc(m.lastFailReason):'测速失败')+'</span>';
+      // ★ v1.313.8 综合分 + 真实调用成功率两列（新调度核心的可视化）
+      var scoreVal = (typeof m.score === 'number') ? m.score : 0;
+      var scoreColor = scoreVal >= 70 ? 'var(--green)' : (scoreVal >= 50 ? 'var(--cyan)' : 'var(--muted)');
+      var scoreTitle = '综合分=' + scoreVal +
+        '｜真实成功率 ' + (m.successScore||0) + '｜速度 ' + (m.speedScore||0) + '｜能力可信度 ' + (m.capConfidence||0) +
+        '｜权重 ' + (m.weight||0);
+      var scoreCell = '<b style="color:'+scoreColor+'" title="'+esc(scoreTitle)+'">'+scoreVal.toFixed(1)+'</b>';
+      var rc = (typeof m.realCalls === 'number') ? m.realCalls : 0;
+      var rr = (typeof m.realRate === 'number') ? m.realRate : -1;
+      var realCell = rc > 0
+        ? '<span class="badge '+(rr>=0.8?'green':(rr>=0.5?'cyan':'red'))+'" title="真实转发 '+rc+' 次，成功 '+m.realOk+' 次；平均耗时 '+(m.latencyEma||0)+'ms">'+(rr>=0?Math.round(rr*100):0)+'% · '+rc+'次</span>'
+        : '<span style="color:var(--muted)" title="这个模型还没被真实调用过（只有合成探针数据）">—</span>';
       // ★ v1.287 删除「类型」列（与模态通道列信息重复，用户反馈多出来的）
       // ★ v1.285 行内 CRUD：测速 / 编辑 / 删除
       var actCell = '<button class="btn-ghost btn-sm" onclick="stTestOne('+m.providerId+',&#39;'+esc(m.modelId)+'&#39;)">测速</button>'+
         '<button class="btn-ghost btn-sm" onclick="stEditTarget('+m.id+')" title="修改显示名/能力/单价">✏️</button>'+
         '<button class="btn-ghost btn-sm" style="color:var(--red)" onclick="stDelTarget('+m.id+',&#39;'+esc(m.modelId)+'&#39;)" title="从模型库删除">🗑</button>';
-      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td class="st-rank">'+rankCell+'</td><td>'+esc(m.displayName||m.modelId)+(m.customAlias?' <span class="badge cyan" title="对外别名">'+esc(m.customAlias)+'</span>':'')+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+modTool+' '+modSummary+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td><td style="white-space:nowrap">'+actCell+'</td></tr>';
+      return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td class="st-rank">'+rankCell+'</td><td>'+esc(m.displayName||m.modelId)+(m.customAlias?' <span class="badge cyan" title="对外别名">'+esc(m.customAlias)+'</span>':'')+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+modTool+' '+modSummary+'</td><td>'+stateCell+'</td><td>'+scoreCell+'</td><td>'+realCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td><td style="white-space:nowrap">'+actCell+'</td></tr>';
     }).join('');
     // ★ v1.277 统计条（替代原来那句空 colspan，让人一眼知道这一屏是什么）
     var statHtml = '<div style="display:flex;flex-wrap:wrap;gap:14px;padding:6px 2px 10px;font-size:13px;color:var(--muted)">' +
@@ -491,13 +503,13 @@ function loadSpeedModels(quiet){
       '<span style="color:var(--red)">❌ 失败 <b>'+stat.bad+'</b></span>' +
       (stat.untested?'<span>⏳ 未测 <b>'+stat.untested+'</b></span>':'') +
       '<span>🔌 已启用 <b>'+stat.enabled+'</b></span>' +
-      (scope==='ranked'?'<span style="color:var(--muted)">· 排行按 可用优先 → TPS 高 → 耗时短</span>':'') +
+      (scope==='ranked'?'<span style="color:var(--muted)">· 排行按 可用优先 → 综合分（真实成功率+速度+能力+权重）</span>':'') +
       '</div>';
     var emptyMsg = scope === 'ranked'
       ? '暂无测速成绩。点「▶ 开始批量测速」跑一次，或切到「📋 全部模型」查看/启用模型'
       : '暂无模型，请先在模型页启用或添加';
-    $('stCard').innerHTML = statHtml + '<div class="table-wrap"><table><thead><tr><th>#</th><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>操作</th></tr></thead><tbody>' +
-      (rows || '<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:24px">' + emptyMsg + '</td></tr>') +
+    $('stCard').innerHTML = statHtml + '<div class="table-wrap"><table><thead><tr><th>#</th><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>可用状态</th><th>综合分</th><th>真实调用</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>操作</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="14" style="text-align:center;color:var(--muted);padding:24px">' + emptyMsg + '</td></tr>') +
       '</tbody></table></div>';
   });
 }

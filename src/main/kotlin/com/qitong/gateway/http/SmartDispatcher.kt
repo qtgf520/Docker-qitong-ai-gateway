@@ -4,7 +4,6 @@ import com.qitong.gateway.db.Database
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -22,18 +21,27 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
  *   实时测速数据（TTFT/TPS/健康/冷却/失败次数）分析，自主决定
  *   强制池里应该实时切到哪个模型——也就是 qtai-sj 的一个独立决策大脑。
  *
+ * ★ v1.313.8 能力感知改造（这一版解决的核心问题）：
+ *   旧版大脑拿到的候选数据里**只有速度，没有能力**，Prompt 也只让它「优先延迟低/TPS高」。
+ *   结果就是一个需要函数调用的 Agent 任务，被它切到「快但不会用工具」的模型，
+ *   任务直接崩，故障转移再跳到另一个同类模型 —— 即綦桐说的「有脑子跟没脑子一样」。
+ *   现在大脑必须：
+ *     1. 先满足本次请求的能力需求（工具调用 / 图片 / 语音 / 视频 / 上下文），这是**硬约束**
+ *     2. 再看真实调用成功率（不是合成探针，是真正转发成功过几次）
+ *     3. 最后才看速度，速度不再单独决定胜负
+ *   并且对大脑的输出做**程序级校验**：选中的模型若不满足能力需求，直接作废，回退确定性排序。
+ *
  * 设计原则：
  *  - 默认关闭（enabled=false），不影响既有行为
- *  - 决策失败 / 超时 / 解析不中 → 自动回退到原有健康缓存排序，绝不卡死请求
- *  - 决策结果缓存 20s，避免每条消息都打一次大模型（省 token、降延迟）
- *  - 只做「选哪个模型」，不改变故障转移安全网（失败仍走池内循环）
+ *  - 决策失败 / 超时 / 解析不中 / 校验不过 → 自动回退到原有健康缓存排序，绝不卡死请求
+ *  - 决策结果缓存 20s（按「用户 + 能力需求」分别缓存，避免工具请求复用纯文本决策）
  */
 object SmartDispatcher {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    // 决策缓存：userId(0=全局) -> (决策模型 key, 生成时间)
-    private val decisionCache = mutableMapOf<Long, Pair<String, Long>>()
+    // 决策缓存：userId|需求签名 -> (决策模型 key, 生成时间)
+    private val decisionCache = mutableMapOf<String, Pair<String, Long>>()
     private const val DECISION_TTL = 20_000L
 
     /**
@@ -47,14 +55,26 @@ object SmartDispatcher {
      */
     fun invalidate(userId: Long, globalUserId: Long = -1L) {
         synchronized(decisionCache) {
-            if (userId >= 0) decisionCache.remove(userId)
-            if (globalUserId >= 0) decisionCache.remove(globalUserId)
+            if (userId >= 0) dropUser(userId)
+            if (globalUserId >= 0) dropUser(globalUserId)
         }
+    }
+
+    private fun dropUser(userId: Long) {
+        val prefix = "$userId|"
+        decisionCache.keys.removeIf { it.startsWith(prefix) }
     }
 
     /** 全清（清空池 / 恢复自动选择时用） */
     fun invalidateAll() {
         synchronized(decisionCache) { decisionCache.clear() }
+    }
+
+    /** 清空决策缓存（配置变更时调用） */
+    fun invalidate(userId: Long = -1) {
+        synchronized(decisionCache) {
+            if (userId < 0) decisionCache.clear() else dropUser(userId)
+        }
     }
 
     /** 配置是否开启（按用户；用户未配则看全局） */
@@ -75,17 +95,23 @@ object SmartDispatcher {
 
     /**
      * 智能决策：返回应实时切到的模型 key（providerId::modelId）。失败返回 null（调用方走原有兜底）。
-     * @param candidates 可用候选模型（已按池顺序/健康排序），用于提供给大脑分析
+     * @param candidates 可用候选模型（已按池顺序/能力/健康排序），用于提供给大脑分析
+     * @param need 本次请求的能力需求（工具/图片/语音/视频/上下文）——★ v1.313.8
      */
-    suspend fun decide(database: Database, userId: Long, candidates: List<String>): String? {
+    suspend fun decide(
+        database: Database,
+        userId: Long,
+        candidates: List<String>,
+        need: CapabilityRouter.Need = CapabilityRouter.Need(),
+    ): String? {
         if (candidates.isEmpty()) return null
         if (!isEnabled(database, userId)) return null
         val brainKey = brainModelKey(database, userId)
         if (brainKey.isBlank()) return null
-        val cacheKey = if (userId > 0) userId else 0L
+        val cacheKey = "$userId|${need.tool}${need.vision}${need.audio}${need.video}|${need.estTokens / 4096}"
 
-        // 缓存命中
-        decisionCache[cacheKey]?.let { (dec, ts) ->
+        // 缓存命中（必须仍是候选之一）
+        synchronized(decisionCache) { decisionCache[cacheKey] }?.let { (dec, ts) ->
             if (System.currentTimeMillis() - ts < DECISION_TTL && candidates.contains(dec)) return dec
         }
 
@@ -95,13 +121,16 @@ object SmartDispatcher {
         val brainModel = resolveModel(database, brainKey) ?: return null
         val provider = database.getProviderById(brainModel.providerId) ?: return null
 
-        // 组装实时数据供大脑分析
+        // 组装实时数据供大脑分析（★ 现在是「能力 + 真实调用 + 速度」三合一）
         val metrics = buildJsonArray {
             candidates.take(20).forEach { key ->
                 val parts = key.split("::")
                 val pid = parts.getOrNull(0)?.toLongOrNull() ?: 0L
                 val mid = parts.getOrNull(1) ?: key
                 val h = GatewayScheduler.healthOf(pid, mid)
+                val m = resolveModel(database, key)
+                val stat = ModelUsageStats.statOf(pid, mid)
+                val cap = if (m != null) CapabilityRouter.capOf(m, h) else null
                 add(buildJsonObject {
                     put("key", key)
                     put("model", mid)
@@ -112,13 +141,31 @@ object SmartDispatcher {
                     put("channels", h?.channelCount ?: 0)
                     put("failReason", h?.failReason ?: "")
                     put("cooling", GatewayScheduler.isCoolingDown(mid, pid))
+                    // ★ 能力（2=实测通过 1=声明支持 0=未知）
+                    put("tool", cap?.toolSrc ?: 0)
+                    put("vision", cap?.visionSrc ?: 0)
+                    put("audio", cap?.audioSrc ?: 0)
+                    put("video", cap?.videoSrc ?: 0)
+                    put("ctx", m?.contextWindow ?: 0)
+                    // ★ 真实调用（0=还没被真正调用过，realRate=-1）
+                    put("realCalls", stat?.calls ?: 0)
+                    put("realOk", stat?.ok ?: 0)
+                    put("realRate", if ((stat?.calls ?: 0) > 0) Math.round(stat!!.ok.toDouble() / stat.calls * 100) / 100.0 else -1.0)
+                    put("failStreak", stat?.failStreak ?: 0)
+                    put("emaLatency", Math.round((stat?.emaLatencyMs ?: 0.0) * 10) / 10.0)
                 })
             }
         }
-        val sysPrompt = "你是AI网关的模型调度大脑。请根据候选模型的实时性能数据，选出【当前最适合立即使用】的一个模型。" +
-            "优先：健康且未冷却 > 延迟低/TPS高 > 通道多。只能从给定候选中选择。" +
-            "严格只输出 JSON：{\"key\":\"providerId::modelId\"}，不要输出任何解释。"
-        val userPrompt = "候选实时数据：\n$metrics"
+        val needStr = need.describe()
+        val sysPrompt = "你是AI网关的模型调度大脑。你必须在满足本次请求所需能力的前提下，选出【当前最适合立即使用】的一个模型。\n" +
+            "硬规则：\n" +
+            "1) 若请求需要“工具调用/function calling”，只能选 tool=2 或 tool=1 的候选；tool=0 的一律不能选。\n" +
+            "2) 若请求需要“图片/语音/视频”，对应 vision/audio/video 必须 ≥1，否则不能选。\n" +
+            "3) 若请求估算上下文超过候选的 ctx，不能选。\n" +
+            "排序偏好：在满足硬规则后，realRate（真实调用成功率）高 > healthy=true 且不 cooling > failStreak 小 > ttft 低/TPS 高 > channels 多。\n" +
+            "realRate=-1 表示还没有真实调用数据，按中性看待，不要因为“没数据”就优先它。\n" +
+            "只能从给定候选中选择。严格只输出 JSON：{\"key\":\"providerId::modelId\",\"why\":\"不超过12字的中文理由\"}，不要输出任何解释。"
+        val userPrompt = "本次请求需求：$needStr\n候选实时数据（JSON数组）：\n$metrics"
 
         val payload = buildJsonObject {
             put("model", brainModel.modelId)
@@ -127,7 +174,7 @@ object SmartDispatcher {
                 add(buildJsonObject { put("role", JsonPrimitive("user")); put("content", JsonPrimitive(userPrompt)) })
             })
             put("temperature", JsonPrimitive(0.1))
-            put("max_tokens", JsonPrimitive(120))
+            put("max_tokens", JsonPrimitive(160))
             put("stream", JsonPrimitive(false))
         }.toString()
 
@@ -160,9 +207,20 @@ object SmartDispatcher {
                             .jsonObject["message"]!!.jsonObject["content"]!!.jsonPrimitive.content
                     }.getOrNull() ?: return@withContext null
                     val chosen = extractKey(content) ?: return@withContext null
-                    // 必须在候选中
-                    if (!candidates.contains(chosen)) return@withContext null
-                    decisionCache[cacheKey] = chosen to System.currentTimeMillis()
+                    // 1) 必须在候选中
+                    if (!candidates.contains(chosen)) {
+                        println("[SmartDispatch] 大脑选了候选外的 $chosen，作废")
+                        return@withContext null
+                    }
+                    // 2) ★ v1.313.8 能力校验：选中的模型必须真的满足本次需求，否则作废
+                    if (need.needsCapability) {
+                        val chosenModel = resolveModel(database, chosen)
+                        if (chosenModel == null || !CapabilityRouter.satisfies(chosenModel, need)) {
+                            println("[SmartDispatch] 大脑选了不满足需求($needStr)的 $chosen，作废回退确定性排序")
+                            return@withContext null
+                        }
+                    }
+                    synchronized(decisionCache) { decisionCache[cacheKey] = chosen to System.currentTimeMillis() }
                     chosen
                 }
             } catch (_: Exception) { null }
@@ -190,10 +248,5 @@ object SmartDispatcher {
             val pid = parts[0].toLongOrNull() ?: -1
             models.firstOrNull { it.providerId == pid && it.modelId == parts[1] }
         } else models.firstOrNull { it.modelId == key }
-    }
-
-    /** 清空决策缓存（配置变更时调用） */
-    fun invalidate(userId: Long = -1) {
-        if (userId < 0) decisionCache.clear() else decisionCache.remove(userId)
     }
 }

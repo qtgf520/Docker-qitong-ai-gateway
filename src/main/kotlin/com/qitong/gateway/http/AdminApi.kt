@@ -690,7 +690,12 @@ private fun providerToMap(p: Provider) = mapOf(
                 "lastChannelMask" to (h?.channelMask ?: (lastHist?.channelMask ?: 0)),
                 // ★ v1.276 上次测速失败原因（地域限制/鉴权失败/超时…），刷新后仍能看到人话原因
                 "lastFailReason" to (h?.failReason ?: "")
-            )
+            ).let { base ->
+                // ★ v1.313.8 能力 + 真实调用 + 综合分（排行榜新列的数据源）
+                val stat = ModelUsageStats.statOf(key)
+                val bd = CapabilityRouter.breakdown(m, stat)
+                base + bd
+            }
         }
         // ★ v1.277 按 scope 过滤 + 排行排序
         return when (scope) {
@@ -708,9 +713,25 @@ private fun providerToMap(p: Provider) = mapOf(
                     val hasMask = ((it["lastChannelMask"] as? Number)?.toInt() ?: 0) > 0
                     isEnabled || isHealthy || hasTps || hasMask
                 }
-                kept.sortedWith(rankComparator)
+                // ★ v1.313.8 排行榜改按「综合分」排：真实成功率 40% + 速度 30% + 能力可信度 20% + 权重 10%
+                //   旧版纯 TPS 排序会把「快但真调用老失败 / 不会用工具」的模型排到最前 —— 选它的人会踩坑。
+                kept.sortedWith(compositeRankComparator)
             }
         }
+    }
+
+    /**
+     * ★ v1.313.8 综合分排行：先健康、再综合分，最后才回落到老的 TPS 比较。
+     * 未测速过的模型（lastCheckTime=0）给中性分，不会因为"没数据"被埋到最底。
+     */
+    private val compositeRankComparator = Comparator<Map<String, Any?>> { a, b ->
+        val ha = a["lastHealthy"] == true
+        val hb = b["lastHealthy"] == true
+        if (ha != hb) return@Comparator if (ha) -1 else 1
+        val sa = (a["score"] as? Number)?.toDouble() ?: 0.0
+        val sb = (b["score"] as? Number)?.toDouble() ?: 0.0
+        if (sa != sb) return@Comparator if (sa > sb) -1 else 1
+        return@Comparator rankComparator.compare(a, b)
     }
 
     /** ★ v1.277 测速排行排序：健康优先 → TPS 降序 → 总耗时升序 → 已启用优先 → 名称 */

@@ -196,6 +196,9 @@ fun main(args: Array<String>) {
     val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
     // ★ v1.275 启动即用 speed_history 预热 healthCache（零网络零token），消除重启后 30s 测速空白
     try { GatewayScheduler.warmupFromHistory(database) } catch (e: Exception) { println("warmup err: " + e.message) }
+    // ★ v1.313.8 真实调用统计：加载历史 + 启动落盘线程（能力感知路由/调度大脑/线路管家共用）
+    runCatching { com.qitong.gateway.http.ModelUsageStats.attach(database) }
+        .onFailure { println("[Gateway] 真实调用统计启动失败: ${it.message}") }
     if (database.getConfig("auto_failover", "true").toBoolean()) {
         scope.launch {
             // ★ v1.262 延迟 30s 再测速：等服务完全就绪、避开启动瞬间业务高峰，防测速抢占上游配额
@@ -5869,6 +5872,30 @@ fun Application.moduleWeb(database: Database) {
                 "maxInstances" to (database.getConfig(s.K_MAX_INSTANCES, "200").toIntOrNull() ?: 200),
                 "manualGraceSec" to (database.getConfig(s.K_MANUAL_GRACE, "180").toIntOrNull() ?: 180),
                 "minIntervalMin" to 3,
+                // ★ v1.313.8 能力感知：工具通道实测间隔 + 严格模式开关
+                "toolProbeHours" to s.toolProbeHours(database),
+                "capStrict" to com.qitong.gateway.http.CapabilityRouter.strictTools(database),
+                // ★ v1.313.8 池内逐模型「能力 + 真实调用 + 综合分」明细（后台卡片直接渲染）
+                "poolDetail" to runCatching {
+                    val modelMap = database.getModels().associateBy {
+                        com.qitong.gateway.http.GatewayScheduler.routeKey(it.providerId, it.modelId)
+                    }
+                    s.readPoolKeys(database, scopeUid).mapIndexedNotNull { idx, k ->
+                        val m = modelMap[k] ?: return@mapIndexedNotNull null
+                        val bd = com.qitong.gateway.http.CapabilityRouter.breakdown(
+                            m, com.qitong.gateway.http.ModelUsageStats.statOf(k)
+                        )
+                        bd + mapOf(
+                            "index" to (idx + 1),
+                            "key" to k,
+                            "modelId" to m.modelId,
+                            "displayName" to m.displayName.ifBlank { m.modelId },
+                            "healthy" to (com.qitong.gateway.http.GatewayScheduler.healthOf(m.providerId, m.modelId)?.isHealthy ?: false),
+                            "ttftMs" to (com.qitong.gateway.http.GatewayScheduler.healthOf(m.providerId, m.modelId)?.ttftMs ?: -1L),
+                            "tps" to (com.qitong.gateway.http.GatewayScheduler.healthOf(m.providerId, m.modelId)?.tps ?: 0.0),
+                        )
+                    }
+                }.getOrDefault(emptyList<Map<String, Any?>>()),
             ), "ok")
         }
         // 保存配置（改了立即生效，不需重启）+ action=run 立即巡检一次
@@ -5913,6 +5940,16 @@ fun Application.moduleWeb(database: Database) {
             body["autoAddFastest"]?.let {
                 val v = it.jsonPrimitive.content.toBooleanStrictOrNull() ?: return@let
                 database.setConfig(s.K_AUTO_ADD_FASTEST, if (v) "1" else "0")
+            }
+            // ★ v1.313.8 工具通道实测间隔（0=关闭）
+            body["toolProbeHours"]?.let {
+                val v = it.jsonPrimitive.content.toIntOrNull() ?: return@let
+                database.setConfig(s.K_TOOL_PROBE_HOURS, v.coerceIn(0, 168).toString())
+            }
+            // ★ v1.313.8 能力严格模式（工具请求优先实测通过的模型）
+            body["capStrict"]?.let {
+                val v = it.jsonPrimitive.content.toBooleanStrictOrNull() ?: return@let
+                database.setConfig(com.qitong.gateway.http.CapabilityRouter.K_STRICT, if (v) "1" else "0")
             }
             // 配置改了立刻重启巡检协程（开关关闭会立即停止）
             runCatching { s.reload(database) }

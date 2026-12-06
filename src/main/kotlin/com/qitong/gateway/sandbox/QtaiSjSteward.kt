@@ -27,7 +27,9 @@ package com.qitong.gateway.sandbox
 
 import com.qitong.gateway.db.Database
 import com.qitong.gateway.http.ActiveModelWriter
+import com.qitong.gateway.http.CapabilityRouter
 import com.qitong.gateway.http.GatewayScheduler
+import com.qitong.gateway.http.ModelUsageStats
 import com.qitong.gateway.model.AiModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +55,7 @@ object QtaiSjSteward {
     const val K_LAST_SORT = "qtai_sj_steward_last_sort"              // 上次自动调序的时间戳（调序冷却用）
     const val K_MAX_INSTANCES = "qtai_sj_steward_max_instances"      // ★ v1.311 协程上限，默认 200
     const val K_MANUAL_GRACE = "qtai_sj_steward_manual_grace_sec"    // ★ v1.311 手动静默期秒，默认 180
+    const val K_TOOL_PROBE_HOURS = "qtai_sj_steward_tool_probe_hours" // ★ v1.313.8 工具通道实测间隔小时，默认 6（0=关）
 
     /** 最小巡检间隔（分钟）：8 个模型测速本身就要 30~120 秒，再小会自己踩自己 */
     private const val MIN_INTERVAL_MIN = 3
@@ -72,6 +75,8 @@ object QtaiSjSteward {
     @Volatile private var dbRef: Database? = null
     /** 连续失败计数：作用域|routeKey -> 连续失败次数（内存态，重启清零） */
     private val failStreak = ConcurrentHashMap<String, Int>()
+    /** ★ v1.313.8 工具通道探针最近一次时间：routeKey -> 时间戳（内存态，重启清零=重启后补测一轮，合理） */
+    private val toolProbeAt = ConcurrentHashMap<String, Long>()
     /** 上一轮是否正在跑（防重入：测速可能比间隔还久）。★ v1.311 按作用域隔离，避免多用户互相跳过 */
     private val patrolInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
     /** 最近一次巡检摘要（供接口/UI 展示，不落库也能看） */
@@ -188,6 +193,11 @@ object QtaiSjSteward {
     fun autoSort(db: Database): Boolean = cfgBool(db, K_AUTO_SORT, true)
 
     fun autoAddFastest(db: Database): Boolean = cfgBool(db, K_AUTO_ADD_FASTEST, false)
+
+    /** ★ v1.313.8 工具通道实测间隔（小时，0=关闭）。默认 6 小时一次，单次只测池内缺位的模型 */
+    fun toolProbeHours(db: Database): Int =
+        (runCatching { db.getConfig(K_TOOL_PROBE_HOURS, "6").toIntOrNull() }.getOrNull() ?: 6)
+            .coerceIn(0, 168)
 
     // ===================== 生命周期 =====================
     /**
@@ -367,6 +377,40 @@ object QtaiSjSteward {
                 delay(PER_MODEL_GAP_MS)
             }
 
+            // ========== 动作 A2：★ v1.313.8 工具通道实测（能力感知路由的数据底座） ==========
+            // 为什么要有这一步：能力感知路由靠 channelMask 的 TOOL 位判断"这模型会不会用工具"，
+            // 而巡检只测文本通道，全通道测速又可能几天才跑一次 —— 中间这段空窗就只能靠"声明"，
+            // 声明是会骗人的（上游改了能力/模型换了实现都不会同步）。这里按周期补一次工具探针，
+            // 让池内每个模型都有**实测过**的工具能力。探针很小（max_tokens=32），成本可忽略。
+            val toolProbed = mutableListOf<String>()
+            runCatching {
+                val hours = toolProbeHours(db)
+                if (hours > 0) {
+                    val now = System.currentTimeMillis()
+                    for (m in targetModels) {
+                        val key = routeKey(m.providerId, m.modelId)
+                        val h = GatewayScheduler.healthOf(m.providerId, m.modelId)
+                        // 已有实测位就跳过
+                        if (h != null && h.hasChannel(GatewayScheduler.ChBit.TOOL)) continue
+                        val last = toolProbeAt[key] ?: 0L
+                        if (now - last < hours * 3600_000L) continue
+                        val provider = runCatching { db.getProviderById(m.providerId) }.getOrNull() ?: continue
+                        if (!provider.isEnabled) continue
+                        toolProbeAt[key] = now
+                        val ok = runCatching { GatewayScheduler.probeModality(m, provider, "tool") }.getOrDefault(false)
+                        if (ok) {
+                            GatewayScheduler.mergeChannelBit(m.providerId, m.modelId, GatewayScheduler.ChBit.TOOL)
+                            toolProbed.add(m.modelId)
+                            // 回写声明字段：让排行榜/编辑器也看到"实测支持工具"
+                            if (!m.supportsTool) {
+                                runCatching { db.updateModel(m.copy(supportsTool = true)) }
+                            }
+                        }
+                        delay(PER_MODEL_GAP_MS)
+                    }
+                }
+            }.onFailure { println("[QtaiSteward] 工具通道探针异常: ${it.message}") }
+
             // ========== 动作 B：健康处置（移出 / 加回 / 加最快的） ==========
             val threshold = failThreshold(db)
             val removed = mutableListOf<String>()
@@ -433,22 +477,28 @@ object QtaiSjSteward {
                 val curPool = ActiveModelWriter.pool(db, userId)
                 val healthMap = measured.associateBy { routeKey(it.providerId, it.modelId) }
                 fun tpsOf(k: String): Double = healthMap[k]?.tps ?: -1.0
-                fun totalOf(k: String): Long {
-                    val t = healthMap[k]?.totalMs ?: -1L
-                    return if (t <= 0) Long.MAX_VALUE else t
+                // ★ v1.313.8 调序依据从「纯 TPS」升级成「综合分」：
+                //   真实调用成功率 40% + 速度 30% + 能力可信度 20% + 权重 10%。
+                //   原因：只按 TPS 排，会把「速度飞快但真实调用频繁失败/不会用工具」的模型顶到池首，
+                //   正是綦桐说的「换了个快的、啥也干不了」。
+                fun scoreOf(k: String): Double {
+                    val m = modelMap[k] ?: return -1.0
+                    return CapabilityRouter.score(
+                        m,
+                        healthMap[k] ?: GatewayScheduler.healthOf(m.providerId, m.modelId),
+                        ModelUsageStats.statOf(k),
+                    )
                 }
                 val ideal = curPool.sortedWith(
                     Comparator<String> { a, b ->
-                        // 无数据的（tps = -1）沉底
-                        val at = tpsOf(a); val bt = tpsOf(b)
-                        val aNo = at < 0; val bNo = bt < 0
-                        if (aNo != bNo) return@Comparator if (aNo) 1 else -1
-                        if (aNo && bNo) return@Comparator 0
-                        val c = bt.compareTo(at)          // TPS 降序
-                        if (c != 0) c else totalOf(a).compareTo(totalOf(b))
+                        val sa = scoreOf(a); val sb = scoreOf(b)
+                        if (sa < 0 && sb < 0) return@Comparator 0
+                        if (sa < 0) return@Comparator 1
+                        if (sb < 0) return@Comparator -1
+                        sb.compareTo(sa)
                     }
                 )
-                val reordered = applyHysteresis(curPool, ideal, ::tpsOf)
+                val reordered = applyHysteresisScore(curPool, ideal, ::scoreOf)
                 if (reordered != curPool) {
                     if (ActiveModelWriter.reorderPool(db, userId, reordered)) {
                         sorted.addAll(reordered)
@@ -470,6 +520,7 @@ object QtaiSjSteward {
             if (readded.isNotEmpty()) parts.add("加回: ${readded.joinToString("、")}")
             if (sorted.isNotEmpty()) parts.add("已按测速调序")
             if (purgedStale.isNotEmpty()) parts.add("清理失效 key ${purgedStale.size} 个")
+            if (toolProbed.isNotEmpty()) parts.add("工具通道实测通过: ${toolProbed.joinToString("、")}")
             if (sortSkipped.isNotBlank()) parts.add("调序跳过: $sortSkipped")
             val summary = parts.joinToString("；") + "（${elapsed}s）"
             lastSummary = summary
@@ -496,6 +547,7 @@ object QtaiSjSteward {
             report["readded"] = readded
             report["sorted"] = sorted
             report["sortSkipped"] = sortSkipped
+            report["toolProbed"] = toolProbed
             report["unresolved"] = unresolved
             report["changed"] = changed
             report["elapsedSec"] = elapsed.toIntOrNull() ?: 0
@@ -562,6 +614,40 @@ object QtaiSjSteward {
                     myTps < 0 -> false                       // 我没有数据，不往前挤
                     leftTps < 0 -> true                      // 左边没数据，我该上去
                     else -> (myTps >= leftTps * 1.20) || (myTps - leftTps >= 30.0)
+                }
+                if (!enough) break
+                result[curIdx - 1] = key
+                result[curIdx] = left
+                curIdx--
+            }
+        }
+        return result
+    }
+
+    /**
+     * ★ v1.313.8 综合分滞后保护（替换纯 TPS 版）。
+     * 从 ideal 顺序出发，但某个模型要往前挪，必须领先左边模型足够多才动：
+     * 绝对分差 ≥ 6 分，或相对高 25% 以上。分差不够就保留原位，避免每轮翻转。
+     */
+    private fun applyHysteresisScore(
+        current: List<String>,
+        ideal: List<String>,
+        scoreOf: (String) -> Double,
+    ): List<String> {
+        if (current == ideal || current.size <= 1) return ideal
+        val result = current.toMutableList()
+        for (targetIdx in ideal.indices) {
+            val key = ideal[targetIdx]
+            var curIdx = result.indexOf(key)
+            if (curIdx <= targetIdx) continue
+            while (curIdx > targetIdx) {
+                val left = result[curIdx - 1]
+                val myScore = scoreOf(key)
+                val leftScore = scoreOf(left)
+                val enough = when {
+                    myScore < 0 -> false
+                    leftScore < 0 -> true
+                    else -> (myScore - leftScore >= 6.0) || (myScore >= leftScore * 1.25)
                 }
                 if (!enough) break
                 result[curIdx - 1] = key
