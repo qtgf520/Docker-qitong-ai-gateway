@@ -222,3 +222,15 @@
 - **修复（v1.313.6）**：①`.sidebar` z-index → **1080**；②新增 `[data-glass="on"] .sidebar,[data-theme="light"][data-glass="on"] .sidebar{background:var(--surface);backdrop-filter:none}` 覆盖规则，抽屉无论主题/玻璃开关都保持实心。
 - **基线（今后新增浮层照此取值）**：遮罩 950 < 顶栏/底部导航 1000 < **抽屉 1080** < modal 1200 < cmdk 1400 < toast 1500。
 - **验证方法**：`curl` 线上 `/admin` 后 `grep -o '\.sidebar{[^}]*}'` 看 z-index 实际值，`sed -n '/抽屉面板必须实心/,+6p'` 看覆盖规则是否在线上 HTML 里。只查本地源码不算验证。
+
+## A18 CSS 高度用 vh 在移动端必然翻车（弹窗底部按钮被顶出屏幕）
+- **现象（v1.313.6 及之前）**：手机上打开带保存按钮的弹窗，底部按钮拉不上来 / 被顶出屏幕外，手指够不到。
+- **根因三层**：①`92vh` 在移动端包含浏览器地址栏高度 → 实际大于可视区；②`.modal-box` 是 `overflow-y:auto` 整体滚动，按钮跟着内容滚到底，没有 sticky 兜底；③`#modalBody{max-height:calc(92vh - 80px)}` 硬算高度，头部+底部只留 80px 不够放按钮。另有一个隐蔽冲突：文末 `.modal-box{max-height:85vh}` 会覆盖 `@media(max-width:640px)` 里写的 `92vh`。
+- **修复（v1.313.7）**：①高度双声明 `max-height:92vh;max-height:92dvh`（vh 回退在前、dvh 在后）；②`.modal-box` 改 `display:flex;flex-direction:column` + `overflow:hidden`，头部/底部 `flex-shrink:0`，`#modalBody` 用 `flex:1;min-height:0;overflow-y:auto` 自己滚，删掉所有 calc 硬算；③底部按钮区 `.modal-foot{position:sticky;bottom:0}` + 不透明背景 + `padding-bottom:calc(env(safe-area-inset-bottom,0px) + 12px)`；④`syncModalViewport()` 监听 `visualViewport` 的 resize/scroll，把真实可视高度写进 `--vvh`，`.modal-box{max-height:min(92dvh,var(--vvh,92dvh))}` 保证键盘弹出也压得住。
+- **必查**：改完必须确认文件末尾没有后置的 `.modal-box{max-height:Nvh}` 把断点内规则覆盖掉。
+
+## A19 侧边抽屉菜单「没以前好看」的四个可复现成因
+- **成因**：①折叠组标题没有图标，一级项有图标 → 左侧没有对齐轴，视觉散；②分组标题颜色用 muted + 展开时又被压成 muted → 层级全塌，看不出父子；③chevron 混用 `v` 和 `>` 两套字符；④首页卡用 `box-shadow:inset 0 0 0 1px primary` 蓝色描边，视觉重量比其它项重一档。
+- **修复基线（v1.313.7 定型，后续不要再改回去）**：分组标题与一级项统一 17px / stroke 1.8 / gap 11px 线性图标同轴；分组标题 14px / 600 / `var(--text)`；chevron 单字符 `›` + `rotate(90deg)` 过渡 .2s，`min-height:44px`；子项 `padding-left:24px` / 14px / muted，hover+active 转 primary；首页卡 active 改左 2px primary 竖条 + surface2 背景、无描边。
+- **抽屉下半屏空白**：底部必须有 `.side-foot{flex-shrink:0;border-top}` 固定区（版本号 `$VER` + 帮助入口），否则短菜单时下半屏是死白。
+- **折叠状态陷阱**：`<details>` 手点收起后刷新会全部收起，整屏只剩几行标题 → 必须 localStorage 记忆（`qt_nav_folds`），并强制展开当前页所在组。
