@@ -47,6 +47,10 @@
 | A4 | **管理员登录后导航只剩十几项 / 点「开发者面板」被踢回登录页（连续两次）** | **页面路由做了服务端鉴权，但浏览器页面导航根本不带凭证**。本项目登录态 = `localStorage.qt_token` + JS `fetch` 手动加 `Authorization` 头；登录接口从未 `Set-Cookie`。浏览器发起的页面跳转既无头也无 cookie，`call.authUser()` 恒为 null | **页面路由一律只发页面，不做身份判断**（`/`、`/admin`、`/dev` 全部返回全量骨架）。身份由前端调 `/api/auth/me` 拿，壳切换纯前端。安全边界只放在 **API 层**。任何时候想把"谁能看某页"放服务端，先问一句：**这个请求带凭证吗？** 不带就别做（v1.311 + v1.311.2 两次雪崩同一个根） |
 | A5 | **页面层鉴权"看起来更安全"，实际毫无收益** | HTML 是公开资源，改 URL、改 JS、直接调 API 都能绕过；而它却能可靠地把合法管理员拦在外面 | 页面层做体验（隐藏导航项），API 层做安全（校验 token + 角色）。**判断"能不能看"的最佳位置永远是数据出口（API），不是页面入口（HTML）**。实测普通用户调 `/api/admin/cards` 403、管理员 200、未登录 401 —— 这才是真边界 |
 | A6 | **用 `location.href` 做壳切换，切完全局状态丢失** | 整页跳转是一次全新请求，localStorage 还在但页面路由拿不到身份，服务端一判就踢登录 | 双壳/视角切换一律**纯前端** `applyShell()` + `toggleShellView()` 改 DOM，不整页跳转。「开发者面板 / 查看用户视角」用 `javascript:void(0)` + onclick，不用 `<a href="/dev">` |
+| A7 | **双壳改造后底部导航少项（注释写「4 个核心」，实际只有 2~3 项）** | 用 `${if (dev) """...""" else """..."""}` 给两壳分别写底部导航，两边各写了几项就几项，**没人对齐**，注释的「4 个核心」是写注释时的一厢情愿 | 底部导航这类「全站固定 4~5 项」的元素**不要分壳写**，两壳共用同一份 HTML，靠 `applyShell()` 按角色隐藏不需要的项。改完必须 `awk '/bottom-nav/,/<\/nav>/' | grep -o 'data-page="[a-z]*"' | cat -n` 数一遍（v1.313.2 实测 dev 壳 3 项 / user 壳 2 项） |
+| A8 | **编辑 HTML 字符串时把 `<!--` 打成 `&gte;` 之类** | 手输 HTML 注释符/转义实体容易错，且 Kotlin 三引号里不会被 IDE 拦下 | 改完 HTML 模板立刻 `grep -n '&gte;\|&lte;\|&amp;gt'` 复查；注释能不用就不用 |
+| A9 | **scp 传 39M jar 时 stalled 后 exit 255** | 跨境链路对多连接并发不友好，scp 单流中途易被掐 | 用 DEV_GUIDE 的 **gzip 管道**：`gzip -c file \| ssh host 'cat > /path/x.gz && gunzip -f /path/x.gz && mv x target'`。git bundle 上传同理，实测稳定 |
+| A10 | **远端跑含大量引号的 shell 报 `syntax error near unexpected token`** | 多层嵌套引号在 ssh 转义后被打乱 | 写成本地脚本 → `base64 -w0 file > f.b64` → `ssh host "base64 -d > /tmp/x.sh && bash /tmp/x.sh" < f.b64`。**一劳永逸，不再与引号搏斗** |
 
 ---
 
