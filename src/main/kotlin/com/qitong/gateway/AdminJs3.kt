@@ -1680,6 +1680,40 @@ api('/api/auth/me').then(function(r){
 });
 applyLang();
 applyShell();  // ★ v1.313 立即先按缓存角色渲染一次，避免等接口时的闪烁
+// ★ v1.313.7 键盘弹出时同步弹窗高度，保证保存按钮不被顶到屏幕外
+(function(){
+  var vv = window.visualViewport;
+  if(!vv) return;
+  var onResize = function(){ if(document.querySelector('.modal.show')) syncModalViewport(); };
+  vv.addEventListener('resize', onResize);
+  vv.addEventListener('scroll', onResize);
+})();
+// ★ v1.313.7 折叠组状态记忆：记住上次展开/收起的组，默认至少展开当前页所在组
+(function(){
+  var KEY = 'qt_nav_folds';
+  var folds = document.querySelectorAll('.sidebar .nav-fold');
+  if(!folds.length) return;
+  var saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch(e) { saved = {}; }
+  var hasSaved = Object.keys(saved).length > 0;
+  folds.forEach(function(d){
+    var t = d.querySelector('summary');
+    var name = t ? (t.textContent || '').trim() : '';
+    if(!name) return;
+    if(hasSaved){ d.open = saved[name] !== false; }
+    else { d.open = true; }   // 首次访问：全部展开，杜绝「整屏只剩标题」
+    d.addEventListener('toggle', function(){
+      try {
+        var cur = JSON.parse(localStorage.getItem(KEY) || '{}');
+        cur[name] = d.open;
+        localStorage.setItem(KEY, JSON.stringify(cur));
+      } catch(e) {}
+    });
+  });
+  // ★ v1.313.7 兜底：当前页所在组必定展开，否则用户找不到自己在哪
+  var act = document.querySelector('.sidebar nav a.active[data-page]');
+  if(act){ var g = act.closest ? act.closest('.nav-fold') : null; if(g) g.open = true; }
+})();
 // ★ v1.313 双壳入口：?p=xxx 直接落地；否则默认首页
 //   不再依赖 /dev 前缀判断壳（页面层已统一，壳由角色决定）
 (function(){

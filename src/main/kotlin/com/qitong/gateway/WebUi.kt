@@ -227,13 +227,13 @@ async function doRegister(){
     <div class="side-brand">綦桐AI网关<div class="side-brand-sub">AI API Gateway Console</div></div>
     <nav>
       <a data-page="dashboard" class="nav-home"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
-      <details class="nav-fold" open><summary class="nav-group">模型供给</summary>
+      <details class="nav-fold" open><summary class="nav-group"><svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>模型供给</summary>
       <a data-page="providers"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg><b>服务商</b></a>
       <a data-page="models"><svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg><b>模型</b></a>
       <a data-page="speedtest"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><b>测速排行</b></a>
       <a data-page="rules"><svg viewBox="0 0 24 24"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg><b>路由规则</b></a>
       </details>
-      <details class="nav-fold" open><summary class="nav-group">渠道接入</summary>
+      <details class="nav-fold" open><summary class="nav-group"><svg viewBox="0 0 24 24"><path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>渠道接入</summary>
       <a data-page="qqbot"><svg viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg><b>QQ机器人</b></a>
       <a data-page="weixin"><svg viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/><path d="M9 6.5a3 3 0 0 1 6 0"/></svg><b>微信机器人</b></a>
       <a data-page="mp"><svg viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-4 4V5z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="12" y2="13"/></svg><b>公众号</b></a>
@@ -241,21 +241,21 @@ async function doRegister(){
       <a data-page="channels"><svg viewBox="0 0 24 24"><path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h10"/><circle cx="19" cy="18" r="2"/></svg><b>消息渠道</b></a>
       <a data-page="msgcenter"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/></svg><b>消息记录</b></a>
       </details>
-      <details class="nav-fold" open><summary class="nav-group">用户与钱</summary>
+      <details class="nav-fold" open><summary class="nav-group"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg>用户与钱</summary>
       <a data-page="users"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><b>用户管理</b></a>
       <a data-page="plans"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="8" y1="15" x2="16" y2="15"/></svg><b>套餐管理</b></a>
       <a data-page="subs"><svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8"/><rect x="2" y="7" width="20" height="5" rx="1"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg><b>模型额度</b></a>
       <a data-page="cards"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg><b>卡密中心</b></a>
       <a data-page="prices"><svg viewBox="0 0 24 24"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><b>模型价格表</b></a>
       </details>
-      <details class="nav-fold" open><summary class="nav-group">智能体运维</summary>
+      <details class="nav-fold" open><summary class="nav-group"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>智能体运维</summary>
       <a data-page="agentv2"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg><b>Agent 引擎</b></a>
       <a data-page="plugins"><svg viewBox="0 0 24 24"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.83z"/><circle cx="7" cy="7" r="1.5"/></svg><b>插件</b></a>
       <a data-page="mcp"><svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><circle cx="12" cy="10" r="3"/></svg><b>MCP</b></a>
       <a data-page="workflows"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h7v7h-7z"/></svg><b>工作流</b></a>
       <a data-page="skills"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><b>技能</b></a>
       </details>
-      <details class="nav-fold" open><summary class="nav-group">系统</summary>
+      <details class="nav-fold" open><summary class="nav-group"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6h.09A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>系统</summary>
       <a data-page="terminal"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><b>终端</b></a>
       <a data-page="logs"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><b>日志中心</b></a>
       <a data-page="settings"><svg viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg><b>网关设置</b></a>
@@ -263,42 +263,44 @@ async function doRegister(){
       <a data-page="backups"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 9 9 9 9 0 0 1-9 9 9 9 0 0 1-7.9-5"/><polyline points="13 8 17 12 13 16"/></svg><b>备份中心</b></a>
       <a data-page="usage"><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><b>用量统计</b></a>
       </details>
-      <details class="nav-fold" open><summary class="nav-group">个人与内容</summary>
+      <details class="nav-fold" open><summary class="nav-group"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>个人与内容</summary>
       <a data-page="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><b>内置聊天</b></a>
       <a data-page="keys"><svg viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3"/></svg><b>API 密钥</b></a>
       <a data-page="memory"><svg viewBox="0 0 24 24"><path d="M12 2a5 5 0 0 0-5 5v1a4 4 0 0 0 0 8v1a5 5 0 0 0 10 0v-1a4 4 0 0 0 0-8V7a5 5 0 0 0-5-5z"/></svg><b>记忆</b></a>
       <a data-page="kb"><svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><b>知识库</b></a>
       <a data-page="tickets"><svg viewBox="0 0 24 24"><path d="M3 9a3 3 0 0 0 0 6v4h18v-4a3 3 0 0 1 0-6V5H3z"/><line x1="12" y1="8" x2="12" y2="16"/></svg><b>工单</b></a>
       </details>
-      <details class="nav-fold" open><summary class="nav-group">账户</summary>
+      <details class="nav-fold" open><summary class="nav-group"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/></svg>账户</summary>
       <a data-page="profile"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><b>个人中心</b></a>
       </details>
       <a href="javascript:void(0)" onclick="toggleShellView()" class="dev-entry"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><b>查看用户视角</b></a>
     </nav>
+    <div class="side-foot"><span style="font-size:11px;color:var(--muted)">$VER</span><a href="javascript:void(0)" onclick="switchView(&#39;tickets&#39;)">帮助 / 反馈</a></div>
   </aside>""" else """  <aside class="sidebar" id="sidebar">
     <div class="side-brand">綦桐AI网关<div class="side-brand-sub">AI API Gateway Console</div></div>
     <nav>
       <a data-page="dashboard" class="nav-home"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
-      <div class="nav-group">用量与额度</div>
+      <div class="nav-group"><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>用量与额度</div>
       <a data-page="usage"><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><b>用量统计</b></a>
       <a data-page="subs"><svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8"/><rect x="2" y="7" width="20" height="5" rx="1"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg><b>模型额度</b></a>
       <a data-page="prices"><svg viewBox="0 0 24 24"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><b>模型价格表</b></a>
-      <div class="nav-group">密钥与代理</div>
+      <div class="nav-group"><svg viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3"/></svg>密钥与代理</div>
       <a data-page="keys"><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><b>API密钥</b></a>
       <a data-page="rules"><svg viewBox="0 0 24 24"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg><b>路由规则</b></a>
-      <div class="nav-group">智能体</div>
+      <div class="nav-group"><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><line x1="12" y1="7" x2="12" y2="11"/><line x1="8" y1="16" x2="8.01" y2="16"/><line x1="16" y1="16" x2="16.01" y2="16"/></svg>智能体</div>
       <a data-page="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><b>内置聊天</b></a>
       <a data-page="skills"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><b>技能</b></a>
       <a data-page="workflows"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h7v7h-7z"/></svg><b>工作流</b></a>
       <a data-page="memory"><svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 9 15 9"/><line x1="10" y1="14" x2="21" y2="3"/><line x1="18" y1="13" x2="18" y2="19"/></svg><b>记忆</b></a>
       <a data-page="kb"><svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><b>知识库</b></a>
-      <div class="nav-group">支持</div>
+      <div class="nav-group"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>支持</div>
       <a data-page="tickets"><svg viewBox="0 0 24 24"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.83z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg><b>工单中心</b></a>
       <a data-page="backups"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 9 9 9 9 0 0 1-9 9 9 9 0 0 1-7.9-5"/><polyline points="13 8 17 12 13 16"/></svg><b>备份中心</b></a>
-      <div class="nav-group">账户</div>
+      <div class="nav-group"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/></svg>账户</div>
       <a data-page="profile"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><b>个人中心</b></a>
       <a href="javascript:void(0)" onclick="toggleShellView()" class="dev-entry"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg><b>开发者面板</b></a>
     </nav>
+    <div class="side-foot"><span style="font-size:11px;color:var(--muted)">$VER</span><a href="javascript:void(0)" onclick="switchView(&#39;tickets&#39;)">帮助 / 反馈</a></div>
   </aside>"""
 
     /** ★ v1.311 双壳公共骨架：dev=false 用户壳，dev=true 开发者壳。页面渲染函数一行未动，只换导航 */
@@ -483,20 +485,29 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .sidebar{position:fixed;top:72px;left:0;bottom:0;width:238px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;z-index:1080;transform:translateX(-100%);transition:transform .24s ease;box-shadow:6px 0 28px rgba(0,0,0,.22);display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
 .sidebar nav{flex:1;overflow-y:auto;padding-bottom:24px;-webkit-overflow-scrolling:touch}
 .sidebar.open{transform:translateX(0)}
-.side-brand{padding:16px 18px 14px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border)}
+.side-brand{padding:14px 18px 12px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border);flex-shrink:0}
 .side-brand-sub{font-size:10px;color:var(--muted);font-weight:400;margin-top:2px;letter-spacing:.3px}
-/* ★ v1.313.5 比例回调：浏览器自动放大已被禁用，之前为对抗放大设的极端比例（10 vs 16）反而失衡
-   现在进入正常范围：分组标题 12px、菜单项 15px，与历史上好看的版本一致 */
-.nav-group{padding:14px 18px 6px;font-size:12px;color:var(--muted);letter-spacing:0;font-weight:500;-webkit-text-size-adjust:none;text-size-adjust:none}
+/* ★ v1.313.7 分组标题升为一级层：14px / 600 / 正文色，带线性图标建立左对齐轴 */
+.nav-group{padding:14px 18px 6px;font-size:14px;color:var(--text);letter-spacing:0;font-weight:600;display:flex;align-items:center;gap:11px;-webkit-text-size-adjust:none;text-size-adjust:none}
+.nav-group svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 /* 一级菜单（服务商/模型…）：主体，15px 常规字重 */
-.sidebar nav a{display:flex;align-items:center;gap:11px;padding:10px 18px;color:var(--text);text-decoration:none;font-size:15px;cursor:pointer;transition:.12s;border-left:2px solid transparent;-webkit-text-size-adjust:none;text-size-adjust:none}
+.sidebar nav a{display:flex;align-items:center;gap:11px;padding:11px 18px;color:var(--text);text-decoration:none;font-size:15px;cursor:pointer;transition:.12s;border-left:2px solid transparent;-webkit-text-size-adjust:none;text-size-adjust:none}
 .sidebar nav a b{font-weight:400;font-size:15px;-webkit-text-size-adjust:none;text-size-adjust:none}
 .sidebar nav a svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
-/* ★ v1.313.2 首页独立置顶项：与分组项视觉区分 */
-.sidebar nav a.nav-home{margin:6px 10px 2px;padding:11px 14px;border-radius:9px;color:var(--text);font-weight:600;background:var(--surface2);border-left:none}
-.sidebar nav a.nav-home.active{color:var(--primary);background:var(--surface2);box-shadow:inset 0 0 0 1px var(--primary)}
+/* ★ v1.313.7 子项层级：左缩进 24px / 14px / muted，与父组形成明确父子关系 */
+.nav-fold a[data-page]{padding-left:24px;font-size:14px;color:var(--muted)}
+.nav-fold a[data-page] b{font-size:14px;font-weight:400}
+.nav-fold a[data-page]:hover,.nav-fold a[data-page].active{color:var(--primary)}
+/* ★ v1.313.7 首页卡：去掉蓝色描边，改 active 左 2px 主色竖条 + surface2 背景，视觉重量降下来 */
+.sidebar nav a.nav-home{margin:6px 0 2px;padding:11px 18px;border-radius:0;color:var(--text);font-weight:600;background:transparent;border-left:2px solid transparent}
+.sidebar nav a.nav-home:hover{background:var(--surface2)}
+.sidebar nav a.nav-home.active{color:var(--primary);background:var(--surface2);border-left-color:var(--primary);box-shadow:none}
 .sidebar nav a:hover{background:var(--surface2);color:var(--text)}
 .sidebar nav a.active{background:var(--surface2);color:var(--primary);border-left-color:var(--primary);font-weight:600}
+/* ★ v1.313.7 抽屉底部固定区：版本号 + 帮助入口，补掉下半屏空白 */
+.side-foot{flex-shrink:0;border-top:1px solid var(--border);padding:10px 18px calc(env(safe-area-inset-bottom,0px) + 10px);display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);background:var(--surface)}
+.side-foot a{color:var(--muted);text-decoration:none;font-size:11px}
+.side-foot a:hover{color:var(--primary)}
 /* ===== 内容区（全宽，侧边栏悬浮） ===== */
 .content{margin-left:0;padding:78px 24px 24px;flex:1;min-height:100vh;max-width:100vw;transition:padding .22s ease}
 .view{display:none}
@@ -574,15 +585,22 @@ input[type=range]{accent-color:var(--primary)}
 /* ===== 弹窗 ===== */
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:1200;padding:4vh 2vw}
 .modal.show{display:flex}
-.modal-box{width:480px;max-width:96vw;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:20px;max-height:88vh;overflow-y:auto;overscroll-behavior:contain;box-shadow:var(--shadow)}
+.modal-box{width:480px;max-width:96vw;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:20px;max-height:88vh;max-height:88dvh;overflow:hidden;overscroll-behavior:contain;box-shadow:var(--shadow);display:flex;flex-direction:column}
 .modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-shrink:0}
 .modal-head h3{font-size:14px;color:var(--text)}
 .modal-close{background:none;border:0;color:var(--muted);font-size:20px;cursor:pointer}
-#modalBody{max-height:calc(88vh - 90px);overflow-y:auto;overscroll-behavior:contain}
+/* ★ v1.313.7 弹窗主体自己滚：flex:1 + min-height:0 让高度由父容器 flex 决定，不再硬算 calc(vh-90px) */
+#modalBody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+/* ★ v1.313.7 弹窗底部按钮区：sticky 贴底，任何滚动位置都可见；含安全区避让 */
+.modal-foot{margin-top:14px;flex-shrink:0;display:flex;gap:10px;position:sticky;bottom:0;z-index:1;
+background:var(--surface);padding-top:12px;padding-bottom:12px;border-top:1px solid var(--border)}
 @media (max-width:640px){
  .modal{align-items:flex-end;padding:0}
- .modal-box{width:100vw;max-width:100vw;max-height:92vh;border-radius:14px 14px 0 0;padding:18px}
- #modalBody{max-height:calc(92vh - 80px)}
+ /* vh 回退在前、dvh 在后：dvh 跟随地址栏伸缩，避免 92vh 大于真实可视区把按钮顶出屏幕 */
+ .modal-box{width:100vw;max-width:100vw;max-height:92vh;max-height:92dvh;border-radius:14px 14px 0 0;padding:18px 18px 0}
+ /* 键盘弹出（visualViewport 缩小）时用 JS 写入的 --vvh 压高度，保证保存按钮不被键盘挡住 */
+ .modal-box{max-height:min(92dvh, var(--vvh, 92dvh))}
+ .modal-foot{padding-bottom:calc(env(safe-area-inset-bottom,0px) + 12px);margin-left:-18px;margin-right:-18px;padding-left:18px;padding-right:18px}
 }
 /* ===== 聊天（★v1.120 DeepSeek式全屏贴合：无卡片留白，左会话抽屉+右消息全宽，输入固定底部） ===== */
 .chat-layout{position:relative;display:flex;gap:0;width:100%;height:100%;min-height:420px;background:var(--surface);overflow:hidden}
@@ -698,17 +716,20 @@ h1.md-h{font-size:17px}h2.md-h{font-size:16px}h3.md-h{font-size:15px}h4.md-h,h5.
 /* ===== 头像 ===== */
 .avatar{width:56px;height:56px;border-radius:50%;background:var(--primary);color:#fff;font-size:24px;font-weight:600;display:flex;align-items:center;justify-content:center;margin:0 auto 10px}
 /* ===== 命令面板 ===== */
-.cmdk{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;z-index:1400;padding-top:12vh}
+/* ★ v1.313.7 顶部改用 dvh（vh 回退），键盘弹出时面板不跑出屏幕 */
+.cmdk{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;z-index:1400;padding-top:12vh;padding-top:12dvh}
 .cmdk.show{display:flex}
 .cmdk-box{width:520px;max-width:92vw;background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden;box-shadow:var(--shadow)}
 .cmdk-box input{width:100%;padding:13px 16px;background:transparent;border:0;border-bottom:1px solid var(--border);color:var(--text);font-size:14px;outline:none}
-.cmdk-list{max-height:320px;overflow-y:auto}
+/* ★ v1.313.7 列表高度按可视区算，键盘弹出不溢出（vh 回退 + dvh） */
+.cmdk-list{max-height:320px;max-height:min(320px, calc(100dvh - 32dvh));overflow-y:auto}
 .cmdk-item{padding:9px 16px;font-size:13px;color:var(--text);cursor:pointer;display:flex;justify-content:space-between;align-items:center}
 .cmdk-item:hover,.cmdk-item.sel{background:var(--surface2)}
 .cmdk-item .cmdk-hint{font-size:11px;color:var(--muted)}
 .cmdk-foot{padding:8px 16px;font-size:11px;color:var(--muted);border-top:1px solid var(--border)}
 /* ===== Toast ===== */
-.toast{position:fixed;top:74px;right:14px;padding:10px 16px;border-radius:7px;background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:13px;z-index:1500;opacity:0;transition:.25s;pointer-events:none;max-width:80vw;box-shadow:var(--shadow)}
+/* ★ v1.313.7 toast 让开刘海安全区：顶部取 topbar 下沿与 inset-top 的较大值 */
+.toast{position:fixed;top:calc(env(safe-area-inset-top,0px) + 62px);right:14px;padding:10px 16px;border-radius:7px;background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:13px;z-index:1500;opacity:0;transition:.25s;pointer-events:none;max-width:80vw;box-shadow:var(--shadow)}
 .toast.show{opacity:1}
 .toast.ok{border-left:3px solid var(--green)}
 .toast.err{border-left:3px solid var(--red)}
@@ -793,13 +814,14 @@ background:var(--surface);-webkit-backdrop-filter:none;backdrop-filter:none;box-
 }
 
 /* ===== ★ v1.311 双壳：开发者面板分组折叠导航 ===== */
-.nav-fold{margin:2px 0}
-.nav-fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:6px;user-select:none}
+.nav-fold{margin:4px 0 0}
+.nav-fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:11px;min-height:44px;user-select:none;padding:14px 18px 6px}
 .nav-fold>summary::-webkit-details-marker{display:none}
-.nav-fold>summary::after{content:"›";margin-left:auto;color:var(--muted);font-size:12px;transition:transform .15s}
+/* ★ v1.313.7 chevron 统一单字符 ›，展开 rotate(90deg) 过渡 .2s；不再混用 v / > 两套 */
+.nav-fold>summary::after{content:"›";margin-left:auto;color:var(--muted);font-size:14px;line-height:1;transition:transform .2s ease;display:inline-block}
 .nav-fold[open]>summary::after{transform:rotate(90deg)}
-/* ★ v1.313.3 展开状态的分组标题保持弱化，不再变成 --text 亮色（原先会抢一级菜单视觉） */
-.nav-fold[open]>summary{color:var(--muted)}
+/* v1.313.7 分组标题无论展开/收起都保持正文色一级层（原先展开时会被压成 muted，视觉层级丢失） */
+.nav-fold[open]>summary{color:var(--text)}
 .dev-entry{margin-top:6px;opacity:.72}
 .dev-entry:hover{opacity:1}
 /* ===== ★ v1.311 移动端自适应：表格转卡片（需 td 带 data-label）===== */
@@ -812,8 +834,8 @@ background:var(--surface);-webkit-backdrop-filter:none;backdrop-filter:none;box-
 }
 /* 长行不撑宽（自适应最常见的单一原因） */
 pre,.log-line,.code-block{max-width:100%;overflow-x:auto}
-/* 弹窗不顶出手机屏幕 */
-.modal-box{max-height:85vh;overflow-y:auto}
+/* 弹窗不顶出手机屏幕（★v1.313.7 改为只做兜底，不再用 85vh 覆盖上面 640px 断点的 dvh 规则） */
+.modal-box{max-height:88dvh}
 """.trimIndent()
 
     fun adminJs(): String = "var APP_VER = '" + VER + "';\n" + AdminJs1.js() + AdminJs2.js() + AdminJs3.js() + AdminJs4.js() + AdminJs5.js() + AdminJs6.js() + AdminJs7.js() + AdminJs10.js()
