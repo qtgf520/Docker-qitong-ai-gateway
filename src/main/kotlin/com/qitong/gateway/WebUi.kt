@@ -262,11 +262,18 @@ async function doRegister(){
       <a data-page="backups"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 9 9 9 9 0 0 1-9 9 9 9 0 0 1-7.9-5"/><polyline points="13 8 17 12 13 16"/></svg><b>备份中心</b></a>
       <a data-page="usage"><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><b>用量统计</b></a>
       </details>
+      <details class="nav-fold"><summary class="nav-group">个人与内容</summary>
+      <a data-page="chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><b>内置聊天</b></a>
+      <a data-page="keys"><svg viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3"/></svg><b>API 密钥</b></a>
+      <a data-page="memory"><svg viewBox="0 0 24 24"><path d="M12 2a5 5 0 0 0-5 5v1a4 4 0 0 0 0 8v1a5 5 0 0 0 10 0v-1a4 4 0 0 0 0-8V7a5 5 0 0 0-5-5z"/></svg><b>记忆</b></a>
+      <a data-page="kb"><svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><b>知识库</b></a>
+      <a data-page="tickets"><svg viewBox="0 0 24 24"><path d="M3 9a3 3 0 0 0 0 6v4h18v-4a3 3 0 0 1 0-6V5H3z"/><line x1="12" y1="8" x2="12" y2="16"/></svg><b>工单</b></a>
+      </details>
       <details class="nav-fold"><summary class="nav-group">账户</summary>
       <a data-page="profile"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><b>个人中心</b></a>
       <a data-page="dashboard"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
       </details>
-      <a href="/admin" class="dev-entry"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><b>返回用户面板</b></a>
+      <a href="/admin?shell=user" class="dev-entry"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><b>查看用户视角</b></a>
     </nav>
   </aside>""" else """  <aside class="sidebar" id="sidebar">
     <div class="side-brand">綦桐AI网关<div class="side-brand-sub">AI API Gateway Console</div></div>
@@ -393,6 +400,9 @@ ${adminCss()}
 </div>
 <div id="toast" class="toast"></div>
 <script>
+// ★ v1.311.2 壳类型由后端注入（权威），前端不再靠 URL 猜壳。
+//   原因：管理员登录后落在 / 但拿到的是开发者壳，若前端按 URL 判定会误判成 user 壳。
+window.__SHELL__ = '${if (dev) "dev" else "user"}';
 ${adminJs()}
 </script>
 </body>

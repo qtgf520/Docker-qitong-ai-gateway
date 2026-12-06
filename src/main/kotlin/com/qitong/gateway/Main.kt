@@ -801,13 +801,28 @@ fun Application.moduleWeb(database: Database) {
             call.response.headers.append("Cache-Control", "no-store, no-cache, must-revalidate")
             call.response.headers.append("Pragma", "no-cache")
             // ★ v1.166 官网首页：未登录显示官网；已登录直接进控制台
-            val token = call.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim()
-            val logged = !token.isNullOrBlank() && AuthManager.getUserByToken(database, token) != null
-            if (logged) call.respondText(WebUi.adminHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
-            else call.respondText(WebUi.landingHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
+            // ★ v1.311.2 修正（两处真实事故）：
+            //   1) 原先只读 Authorization 头，不读 qt_session cookie —— 浏览器登录只带 cookie，
+            //      于是管理员打开域名看到的是官网首页，「功能全没了」。
+            //   2) 管理员必须落到开发者壳（33 项全量导航），不能被降级成用户壳。
+            val me = call.authUser(database)
+            when {
+                me == null -> call.respondText(WebUi.landingHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
+                com.qitong.gateway.http.Ownership.isAdmin(me) ->
+                    call.respondText(WebUi.devHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
+                else -> call.respondText(WebUi.adminHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
+            }
         }
         get("/login") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.loginHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
-        get("/admin") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.adminHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
+        get("/admin") {
+            call.response.headers.append("Cache-Control", "no-store")
+            // ★ v1.311.2 同上：/admin 对管理员出开发者壳，对普通用户出用户壳（后端按角色判定，不靠前端隐藏）
+            //   ?shell=user 让管理员临时查看用户视角（不是权限降级，只是换壳）
+            val me = call.authUser(database)
+            val wantUserShell = call.request.queryParameters["shell"] == "user"
+            val html = if (me != null && com.qitong.gateway.http.Ownership.isAdmin(me) && !wantUserShell) WebUi.devHtml() else WebUi.adminHtml()
+            call.respondText(html, ContentType.Text.Html.withCharset(Charsets.UTF_8))
+        }
         // ★ v1.311 开发者面板（双壳）：仅 admin/dev 角色可进，页面骨架复用但导航为运维分组
         get("/dev") {
             call.response.headers.append("Cache-Control", "no-store")

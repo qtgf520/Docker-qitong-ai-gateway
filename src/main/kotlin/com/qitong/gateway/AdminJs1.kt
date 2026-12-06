@@ -99,8 +99,13 @@ function apiL(url, opts, loadingEl){
 }
 // ===== 导航 =====
 var loaders = {};
-// ★ v1.311 双壳：判断当前处于哪个壳（/dev 开头 = 开发者壳）
-function currentShell(){ return location.pathname.indexOf('/dev') === 0 ? 'dev' : 'user'; }
+// ★ v1.311 双壳：判断当前处于哪个壳
+// ★ v1.311.2 修正：优先后端注入的 window.__SHELL__（权威），URL 仅作兜底。
+//   原先只看 /dev 前缀 → 管理员在 / 上拿到开发者壳却被判成 user 壳，点运维页被弹窗拦截。
+function currentShell(){
+  if (window.__SHELL__ === 'dev' || window.__SHELL__ === 'user') return window.__SHELL__;
+  return location.pathname.indexOf('/dev') === 0 ? 'dev' : 'user';
+}
 // ★ v1.311 仅开发者壳承载的运维页（用户壳里误入时引导跳转，而不是渲染空白）
 var DEV_PAGES = ['providers','models','speedtest','qqbot','weixin','mp','botsettings',
   'channels','msgcenter','agentv2','plugins','mcp','terminal','settings','announcements',
