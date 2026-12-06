@@ -273,7 +273,7 @@ async function doRegister(){
       <a data-page="profile"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><b>个人中心</b></a>
       <a data-page="dashboard"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><b>首页</b></a>
       </details>
-      <a href="/admin?shell=user" class="dev-entry"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><b>查看用户视角</b></a>
+      <a href="javascript:void(0)" onclick="toggleShellView()" class="dev-entry"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><b>查看用户视角</b></a>
     </nav>
   </aside>""" else """  <aside class="sidebar" id="sidebar">
     <div class="side-brand">綦桐AI网关<div class="side-brand-sub">AI API Gateway Console</div></div>
@@ -298,7 +298,7 @@ async function doRegister(){
       <a data-page="backups"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 9 9 9 9 0 0 1-9 9 9 9 0 0 1-7.9-5"/><polyline points="13 8 17 12 13 16"/></svg><b>备份中心</b></a>
       <div class="nav-group">账户</div>
       <a data-page="profile"><svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><b>个人中心</b></a>
-      <a href="/dev" class="dev-entry"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg><b>开发者面板</b></a>
+      <a href="javascript:void(0)" onclick="toggleShellView()" class="dev-entry"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg><b>开发者面板</b></a>
     </nav>
   </aside>"""
 

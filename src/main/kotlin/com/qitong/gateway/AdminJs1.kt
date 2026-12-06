@@ -99,12 +99,63 @@ function apiL(url, opts, loadingEl){
 }
 // ===== 导航 =====
 var loaders = {};
-// ★ v1.311 双壳：判断当前处于哪个壳
-// ★ v1.311.2 修正：优先后端注入的 window.__SHELL__（权威），URL 仅作兜底。
-//   原先只看 /dev 前缀 → 管理员在 / 上拿到开发者壳却被判成 user 壳，点运维页被弹窗拦截。
+// ★ v1.313 双壳：壳类型完全由前端按账号角色决定。
+//
+// ── 为什么不在后端决定 ──────────────────────────────
+// 登录态是 localStorage.qt_token，只有 JS 发 fetch 才带上；浏览器做页面导航时
+// 不带 token 也不带 cookie。所以后端页面路由根本无法知道你是谁，任何"服务端分流壳"
+// 都会把管理员判成游客/普通用户（v1.311 只剩 14 项、v1.311.2 点开发者面板被踢登录，
+// 两次事故同一个根）。页面一律发全量骨架，壳由这里按 role 切换。
+//
+// 取值来源优先级：__SHELL__（后端显式指定，如 ?shell=user）> 本机缓存的 role > 默认 user
+var _role = localStorage.getItem('qt_role') || '';
+function setRole(r){ _role = r || ''; try{ localStorage.setItem('qt_role', _role); }catch(e){} }
 function currentShell(){
   if (window.__SHELL__ === 'dev' || window.__SHELL__ === 'user') return window.__SHELL__;
-  return location.pathname.indexOf('/dev') === 0 ? 'dev' : 'user';
+  if (_role === 'admin' || _role === 'dev') return 'dev';
+  return 'user';
+}
+// ★ v1.313 应用壳：把不属于当前壳的导航项整体隐藏，而不是靠弹窗拦截跳转。
+//   管理员进用户视角时运维页不显示；普通用户本来就看不到。真安全边界在 API 层。
+function applyShell(){
+  var sh = currentShell();
+  var isDev = sh === 'dev';
+  document.querySelectorAll('.sidebar nav a[data-page], .bottom-nav a[data-page]').forEach(function(a){
+    var pg = a.getAttribute('data-page');
+    var devOnly = DEV_PAGES.indexOf(pg) >= 0;
+    var group = a.closest ? a.closest('.nav-fold') : null;
+    a.style.display = (isDev || !devOnly) ? '' : 'none';
+    if (group && !isDev) {
+      var vis = group.querySelectorAll('a[data-page]');
+      var any = false;
+      for (var i=0;i<vis.length;i++){ if (vis[i].style.display !== 'none') { any = true; break; } }
+      group.style.display = any ? '' : 'none';
+    }
+  });
+  var ent = document.querySelector('.sidebar .dev-entry');
+  if (ent) ent.style.display = '';
+  document.body.setAttribute('data-shell', sh);
+}
+// 拉取真实角色并刷新壳（登录后 / 刷新页面时调用）
+function syncRole(){
+  return fetch('/api/auth/me', {headers:{'Authorization':'Bearer '+(localStorage.getItem('qt_token')||'')}})
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (j && j.code === 0 && j.data && j.data.role) setRole(j.data.role);
+      applyShell();
+      return _role;
+    })
+    .catch(function(){ applyShell(); return _role; });
+}
+// ★ v1.313 壳切换：管理员在「开发者面板 / 查看用户视角」之间切换。
+//   纯前端切换，不做整页跳转 —— 整页跳转会把 localStorage 的 token 丢失在导航过程里，
+//   服务端拿不到身份就会踢回登录页（v1.311.2 的「点开发者中心跳登录」就是这个）。
+function toggleShellView(){
+  if (_role !== 'admin' && _role !== 'dev') { toast('仅管理员可切换开发者视角', false); return; }
+  var now = currentShell();
+  window.__SHELL__ = (now === 'dev' ? 'user' : 'dev');
+  applyShell();
+  toast(window.__SHELL__ === 'dev' ? '已切换到开发者面板' : '已切换到用户视角', true);
 }
 // ★ v1.311 仅开发者壳承载的运维页（用户壳里误入时引导跳转，而不是渲染空白）
 var DEV_PAGES = ['providers','models','speedtest','qqbot','weixin','mp','botsettings',
@@ -112,13 +163,11 @@ var DEV_PAGES = ['providers','models','speedtest','qqbot','weixin','mp','botsett
   'users','plans','cards','logs'];
 
 function switchView(pg){
- // ★ v1.311 壳判定：用户壳里点到 dev 页 → 确认后跳 /dev?p=xxx
- if (currentShell() === 'user' && DEV_PAGES.indexOf(pg) >= 0) {
-   if (confirm('该页面属于开发者面板，是否切换过去？')) {
-     location.href = '/dev?p=' + encodeURIComponent(pg);
-   }
-   return;
- }
+ // ★ v1.313 壳判定改为「直接切换」：导航项已由 applyShell() 按角色隐藏，
+ //   走到这里说明该项对当前用户可见，无需再弹窗拦截跳转。
+ //   旧逻辑（用户壳点 dev 页 → confirm → location.href='/dev?p='）会导致
+ //   管理员点开发者面板时整页重载，若页面层再判登录就变成「踢回登录页」的死循环。
+ //   真安全边界在 API 层：普通用户即使手动调 switchView('terminal')，相关接口也会 403。
  document.querySelectorAll('.view').forEach(function(v){ v.classList.remove('active'); });
  var el = $('view-' + pg); if(el) el.classList.add('active');
  document.querySelectorAll('.sidebar nav a, .bottom-nav a').forEach(function(a){

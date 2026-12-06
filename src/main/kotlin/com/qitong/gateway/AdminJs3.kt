@@ -1659,11 +1659,14 @@ window.openGenModelQuotaCards = function(){
 };
 
 // ===== 启动 =====
+// ★ v1.313 关键顺序：先拿角色 → 再应用壳（隐藏越权导航）→ 最后落地页面。
+//   原来只做了「admin-only 元素隐藏」，但双壳导航是新的，必须调 applyShell()。
 api('/api/auth/me').then(function(r){
  if(r.code === 0){
   var me = r.data;
   localStorage.setItem('qt_user', me.displayName || me.username || '');
   $('userInfo').textContent = me.displayName || me.username;
+  setRole(me.role);          // ★ v1.313 记录角色，供 currentShell() 判定
   var isAdmin = me.role === 'admin';
   var isAgent = me.role === 'agent';
   // 权限菜单显示：管理员=admin-only全显示；代理=agent-only显示；普通用户=都隐藏
@@ -1671,11 +1674,14 @@ api('/api/auth/me').then(function(r){
   for(var i=0;i<adminItems.length;i++){ adminItems[i].style.display = isAdmin ? '' : 'none'; }
   var agentItems = document.querySelectorAll('.agent-only');
   for(var j=0;j<agentItems.length;j++){ agentItems[j].style.display = (isAdmin || isAgent) ? '' : 'none'; }
-  // 工单中心：管理员看到全部工单（含管理回复）
+  // ★ v1.313 应用双壳：管理员看到全部 33 项，普通用户只看到 14 项
+  applyShell();
  } else { localStorage.removeItem('qt_token'); location.href='/login'; }
 });
 applyLang();
-// ★ v1.311 双壳入口：/dev?p=xxx 直接落地到指定运维页；否则默认首页
+applyShell();  // ★ v1.313 立即先按缓存角色渲染一次，避免等接口时的闪烁
+// ★ v1.313 双壳入口：?p=xxx 直接落地；否则默认首页
+//   不再依赖 /dev 前缀判断壳（页面层已统一，壳由角色决定）
 (function(){
   var m = /[?&]p=([^&]+)/.exec(location.search);
   var initial = m ? decodeURIComponent(m[1]) : 'dashboard';

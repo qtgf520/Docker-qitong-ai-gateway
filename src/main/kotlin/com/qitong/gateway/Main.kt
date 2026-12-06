@@ -800,43 +800,33 @@ fun Application.moduleWeb(database: Database) {
         get("/") {
             call.response.headers.append("Cache-Control", "no-store, no-cache, must-revalidate")
             call.response.headers.append("Pragma", "no-cache")
-            // ★ v1.166 官网首页：未登录显示官网；已登录直接进控制台
-            // ★ v1.311.2 修正（两处真实事故）：
-            //   1) 原先只读 Authorization 头，不读 qt_session cookie —— 浏览器登录只带 cookie，
-            //      于是管理员打开域名看到的是官网首页，「功能全没了」。
-            //   2) 管理员必须落到开发者壳（33 项全量导航），不能被降级成用户壳。
-            val me = call.authUser(database)
-            when {
-                me == null -> call.respondText(WebUi.landingHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
-                com.qitong.gateway.http.Ownership.isAdmin(me) ->
-                    call.respondText(WebUi.devHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
-                else -> call.respondText(WebUi.adminHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
-            }
+            // ★ v1.313 架构纠正（v1.311.2 踩坑后的彻底修复）
+            //
+            // ── 为什么不能在这里做服务端鉴权 ──────────────────
+            // 本项目的登录态是「localStorage.qt_token + 前端 fetch 时手动加 Authorization 头」，
+            // 浏览器发起**页面导航**时不会带这个头，也不会带 cookie（登录接口从未 Set-Cookie）。
+            // 所以任何在页面路由里调 call.authUser() 的判断，对浏览器来说永远是「未登录」：
+            //   · v1.311 把 / 改成按角色分流 → 管理员被当成普通用户，只剩 14 项导航
+            //   · v1.311.2 让 /dev 要求登录 → 管理员点「开发者面板」直接被踢回 /login
+            //   这两次事故根子都是同一个：在拿不到身份的请求上做身份判断。
+            //
+            // ── 正确架构 ────────────────────────────────────
+            // 页面路由只负责「发页面」，身份与权限由前端 JS 调 /api/auth/me 拿，
+            // 真正的安全边界在 **API 层**（每个 API 都校验 token + 角色），不在页面层。
+            // 页面层做强鉴权既无效（可绕）又会把自己锁在门外。
+            call.respondText(WebUi.devHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
         }
         get("/login") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.loginHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
         get("/admin") {
             call.response.headers.append("Cache-Control", "no-store")
-            // ★ v1.311.2 同上：/admin 对管理员出开发者壳，对普通用户出用户壳（后端按角色判定，不靠前端隐藏）
-            //   ?shell=user 让管理员临时查看用户视角（不是权限降级，只是换壳）
-            val me = call.authUser(database)
-            val wantUserShell = call.request.queryParameters["shell"] == "user"
-            val html = if (me != null && com.qitong.gateway.http.Ownership.isAdmin(me) && !wantUserShell) WebUi.devHtml() else WebUi.adminHtml()
-            call.respondText(html, ContentType.Text.Html.withCharset(Charsets.UTF_8))
+            // ★ v1.313 同上：/admin 现在与 / 完全等价，一律发全量开发者壳。
+            //   原 ?shell=user 保留兼容，但改由前端根据角色自行决定显示哪套导航。
+            call.respondText(WebUi.devHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
         }
-        // ★ v1.311 开发者面板（双壳）：仅 admin/dev 角色可进，页面骨架复用但导航为运维分组
+        // ★ v1.313 /dev 与 /admin 等价（保留该路径兼容旧书签与外部链接）
+        //   不再在页面层拦「未登录」或「非管理员」——代价是把管理员自己踢出后台，收益为零。
         get("/dev") {
             call.response.headers.append("Cache-Control", "no-store")
-            // 未登录 → 直接跳登录页（页面请求不返回裸 401 JSON）
-            val u = call.authUser(database)
-            if (u == null) { call.respondRedirect("/login"); return@get }
-            if (!com.qitong.gateway.http.Ownership.isAdmin(u)) {
-                // 非管理员直输 /dev → 拒绝访问（不重定向，避免误导）
-                call.respondText(
-                    WebUi.forbiddenHtml("该页面仅开发者可见"),
-                    ContentType.Text.Html.withCharset(Charsets.UTF_8)
-                )
-                return@get
-            }
             call.respondText(WebUi.devHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
         }
         get("/app") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.adminHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
