@@ -308,7 +308,13 @@ function renderSteward(){
    '</div>' +
    '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end;margin:0 0 12px">' +
     '<div><label style="font-size:12px;color:var(--muted)">工具通道实测间隔（小时，0=关）</label><input id="stwToolProbe" type="number" min="0" max="168" value="' + (d.toolProbeHours==null?6:d.toolProbeHours) + '" style="width:120px;padding:7px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"></div>' +
+    '<div><label style="font-size:12px;color:var(--muted)">图片通道复测间隔（小时，0=关）</label><input id="stwVisionProbe" type="number" min="0" max="336" value="' + (d.visionProbeHours==null?24:d.visionProbeHours) + '" style="width:120px;padding:7px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"></div>' +
+    '<div><label style="font-size:12px;color:var(--muted)">单轮补测上限（个）</label><input id="stwMaskMax" type="number" min="1" max="30" value="' + (d.maskProbeMax==null?10:d.maskProbeMax) + '" style="width:110px;padding:7px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"></div>' +
     '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="stwCapStrict" style="width:auto"' + (d.capStrict!==false?' checked':'') + '> 工具类请求优先「实测通过」的模型</label>' +
+   '</div>' +
+   '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end;margin:0 0 12px">' +
+    '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="stwSticky" style="width:auto"' + (d.stickyEnabled!==false?' checked':'') + '> 切换护栏：不比速度随便换（当前模型稳定就继续用）</label>' +
+    '<div><label style="font-size:12px;color:var(--muted)">允许切换的最低综合分领先</label><input id="stwMargin" type="number" min="0" max="40" step="1" value="' + (d.switchMargin==null?12:d.switchMargin) + '" style="width:110px;padding:7px 8px;border:1px solid var(--border);border-radius:6px;background:var(--inset);color:var(--text)"></div>' +
    '</div>' +
    poolDetailHtml(d.poolDetail) +
    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -355,6 +361,10 @@ window.saveSteward = function(){
   autoSort: $('stwAutoSort') ? $('stwAutoSort').checked : false,
   autoAddFastest: $('stwAddFastest') ? $('stwAddFastest').checked : false,
   toolProbeHours: $('stwToolProbe') ? parseInt($('stwToolProbe').value, 10) : 6,
+  visionProbeHours: $('stwVisionProbe') ? parseInt($('stwVisionProbe').value, 10) : 24,
+  maskProbeMax: $('stwMaskMax') ? parseInt($('stwMaskMax').value, 10) : 10,
+  stickyEnabled: $('stwSticky') ? $('stwSticky').checked : true,
+  switchMargin: $('stwMargin') ? parseFloat($('stwMargin').value) : 12,
   capStrict: $('stwCapStrict') ? $('stwCapStrict').checked : true
  };
  api('/api/qtai-sj/steward', { method:'POST', body: body }).then(function(r){

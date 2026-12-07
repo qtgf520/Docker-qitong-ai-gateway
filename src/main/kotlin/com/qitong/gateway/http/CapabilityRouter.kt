@@ -205,7 +205,7 @@ object CapabilityRouter {
         stat: ModelUsageStats.Stat?,
         need: Need = Need(),
     ): Double {
-        val success = successScore(stat)
+        val success = successScore(stat, need)
         val speed = speedScore(h)
         val capConf = capConfidence(model, h, need)
         val weight = (model.weight.coerceIn(0, 100)) / 100.0 * 100.0
@@ -213,10 +213,22 @@ object CapabilityRouter {
             .coerceIn(0.0, 100.0)
     }
 
-    /** 贝叶斯平滑后的真实成功率（无数据时给 50 分中性，不奖不罚） */
-    fun successScore(stat: ModelUsageStats.Stat?): Double {
+    /**
+     * 贝叶斯平滑后的真实成功率（无数据时给 50 分中性，不奖不罚）。
+     * ★ v1.314 按需求分档：工具请求看「带工具的真实成功率」，图片看图片档，
+     *   样本≥3 时该档占 70% 权重 —— 总成功率会把工具失败摊平，看不出「快但干不了活」。
+     */
+    fun successScore(stat: ModelUsageStats.Stat?, need: Need = Need()): Double {
         if (stat == null || stat.calls == 0) return 50.0
-        val rate = (stat.ok + 1.0) / (stat.calls + 2.0)
+        val overall = (stat.ok + 1.0) / (stat.calls + 2.0)
+        val tag = when {
+            need.tool -> "tool"
+            need.vision -> "vision"
+            need.audio -> "audio"
+            else -> ""
+        }
+        val tier = if (tag.isNotBlank()) stat.rateOf(tag) else -1.0
+        val rate = if (tier >= 0.0) tier * 0.70 + overall * 0.30 else overall
         return (rate * 100.0).coerceIn(0.0, 100.0)
     }
 
@@ -360,6 +372,10 @@ object CapabilityRouter {
             "realFail" to (stat?.fail ?: 0),
             "realRate" to if ((stat?.calls ?: 0) > 0) Math.round((stat!!.ok.toDouble() / stat.calls) * 1000) / 1000.0 else -1.0,
             "latencyEma" to Math.round((stat?.emaLatencyMs ?: 0.0) * 10) / 10.0,
+            "toolCalls" to (stat?.toolCalls ?: 0),
+            "toolRate" to (if ((stat?.toolCalls ?: 0) > 0) Math.round(stat!!.toolOk.toDouble() / stat.toolCalls * 1000) / 1000.0 else -1.0),
+            "emptyReply" to (stat?.emptyReply ?: 0),
+            "truncated" to (stat?.truncated ?: 0),
             "lastFailAt" to (stat?.lastFailAt ?: 0L),
         )
     }

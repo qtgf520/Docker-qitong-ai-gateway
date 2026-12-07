@@ -5874,6 +5874,10 @@ fun Application.moduleWeb(database: Database) {
                 "minIntervalMin" to 3,
                 // ★ v1.313.8 能力感知：工具通道实测间隔 + 严格模式开关
                 "toolProbeHours" to s.toolProbeHours(database),
+                "visionProbeHours" to s.visionProbeHours(database),
+                "maskProbeMax" to s.maskProbeMax(database),
+                "stickyEnabled" to (database.getConfig("qtai_sj_sticky_enabled", "1") != "0"),
+                "switchMargin" to (database.getConfig("qtai_sj_switch_margin", "12").toDoubleOrNull() ?: 12.0),
                 "capStrict" to com.qitong.gateway.http.CapabilityRouter.strictTools(database),
                 // ★ v1.313.8 池内逐模型「能力 + 真实调用 + 综合分」明细（后台卡片直接渲染）
                 "poolDetail" to runCatching {
@@ -5945,6 +5949,23 @@ fun Application.moduleWeb(database: Database) {
             body["toolProbeHours"]?.let {
                 val v = it.jsonPrimitive.content.toIntOrNull() ?: return@let
                 database.setConfig(s.K_TOOL_PROBE_HOURS, v.coerceIn(0, 168).toString())
+            }
+            // ★ v1.314 通道补测预算 / 图片复测间隔
+            body["visionProbeHours"]?.let {
+                val v = it.jsonPrimitive.content.toIntOrNull() ?: return@let
+                database.setConfig(s.K_VISION_PROBE_HOURS, v.coerceIn(0, 336).toString())
+            }
+            body["maskProbeMax"]?.let {
+                val v = it.jsonPrimitive.content.toIntOrNull() ?: return@let
+                database.setConfig(s.K_MASK_PROBE_MAX, v.coerceIn(1, 30).toString())
+            }
+            body["stickyEnabled"]?.let {
+                val v = it.jsonPrimitive.content.toBooleanStrictOrNull() ?: return@let
+                database.setConfig("qtai_sj_sticky_enabled", if (v) "1" else "0")
+            }
+            body["switchMargin"]?.let {
+                val v = it.jsonPrimitive.content.toDoubleOrNull() ?: return@let
+                database.setConfig("qtai_sj_switch_margin", v.coerceIn(0.0, 40.0).toString())
             }
             // ★ v1.313.8 能力严格模式（工具请求优先实测通过的模型）
             body["capStrict"]?.let {

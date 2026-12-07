@@ -103,6 +103,7 @@ object SmartDispatcher {
         userId: Long,
         candidates: List<String>,
         need: CapabilityRouter.Need = CapabilityRouter.Need(),
+        currentKey: String = "",   // ★ v1.314 当前正在服务的模型（让大脑知道"现在是谁在干活"）
     ): String? {
         if (candidates.isEmpty()) return null
         if (!isEnabled(database, userId)) return null
@@ -153,6 +154,15 @@ object SmartDispatcher {
                     put("realRate", if ((stat?.calls ?: 0) > 0) Math.round(stat!!.ok.toDouble() / stat.calls * 100) / 100.0 else -1.0)
                     put("failStreak", stat?.failStreak ?: 0)
                     put("emaLatency", Math.round((stat?.emaLatencyMs ?: 0.0) * 10) / 10.0)
+                    // ★ v1.314 分档真实战绩：工具/图片各自的成功率，以及"假成功"信号
+                    put("toolCalls", stat?.toolCalls ?: 0)
+                    put("toolRate", if ((stat?.toolCalls ?: 0) > 0) Math.round(stat!!.toolOk.toDouble() / stat.toolCalls * 100) / 100.0 else -1.0)
+                    put("visionCalls", stat?.visionCalls ?: 0)
+                    put("visionRate", if ((stat?.visionCalls ?: 0) > 0) Math.round(stat!!.visionOk.toDouble() / stat.visionCalls * 100) / 100.0 else -1.0)
+                    put("emptyReply", stat?.emptyReply ?: 0)
+                    put("truncated", stat?.truncated ?: 0)
+                    put("toolMiss", stat?.toolMiss ?: 0)
+                    put("current", key == currentKey)
                 })
             }
         }
@@ -162,8 +172,10 @@ object SmartDispatcher {
             "1) 若请求需要“工具调用/function calling”，只能选 tool=2 或 tool=1 的候选；tool=0 的一律不能选。\n" +
             "2) 若请求需要“图片/语音/视频”，对应 vision/audio/video 必须 ≥1，否则不能选。\n" +
             "3) 若请求估算上下文超过候选的 ctx，不能选。\n" +
-            "排序偏好：在满足硬规则后，realRate（真实调用成功率）高 > healthy=true 且不 cooling > failStreak 小 > ttft 低/TPS 高 > channels 多。\n" +
-            "realRate=-1 表示还没有真实调用数据，按中性看待，不要因为“没数据”就优先它。\n" +
+            "4) 稳定性优先，禁止为速度换人：若候选里标了 current=true 的模型健康、满足能力、failStreak=0，且它的 realRate≥0.7（有 toolRate 时还要求 toolRate≥0.7），就继续用它；只有它不满足能力、连续失败、或另一个模型 realRate 比它高 20 个百分点以上，才允许换。ttft 快几百毫秒绝不是换人的理由。\n" +
+            "5) 分档战绩压过声明：toolCalls≥3 且 toolRate<0.5 的模型，工具请求一律不选（这是真被调用时掉链子的证据）；toolMiss 多的模型同理。\n" +
+            "6) 参考历史不要重复踩坑：emptyReply/truncated 明显多的模型，只作为最后备选。\n" +
+            "排序偏好：先满足硬规则，再看 realRate/toolRate 的真实战绩，再看 failStreak，最后才看 ttft/TPS。realRate=-1 表示还没被真实调用过，按中性看待，不要因为“没数据”就优先它。\n" +
             "只能从给定候选中选择。key 必须**原样照抄**候选数组里的 \"key\" 字段（形如 \"7::gpt-4o\"），不要只写模型名、不要加引号外的内容。\n" +
             "严格只输出 JSON：{\"key\":\"providerId::modelId\",\"why\":\"不超过12字的中文理由\"}，不要输出任何解释。"
         val userPrompt = "本次请求需求：$needStr\n候选实时数据（JSON数组）：\n$metrics"

@@ -42,11 +42,39 @@ object ModelUsageStats {
         @Volatile var lastFailAt: Long = 0
         @Volatile var lastCode: Int = 0
 
+        // ★ v1.314 按需求分档的真实调用：工具/图片/语音/视频各自单独计数。
+        //   为什么必须分档：一个模型“纯文本很稳”不代表“带 tools 也稳”，
+        //   綦桐遇到的“快但干不了活”就是总成功率把工具失败摊平了，看不出来。
+        @Volatile var toolCalls: Int = 0
+        @Volatile var toolOk: Int = 0
+        @Volatile var visionCalls: Int = 0
+        @Volatile var visionOk: Int = 0
+        @Volatile var audioCalls: Int = 0
+        @Volatile var audioOk: Int = 0
+        @Volatile var emptyReply: Int = 0      // 200 但内容为空（上游假成功）
+        @Volatile var truncated: Int = 0       // finish_reason=length 被截断
+        @Volatile var toolMiss: Int = 0        // 带工具却一次都没发起 tool_calls
+
         fun successRate(): Double = if (calls <= 0) -1.0 else ok.toDouble() / calls
+
+        /** 某档位的真实成功率；样本不足返回 -1（由调用方按总成功率兜底） */
+        fun rateOf(tag: String, minSamples: Int = 3): Double {
+            val (c, o) = when (tag) {
+                "tool" -> toolCalls to toolOk
+                "vision" -> visionCalls to visionOk
+                "audio" -> audioCalls to audioOk
+                else -> 0 to 0
+            }
+            return if (c >= minSamples) (o + 1.0) / (c + 2.0) else -1.0
+        }
         fun copyOf(): Stat = Stat().also {
             it.calls = calls; it.ok = ok; it.fail = fail; it.failStreak = failStreak
             it.emaLatencyMs = emaLatencyMs; it.lastOkAt = lastOkAt; it.lastFailAt = lastFailAt
             it.lastCode = lastCode
+            it.toolCalls = toolCalls; it.toolOk = toolOk
+            it.visionCalls = visionCalls; it.visionOk = visionOk
+            it.audioCalls = audioCalls; it.audioOk = audioOk
+            it.emptyReply = emptyReply; it.truncated = truncated; it.toolMiss = toolMiss
         }
     }
 
@@ -103,6 +131,15 @@ object ModelUsageStats {
                 st.lastOkAt = arr[5].jsonPrimitive.content.toLongOrNull() ?: 0L
                 st.lastFailAt = arr[6].jsonPrimitive.content.toLongOrNull() ?: 0L
                 st.lastCode = if (arr.size > 7) arr[7].jsonPrimitive.content.toIntOrNull() ?: 0 else 0
+                if (arr.size > 13) {
+                    st.toolCalls = arr[8].jsonPrimitive.content.toIntOrNull() ?: 0
+                    st.toolOk = arr[9].jsonPrimitive.content.toIntOrNull() ?: 0
+                    st.visionCalls = arr[10].jsonPrimitive.content.toIntOrNull() ?: 0
+                    st.visionOk = arr[11].jsonPrimitive.content.toIntOrNull() ?: 0
+                    st.emptyReply = arr[12].jsonPrimitive.content.toIntOrNull() ?: 0
+                    st.truncated = arr[13].jsonPrimitive.content.toIntOrNull() ?: 0
+                    st.audioCalls = 0; st.audioOk = 0; st.toolMiss = 0
+                }
                 if (st.calls > 0) map[key] = st
             }
             println("[UsageStats] 已加载 ${map.size} 个模型的真实调用统计")
@@ -139,6 +176,39 @@ object ModelUsageStats {
         }
     }
 
+    /**
+     * ★ v1.314 记录「这一类需求」下的真实结果（工具/图片/语音/视频）。
+     * 与 record 分开调用：record 记总账，这里记分档账，两者都失败也不影响主链路。
+     */
+    fun recordNeed(providerId: Long, modelId: String, tag: String, success: Boolean) {
+        runCatching {
+            if (tag.isBlank() || tag == "text") return@runCatching
+            val st = map.computeIfAbsent(GatewayScheduler.routeKey(providerId, modelId)) { Stat() }
+            synchronized(st) {
+                when (tag) {
+                    "tool" -> { st.toolCalls += 1; if (success) st.toolOk += 1 }
+                    "vision" -> { st.visionCalls += 1; if (success) st.visionOk += 1 }
+                    "audio" -> { st.audioCalls += 1; if (success) st.audioOk += 1 }
+                }
+            }
+            dirty = true
+        }
+    }
+
+    /** ★ v1.314 记录响应质量信号：空回复 / 被截断 / 带工具却没发起调用 */
+    fun recordQuality(providerId: Long, modelId: String, empty: Boolean, truncated: Boolean, toolMiss: Boolean) {
+        if (!empty && !truncated && !toolMiss) return
+        runCatching {
+            val st = map.computeIfAbsent(GatewayScheduler.routeKey(providerId, modelId)) { Stat() }
+            synchronized(st) {
+                if (empty) st.emptyReply += 1
+                if (truncated) st.truncated += 1
+                if (toolMiss) st.toolMiss += 1
+            }
+            dirty = true
+        }
+    }
+
     fun statOf(key: String): Stat? = map[key]
 
     fun statOf(providerId: Long, modelId: String): Stat? =
@@ -156,6 +226,13 @@ object ModelUsageStats {
             "lastOkAt" to s.lastOkAt,
             "lastFailAt" to s.lastFailAt,
             "lastCode" to s.lastCode,
+            "toolCalls" to s.toolCalls,
+            "toolRate" to if (s.toolCalls > 0) Math.round(s.toolOk.toDouble() / s.toolCalls * 1000) / 1000.0 else -1.0,
+            "visionCalls" to s.visionCalls,
+            "visionRate" to if (s.visionCalls > 0) Math.round(s.visionOk.toDouble() / s.visionCalls * 1000) / 1000.0 else -1.0,
+            "emptyReply" to s.emptyReply,
+            "truncated" to s.truncated,
+            "toolMiss" to s.toolMiss,
         )
     }
 
@@ -177,6 +254,9 @@ object ModelUsageStats {
                     .append(s.calls).append(',').append(s.ok).append(',').append(s.fail).append(',')
                     .append(s.failStreak).append(',').append(Math.round(s.emaLatencyMs * 10) / 10.0).append(',')
                     .append(s.lastOkAt).append(',').append(s.lastFailAt).append(',').append(s.lastCode)
+                    .append(',').append(s.toolCalls).append(',').append(s.toolOk)
+                    .append(',').append(s.visionCalls).append(',').append(s.visionOk)
+                    .append(',').append(s.emptyReply).append(',').append(s.truncated)
                     .append(']')
             }
             sb.append('}')

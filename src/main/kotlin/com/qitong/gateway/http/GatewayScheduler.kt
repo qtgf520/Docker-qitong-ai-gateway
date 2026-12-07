@@ -24,6 +24,13 @@ import java.util.concurrent.TimeUnit
  */
 object GatewayScheduler {
 
+    // ★ v1.314 通道实测位的持久化底座：healthCache 是内存，重启就没了；
+    //   speed_history 只有全量测速才写，管家每次补的工具位不落盘 → 重启后「工具已实测」又消失。
+    //   这里把 key->mask 单独存一份配置，启动时先读它再读 speed_history，双保险。
+    @Volatile private var dbRef: com.qitong.gateway.db.Database? = null
+    @Volatile private var lastMaskFlush = 0L
+
+
     private const val HEALTH_CHECK_TIMEOUT = 15_000L
     private const val READ_TIMEOUT = 60_000L
     private const val MODEL_TIMEOUT = 30_000L
@@ -97,13 +104,26 @@ object GatewayScheduler {
 
     /** v1.275 启动用 speed_history 预热 healthCache：重启后立即可看历史通道图标，无需等 30s 真测速 */
     fun warmupFromHistory(database: com.qitong.gateway.db.Database) {
+        dbRef = database
         runCatching {
+            // ① 先读独立掩码配置（管家补测出来的工具/图片位都在这，重启不丢）
+            val savedMasks: Map<String, Int> = runCatching {
+                val raw = database.getConfig("cap_channel_mask_v1", "")
+                if (raw.isBlank()) emptyMap() else {
+                    val obj = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; isLenient = true }
+                        .parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
+                    obj?.entries?.associate { (k, v) ->
+                        k to ((v as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0)
+                    } ?: emptyMap()
+                }
+            }.getOrDefault(emptyMap())
+            // ② 再读测速历史，与配置掩码按位取并集
             val rows = database.getLatestSpeedHistoryPerModel()
             var n = 0
             synchronized(healthCache) {
                 rows.forEach { h ->
                     if (healthCache.containsKey(h.modelKey)) return@forEach
-                    val cnt = java.lang.Integer.bitCount(h.channelMask)
+                    val mask = h.channelMask or (savedMasks[h.modelKey] ?: 0)
                     healthCache[h.modelKey] = ModelHealth(
                         modelId = h.modelKey.substringAfter("::", h.modelKey),
                         providerId = h.providerId,
@@ -113,13 +133,25 @@ object GatewayScheduler {
                         totalMs = h.totalMs.toLong(),
                         lastCheckTime = h.measuredAt,
                         isHealthy = h.success,
-                        channelCount = cnt,
-                        channelMask = h.channelMask
+                        channelCount = Integer.bitCount(mask),
+                        channelMask = mask
                     )
                     n++
                 }
+                // 配置里有、历史里没有的模型：只补掩码，不臆造测速数据
+                savedMasks.forEach { (k, mask) ->
+                    if (mask != 0 && !healthCache.containsKey(k)) {
+                        healthCache[k] = ModelHealth(
+                            modelId = k.substringAfter("::", k),
+                            providerId = k.substringBefore("::", "0").toLongOrNull() ?: 0L,
+                            latencyMs = Long.MAX_VALUE,
+                            channelMask = mask,
+                            channelCount = Integer.bitCount(mask)
+                        )
+                    }
+                }
             }
-            if (n > 0) println("[Gateway] history warmup healthCache: " + n)
+            if (n > 0) println("[Gateway] history warmup healthCache: $n；独立掩码 ${savedMasks.size} 个")
         }.onFailure { println("warmup failed: " + it.message) }
     }
 
@@ -722,6 +754,58 @@ object GatewayScheduler {
                 channelCount = Integer.bitCount(mask)
             )
         }
+        persistMarks()
+    }
+
+    /**
+     * ★ v1.314 语义失败降级：真实请求已经证明「这个模型在带工具时压根不发起调用」，
+     * 连续 2 次就把 TOOL 实测位撤掉，让路由不再把它当"能干活"的模型；
+     * 之后由巡检探针复测，通过会重新置位（mergeChannelBit）。
+     */
+    private val semanticFailStreak = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    fun degradeChannel(providerId: Long, modelId: String, bit: Int, reason: String) {
+        runCatching {
+            val key = routeKey(providerId, modelId)
+            val ck = key + "#" + bit
+            val n = semanticFailStreak.merge(ck, 1, Int::plus) ?: 1
+            if (n < 2) {
+                println("[CapRouter] 语义失败计数 $key bit=$bit ($n/2) $reason")
+                return
+            }
+            semanticFailStreak[ck] = 0
+            synchronized(healthCache) {
+                val cur = healthCache[key] ?: return
+                if ((cur.channelMask and bit) == 0) return
+                val mask = cur.channelMask and bit.inv()
+                healthCache[key] = cur.copy(channelMask = mask, channelCount = Integer.bitCount(mask))
+            }
+            println("[CapRouter] 连续 2 次语义失败 → 撤销通道位 $key bit=$bit（$reason），等探针复测恢复")
+            persistMarks(true)
+        }
+    }
+
+    /** ★ v1.314 把当前全量实测掩码落配置（15 秒节流），重启后据此恢复 */
+    fun persistMarks(force: Boolean = false) {
+        val db = dbRef ?: return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastMaskFlush < 15_000L) return
+        lastMaskFlush = now
+        runCatching {
+            val sb = StringBuilder("{")
+            var i = 0
+            synchronized(healthCache) {
+                healthCache.forEach { (k, v) ->
+                    if (v.channelMask != 0) {
+                        if (i > 0) sb.append(',')
+                        sb.append('"').append(k.replace("\\", "\\\\").replace("\"", "\\\"")).append("\":").append(v.channelMask)
+                        i++
+                    }
+                }
+            }
+            sb.append('}')
+            db.setConfig("cap_channel_mask_v1", sb.toString())
+        }.onFailure { println("[CapRouter] 掩码落盘失败: ${it.message}") }
     }
 
     /** 构建测速排行榜 key 列表（仅健康模型，按延迟升序） */

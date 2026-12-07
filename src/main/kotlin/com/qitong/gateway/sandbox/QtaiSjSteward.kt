@@ -56,6 +56,8 @@ object QtaiSjSteward {
     const val K_MAX_INSTANCES = "qtai_sj_steward_max_instances"      // ★ v1.311 协程上限，默认 200
     const val K_MANUAL_GRACE = "qtai_sj_steward_manual_grace_sec"    // ★ v1.311 手动静默期秒，默认 180
     const val K_TOOL_PROBE_HOURS = "qtai_sj_steward_tool_probe_hours" // ★ v1.313.8 工具通道实测间隔小时，默认 6（0=关）
+    const val K_MASK_PROBE_MAX = "qtai_sj_steward_mask_probe_max"     // ★ v1.314 单轮通道补测上限，默认 10（防巡检拖太久）
+    const val K_VISION_PROBE_HOURS = "qtai_sj_steward_vision_probe_hours" // ★ v1.314 图片通道复测间隔小时，默认 24
     /** ★ v1.313.9 被管家移出池、等待复检加回的 key 清单（逗号分隔，按作用域存），上限 8 个 */
     const val K_PENDING_READD = "qtai_sj_steward_pending_readd"
 
@@ -84,6 +86,8 @@ object QtaiSjSteward {
     private val failStreak = ConcurrentHashMap<String, Int>()
     /** ★ v1.313.8 工具通道探针最近一次时间：routeKey -> 时间戳（内存态，重启清零=重启后补测一轮，合理） */
     private val toolProbeAt = ConcurrentHashMap<String, Long>()
+    /** ★ v1.314 图片通道探针时间：routeKey -> 时间戳 */
+    private val visionProbeAt = ConcurrentHashMap<String, Long>()
     /** ★ v1.313.9 待加回模型最近一次复检时间：作用域|routeKey -> 时间戳（内存态，重启清零=重启后立刻补测一轮） */
     private val readdRetryAt = ConcurrentHashMap<String, Long>()
     /** 上一轮是否正在跑（防重入：测速可能比间隔还久）。★ v1.311 按作用域隔离，避免多用户互相跳过 */
@@ -222,6 +226,16 @@ object QtaiSjSteward {
     fun toolProbeHours(db: Database): Int =
         (runCatching { db.getConfig(K_TOOL_PROBE_HOURS, "6").toIntOrNull() }.getOrNull() ?: 6)
             .coerceIn(0, 168)
+
+    /** ★ v1.314 单轮通道补测上限（工具+图片合计），默认 10 个模型 */
+    fun maskProbeMax(db: Database): Int =
+        (runCatching { db.getConfig(K_MASK_PROBE_MAX, "10").toIntOrNull() }.getOrNull() ?: 10)
+            .coerceIn(1, 30)
+
+    /** ★ v1.314 图片通道复测间隔（小时，0=关），默认 24 */
+    fun visionProbeHours(db: Database): Int =
+        (runCatching { db.getConfig(K_VISION_PROBE_HOURS, "24").toIntOrNull() }.getOrNull() ?: 24)
+            .coerceIn(0, 336)
 
     // ===================== 生命周期 =====================
     /**
@@ -407,33 +421,52 @@ object QtaiSjSteward {
             // 声明是会骗人的（上游改了能力/模型换了实现都不会同步）。这里按周期补一次工具探针，
             // 让池内每个模型都有**实测过**的工具能力。探针很小（max_tokens=32），成本可忽略。
             val toolProbed = mutableListOf<String>()
+            val visionProbed = mutableListOf<String>()
             runCatching {
                 val hours = toolProbeHours(db)
-                if (hours > 0) {
+                val vHours = visionProbeHours(db)
+                val budget = maskProbeMax(db)
+                var used = 0
+                if ((hours > 0 || vHours > 0) && targetModels.isNotEmpty()) {
                     val now = System.currentTimeMillis()
                     for (m in targetModels) {
+                        if (used >= budget) break
                         val key = routeKey(m.providerId, m.modelId)
                         val h = GatewayScheduler.healthOf(m.providerId, m.modelId)
-                        // 已有实测位就跳过
-                        if (h != null && h.hasChannel(GatewayScheduler.ChBit.TOOL)) continue
-                        val last = toolProbeAt[key] ?: 0L
-                        if (now - last < hours * 3600_000L) continue
                         val provider = runCatching { db.getProviderById(m.providerId) }.getOrNull() ?: continue
                         if (!provider.isEnabled) continue
-                        toolProbeAt[key] = now
-                        val ok = runCatching { GatewayScheduler.probeModality(m, provider, "tool") }.getOrDefault(false)
-                        if (ok) {
-                            GatewayScheduler.mergeChannelBit(m.providerId, m.modelId, GatewayScheduler.ChBit.TOOL)
-                            toolProbed.add(m.modelId)
-                            // 回写声明字段：让排行榜/编辑器也看到"实测支持工具"
-                            if (!m.supportsTool) {
-                                runCatching { db.updateModel(m.copy(supportsTool = true)) }
+
+                        // ① 工具通道：不看声明，缺位就补测。声明可能骗人，探针不会 ——
+                        //    「把通道标记做到极致」的前提就是每个池内模型都被真正试过一次。
+                        val needTool = h == null || !h.hasChannel(GatewayScheduler.ChBit.TOOL)
+                        if (hours > 0 && needTool && now - (toolProbeAt[key] ?: 0L) >= hours * 3600_000L) {
+                            toolProbeAt[key] = now
+                            used++
+                            val ok = runCatching { GatewayScheduler.probeModality(m, provider, "tool") }.getOrDefault(false)
+                            if (ok) {
+                                GatewayScheduler.mergeChannelBit(m.providerId, m.modelId, GatewayScheduler.ChBit.TOOL)
+                                toolProbed.add(m.modelId)
+                                if (!m.supportsTool) runCatching { db.updateModel(m.copy(supportsTool = true)) }
                             }
+                            delay(PER_MODEL_GAP_MS)
                         }
-                        delay(PER_MODEL_GAP_MS)
+                        if (used >= budget) break
+
+                        // ② 图片通道：声明支持但没实测位 → 补一次真图片探针（一张 1x1 PNG，成本极低）
+                        val needVision = m.supportsVision && (h == null || !h.hasChannel(GatewayScheduler.ChBit.VISION))
+                        if (vHours > 0 && needVision && now - (visionProbeAt[key] ?: 0L) >= vHours * 3600_000L) {
+                            visionProbeAt[key] = now
+                            used++
+                            val ok = runCatching { GatewayScheduler.probeModality(m, provider, "vision") }.getOrDefault(false)
+                            if (ok) {
+                                GatewayScheduler.mergeChannelBit(m.providerId, m.modelId, GatewayScheduler.ChBit.VISION)
+                                visionProbed.add(m.modelId)
+                            }
+                            delay(PER_MODEL_GAP_MS)
+                        }
                     }
                 }
-            }.onFailure { println("[QtaiSteward] 工具通道探针异常: ${it.message}") }
+            }.onFailure { println("[QtaiSteward] 通道探针异常: ${it.message}") }
 
             // ========== 动作 A3：★ v1.313.9 待复检（被移出池的模型，每 30 分钟补测一次） ==========
             // 为什么必须单独有这一步：v1.303 的 auto_readd 逻辑写的是「不在池内、但这次测速健康 → 加回」，
@@ -598,6 +631,7 @@ object QtaiSjSteward {
             if (sorted.isNotEmpty()) parts.add("已按测速调序")
             if (purgedStale.isNotEmpty()) parts.add("清理失效 key ${purgedStale.size} 个")
             if (toolProbed.isNotEmpty()) parts.add("工具通道实测通过: ${toolProbed.joinToString("、")}")
+            if (visionProbed.isNotEmpty()) parts.add("图片通道实测通过: ${visionProbed.joinToString("、")}")
             if (sortSkipped.isNotBlank()) parts.add("调序跳过: $sortSkipped")
             val summary = parts.joinToString("；") + "（${elapsed}s）"
             lastSummary = summary
@@ -626,6 +660,7 @@ object QtaiSjSteward {
             report["sorted"] = sorted
             report["sortSkipped"] = sortSkipped
             report["toolProbed"] = toolProbed
+            report["visionProbed"] = visionProbed
             report["unresolved"] = unresolved
             report["changed"] = changed
             report["elapsedSec"] = elapsed.toIntOrNull() ?: 0

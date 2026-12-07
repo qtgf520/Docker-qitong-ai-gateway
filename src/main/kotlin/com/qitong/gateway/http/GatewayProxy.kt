@@ -714,7 +714,7 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
                 val decided: String? = runCatching {
                     kotlinx.coroutines.withTimeoutOrNull(14_000) {
                         // ★ v1.313.8 把「能力需求 + 真实调用成功率」一起交给大脑，并做输出校验
-                        SmartDispatcher.decide(database, ownerId, candidates, need)
+                        SmartDispatcher.decide(database, ownerId, candidates, need, lastServedKey)
                     }
                 }.getOrNull()
                 if (!decided.isNullOrBlank()) {
@@ -734,7 +734,7 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         }
 
         // 构建尝试列表（用户级池优先；映射命中则用映射目标列表；分组命中则只在该组内选）
-        val attemptModels = if (mappingTargets != null) {
+        var attemptModels = if (mappingTargets != null) {
             // 映射 targets 转 AiModel 列表（按序，缺失跳过）
             mappingTargets!!.mapNotNull { rk ->
                 val parts = rk.split("::")
@@ -762,6 +762,14 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             }
             respondJson(call, openAIError(404, "No available model", "not_found"), 404)
             return
+        }
+
+        // ★ v1.314 切换护栏（Sticky）：当前正在用的模型只要还健康、能满足本次能力、近期没失败，
+        //   就不允许仅仅因为「另一个模型快几十毫秒」被换掉 —— 上来就切=每次都重新踩坑。
+        //   只有挑战者综合分领先超过阈值（默认 12 分）才允许切。日志会打印保持/切换的真实分数。
+        runCatching {
+            val guarded = applyStickyGuard(attemptModels, need, database)
+            if (guarded !== attemptModels) attemptModels = guarded
         }
 
         // ★ v92 响应缓存：非流式 chat/completions + 缓存开关开 → 同 model+messages 5 分钟内命中直接返回（省 token 省延迟）
@@ -842,7 +850,7 @@ val targetModel = usedList[idx]
                 // ★ v1.262 非流式收紧到 25s：模型挂起时快速切换，避免用户等 100+ 秒看到空白/超时
                 val attemptTimeoutMs = if (stream) 320_000L else 25_000L
                 val success = kotlinx.coroutines.withTimeoutOrNull(attemptTimeoutMs) {
-                    forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel)
+                    forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need)
                 } ?: run {
                     lastError = "上游响应超时（${targetModel.modelId}）"
                     lastStatusCode = 504
@@ -1005,6 +1013,99 @@ val targetModel = usedList[idx]
         }.getOrElse { bodyStr }
     }
 
+    // ===================== ★ v1.314 调度增强 =====================
+
+    /** 返回体体检结论 */
+    private data class RespVerdict(
+        val hardFail: Boolean = false,
+        val empty: Boolean = false,
+        val truncated: Boolean = false,
+        val toolMiss: Boolean = false,
+    )
+
+    /**
+     * ★ v1.314 返回体自判：HTTP 200 不等于这次请求成功了。
+     *   1) 空回复（没有正文、没有 tool_calls、finish_reason 也不是 tool_calls）→ 硬失败，换模型重试
+     *   2) 请求带 tools，且 tool_choice 明确要求调用，却没有 tool_calls → 硬失败，撤销该模型工具位
+     *   3) 请求带 tools 但 tool_choice=auto，模型选择直接回答 → 只记「工具没发起」的软信号，不打断用户
+     *   4) finish_reason=length → 记截断信号（这次仍可用，但调度会知道它容易讲不完）
+     */
+    private fun inspectResponse(respBody: String, need: CapabilityRouter.Need, reqBody: JsonObject): RespVerdict {
+        return runCatching {
+            val root = json.parseToJsonElement(respBody).jsonObject
+            val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return RespVerdict()
+            val msg = choice["message"]?.jsonObject
+            val content = msg?.get("content")?.let { if (it is JsonPrimitive) it.contentOrNull ?: "" else "" } ?: ""
+            val toolCalls = runCatching { msg?.get("tool_calls")?.jsonArray }.getOrNull()
+            val hasTools = toolCalls != null && toolCalls.isNotEmpty()
+            val finish = choice["finish_reason"]?.jsonPrimitive?.contentOrNull ?: ""
+            val strictTool = need.tool && runCatching {
+                val s = reqBody["tool_choice"]?.toString() ?: ""
+                s.contains("required") || (s.contains("\"type\":\"function\"") && !s.contains("auto"))
+            }.getOrDefault(false)
+            val truncated = finish == "length"
+            // 纯文本请求只记截断信号，不做“空回复”硬判（有些推理模型把内容放 reasoning 字段）
+            if (!need.needsCapability) return RespVerdict(truncated = truncated)
+            val empty = content.isBlank() && !hasTools && finish != "tool_calls"
+            val toolMiss = need.tool && !hasTools
+            RespVerdict(
+                hardFail = empty || (strictTool && toolMiss),
+                empty = empty,
+                truncated = truncated,
+                toolMiss = toolMiss,
+            )
+        }.getOrDefault(RespVerdict())
+    }
+
+    /**
+     * ★ v1.314 切换护栏：不因为「另一个模型快一点」就换掉正在干活的那个。
+     *
+     * 规则（按顺序）：
+     *   1) 只对 qtai-sj 这类多候选场景生效（单候选直接返回）
+     *   2) 当前模型必须在候选里、健康、不冷却、满足本次能力、没有连续失败
+     *   3) 挑战者综合分必须领先 ≥ qtai_sj_switch_margin（默认 12 分，可配）才允许换
+     *      —— 当前模型在该档需求下真实成功率高（≥80%）时，阈值再加 50%，越稳越不折腾
+     *   4) 挑战者自己连续失败过 → 不换
+     * 关掉护栏：qtai_sj_sticky_enabled=0；分数线：qtai_sj_switch_margin
+     */
+    private fun applyStickyGuard(list: List<AiModel>, need: CapabilityRouter.Need, database: Database): List<AiModel> {
+        if (list.size < 2) return list
+        if (database.getConfig("qtai_sj_sticky_enabled", "1").trim().let { it == "0" || it == "false" }) return list
+        val curKey = lastServedKey
+        if (curKey.isBlank()) return list
+        val cur = list.firstOrNull { GatewayScheduler.routeKey(it.providerId, it.modelId) == curKey } ?: return list
+        val curH = GatewayScheduler.healthOf(cur.providerId, cur.modelId)
+        if (curH != null && !curH.isHealthy) return list
+        if (GatewayScheduler.isCoolingDown(cur.modelId, cur.providerId)) return list
+        if (!CapabilityRouter.satisfies(cur, need)) return list
+        val curStat = ModelUsageStats.statOf(cur.providerId, cur.modelId)
+        if (curStat != null && curStat.failStreak > 0) return list
+
+        val challenger = list.firstOrNull { GatewayScheduler.routeKey(it.providerId, it.modelId) != curKey } ?: return list
+        val chStat = ModelUsageStats.statOf(challenger.providerId, challenger.modelId)
+        if (chStat != null && chStat.failStreak > 0) {
+            println("[Sticky] 挑战者 ${challenger.modelId} 有连续失败，保持 $curKey")
+            return listOf(cur) + list.filter { it !== cur }
+        }
+        val margin = runCatching { database.getConfig("qtai_sj_switch_margin", "12").trim().toDouble() }
+            .getOrDefault(12.0).coerceIn(0.0, 40.0)
+        val tag = when {
+            need.tool -> "tool"; need.vision -> "vision"; need.audio -> "audio"; else -> ""
+        }
+        val curNeedRate = if (tag.isNotBlank() && curStat != null) curStat.rateOf(tag) else -1.0
+        val effMargin = if (curNeedRate >= 0.8) margin * 1.5 else margin
+
+        val curScore = CapabilityRouter.score(cur, curH, curStat, need)
+        val chScore = CapabilityRouter.score(challenger, GatewayScheduler.healthOf(challenger.providerId, challenger.modelId), chStat, need)
+        return if (chScore - curScore < effMargin) {
+            println("[Sticky] 保持 ${cur.modelId}（${Math.round(curScore * 10) / 10.0}）而非 ${challenger.modelId}（${Math.round(chScore * 10) / 10.0}）：领先不足 ${Math.round(effMargin * 10) / 10.0} 分 · 需求=${need.describe()}")
+            listOf(cur) + list.filter { it !== cur }
+        } else {
+            println("[Sticky] 允许切换 → ${challenger.modelId}（${Math.round(chScore * 10) / 10.0} vs ${Math.round(curScore * 10) / 10.0}，阈值 ${Math.round(effMargin * 10) / 10.0}）")
+            list
+        }
+    }
+
     /** 转发单个上游（含流式/非流式处理），返回是否成功 */
     private suspend fun forwardToUpstream(
         call: ApplicationCall,
@@ -1016,7 +1117,8 @@ val targetModel = usedList[idx]
         stream: Boolean,
         path: String,
         ownerUser: User? = null,
-        apiKeyLabel: String = ""  // ★ v1.115 并发安全：调用方传入（原全局 volatile 会被并发请求覆盖）
+        apiKeyLabel: String = "",  // ★ v1.115 并发安全：调用方传入（原全局 volatile 会被并发请求覆盖）
+        need: CapabilityRouter.Need = CapabilityRouter.Need()  // ★ v1.314 本次需求（用于响应质检与分档统计）
     ): Boolean {
         val startMs = System.currentTimeMillis()
         val upstreamUrl = provider.resolvedBaseUrl.trimEnd('/')
@@ -1104,6 +1206,7 @@ val targetModel = usedList[idx]
                 call.response.headers.append("Content-Type", "text/event-stream; charset=utf-8")
                 call.response.headers.append("Cache-Control", "no-cache")
                 call.response.headers.append("Connection", "keep-alive")
+                var sawToolDelta = false
                 try {
                     call.respondBytesWriter(ContentType.Text.EventStream, HttpStatusCode.OK) {
                         val source = bufferedSrc
@@ -1121,6 +1224,7 @@ val targetModel = usedList[idx]
                                     downloadBytes += n
                                     // 提取 SSE 数据行中的 usage（OpenAI 流式结尾会带 usage）
                                     val chunk = String(buf, 0, n, Charsets.UTF_8)
+                                    if (!sawToolDelta && (chunk.contains("\"tool_calls\"") || chunk.contains("\"function\""))) sawToolDelta = true
                                     sb.append(chunk)
                                     val s = sb.toString()
                                     val uIdx = s.lastIndexOf("\"usage\"")
@@ -1154,6 +1258,15 @@ val targetModel = usedList[idx]
                 } catch (e: Exception) {
                     // 客户端断开不影响上游标记成功（已完成内容已推流）
                 }
+                // ★ v1.314 流式无法回滚重试，但必须把"带工具有没有真发起调用"记进分档统计，
+                //   下一轮调度才会知道这个模型在工具场景下到底靠不靠谱。
+                if (need.tool) {
+                    ModelUsageStats.recordNeed(targetModel.providerId, targetModel.modelId, "tool", sawToolDelta)
+                    if (!sawToolDelta) {
+                        ModelUsageStats.recordQuality(targetModel.providerId, targetModel.modelId, false, false, true)
+                        GatewayScheduler.degradeChannel(targetModel.providerId, targetModel.modelId, GatewayScheduler.ChBit.TOOL, "流式带工具但没发起调用")
+                    }
+                }
                 // 用量估算：取 ContentLength，避免 error
                 if (downloadBytes == 0L) {
                     downloadBytes = (response.body?.contentLength() ?: 0L).takeIf { it > 0 } ?: 0L
@@ -1163,6 +1276,24 @@ val targetModel = usedList[idx]
                 val respBody = response.body?.string() ?: "{}"
                 downloadBytes = respBody.length.toLong()
                 recordTraffic(download = downloadBytes)
+                // ★ v1.314 返回体自判：光看 2xx 不算成功。空回复、带工具却一次没发起 tool_calls、
+                //   finish_reason=length 被截断，都要在这里判出来 —— 「上游 200 但啥也没干」才是最坑的。
+                val verdict = inspectResponse(respBody, need, body)
+                ModelUsageStats.recordQuality(targetModel.providerId, targetModel.modelId,
+                    verdict.empty, verdict.truncated, verdict.toolMiss)
+                if (need.tool) ModelUsageStats.recordNeed(targetModel.providerId, targetModel.modelId, "tool", !verdict.toolMiss)
+                if (need.vision) ModelUsageStats.recordNeed(targetModel.providerId, targetModel.modelId, "vision", true)
+                if (need.audio) ModelUsageStats.recordNeed(targetModel.providerId, targetModel.modelId, "audio", true)
+                if (verdict.hardFail) {
+                    // 语义失败也走故障转移：不把这次"假成功"发给用户
+                    if (verdict.toolMiss) GatewayScheduler.degradeChannel(targetModel.providerId, targetModel.modelId, GatewayScheduler.ChBit.TOOL, "带工具但没发起调用")
+                    GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
+                    GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                    println("[Gateway] 返回体检未通过 ${targetModel.providerId}::${targetModel.modelId} empty=${verdict.empty} toolMiss=${verdict.toolMiss} truncated=${verdict.truncated} → 换下一个")
+                    lastUpstreamCode = 0
+                    response.close()
+                    return false
+                }
                 respondJson(call, respBody, respCode, ContentType.parse(respContentType))
                 // ★ v92 写响应缓存（非流式 chat 成功响应缓存 5 分钟，命中省 token）
                 if (!stream && (path.endsWith("chat/completions") || path.endsWith("completions")) && cacheEnabled() && respBody.length in 50..100_000) {
