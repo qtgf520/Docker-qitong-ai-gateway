@@ -293,3 +293,29 @@
 - **根因**：`speed_history.channel_mask` 只有全量测速才写，管家侧 `mergeChannelBit` 只改内存 Map，没有落盘路径。
 - **修法（v1.314.0）**：新增 `cap_channel_mask_v1` 配置存 key→mask，merge/degrade 后节流落盘；启动 warmup 先读配置再和 speed_history 按位并集。
 - **必查**：凡是“实测结论”只存在内存缓存里，就一定会被重启抹掉；必须有独立持久化 + 启动恢复。
+
+## A28 · gitea 的 ssh 认证被 `/root/.ssh/config` 的 Host 别名规则劫持（Permission denied (publickey) 的真凶）
+
+- **症状**：`git push gitea-docker` 恒 `Permission denied (publickey)`，逐个试 `qitong_app1_deploy` / `id_ed25519` / `hk_server_key` 全被拒；但同一把 deploy key 对别的仓库一直是好的。
+- **根因**：`/root/.ssh/config` 里 `Host qitong.pve.qtvpn.com` 配的是 `User root / Port 30028`（PVE 宿主机管理口），而 gitea 仓库 URL 是 `ssh://gitea@qitong.pve.qtvpn.com:30222/...`。**ssh 的 Host 规则按主机名先命中，命令行只给了 host 名时 -p 与 user 还会被 URL 覆盖，但 config 里的 HostName/Port 会参与解析**，最终把请求打到 30028 并对 root 做 publickey 认证 → 必然被拒；看起来像「key 不被认可」，实际是连错了端口与账号。
+- **修法**：显式绕开 config，强制指定 key 与端口：
+  ```bash
+  GIT_SSH_COMMAND='ssh -i /root/.ssh/qitong_app1_deploy -o IdentitiesOnly=yes -o BatchMode=yes -p 30222'     git push gitea-docker master:master
+  ```
+  验证一次即可：`git ls-remote gitea-docker refs/heads/master` 能打出 sha 就通了。
+- **必查**：凡是「同一把 key 在一个仓库好用、另一个仓库恒 publickey 拒绝」，先 `ssh -v` 看实际连的 host:port/user，别急着换 key。
+
+## A29 · gitcode（atomgit）仓库被判定为「镜像仓库」后拒绝一切写操作
+
+- **症状**：`git push` 返回 `remote: <CH.00905403> This operation is not allowed because the repository is an image repository.` + `HTTP 403`；API 拉 `/repos/{ns}/{repo}` 返回的 `repository_type` 仍是 `code`，看不出异常。
+- **根因**：该仓库在 AtomGit 侧被设为「镜像/导入仓库」（daily mirror），服务端只允许从其上游同步，**任何客户端 push（含 tag）一律 403**，与 token 权限、分支保护、端口都无关。
+- **判别**：①push 报 CH.00905403；②`GET /api/v5/repos/{ns}/{repo}/branches` 能读；③同一 token 对同命名空间下**非镜像**仓库 push 正常。三条齐就是镜像仓库。
+- **修法**：在 AtomGit 网页端把该仓库的镜像设置关掉（或另建一个普通仓库做发布区），本地只改 remote 地址，不重建历史。不要在客户端反复重试——不会因为重试而放行。
+- **必查**：远程仓库的 `default_branch` 与「仓库类型」先对齐再 push；`Docker-qitong-ai-gateway` 在 gitcode 的对应仓库是 `Docker-gateway-1`（默认 master），而 `gateway-1` 是 Android APP 仓库（默认 main），别推错。
+
+## A30 · 工作区 `.git` 在 Android 卷上复制会因异常符号链接报错，快照不完整
+
+- **症状**：`cp -a .git .git.bak_xxx` 刷一屏 `cp: cannot open '.git/objects/53/.l2s.tmp_obj_xxx' for reading: Too many levels of symbolic links`，最终只复制 186M（原 261M）。
+- **根因**：Operit 的 Android 文件层对 `.git/objects` 下的临时对象做了符号链接/映射，标准 cp 解不开。
+- **修法**：回滚锚点不要依赖不完整的 `.git` 快照，改用 ①`git bundle create xxx.bundle --all`（本次实测 99MB / 441 refs，`git bundle verify` 通过）；②关键待改文件单独 `.bak`；③记录 `ROLLBACK_HEAD=<sha>`。三者齐备再动手。
+- **必查**：`.git.bak` 能不能 `git --git-dir=x rev-parse HEAD` 读出目标 sha，读不出就当备份不存在。
