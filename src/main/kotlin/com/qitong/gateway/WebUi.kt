@@ -585,22 +585,45 @@ input[type=range]{accent-color:var(--primary)}
 /* ===== 弹窗 ===== */
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:1200;padding:4vh 2vw}
 .modal.show{display:flex}
-.modal-box{width:480px;max-width:96vw;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:20px;max-height:88vh;max-height:88dvh;overflow:hidden;overscroll-behavior:contain;box-shadow:var(--shadow);display:flex;flex-direction:column}
-.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-shrink:0}
-.modal-head h3{font-size:14px;color:var(--text)}
-.modal-close{background:none;border:0;color:var(--muted);font-size:20px;cursor:pointer}
+.modal-box{width:480px;max-width:96vw;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:20px;max-height:88vh;max-height:88dvh;overflow:hidden;overscroll-behavior:contain;box-shadow:0 18px 48px rgba(15,23,42,.22),0 2px 8px rgba(15,23,42,.06);display:flex;flex-direction:column}
+/* ★ v1.313.12 弹窗标题区与内容之间加一条细线：底部按钮区也有线，上下呼应，层次才立得住 */
+.modal-head{display:flex;justify-content:space-between;align-items:center;margin:-2px 0 0;padding-bottom:12px;flex-shrink:0;border-bottom:1px solid var(--border)}
+.modal-head h3{font-size:15px;font-weight:600;color:var(--text);margin:0}
+.modal-close{background:none;border:0;color:var(--muted);font-size:20px;cursor:pointer;line-height:1;padding:4px 6px;border-radius:6px;transition:.15s}
+.modal-close:hover{background:var(--surface2);color:var(--text)}
 /* ★ v1.313.7 弹窗主体自己滚：flex:1 + min-height:0 让高度由父容器 flex 决定，不再硬算 calc(vh-90px) */
-#modalBody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
-/* ★ v1.313.7 弹窗底部按钮区：sticky 贴底，任何滚动位置都可见；含安全区避让 */
-.modal-foot{margin-top:14px;flex-shrink:0;display:flex;gap:10px;position:sticky;bottom:0;z-index:1;
-background:var(--surface);padding-top:12px;padding-bottom:12px;border-top:1px solid var(--border)}
+#modalBody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding-top:16px}
+/* ★ v1.313.12 底部按钮区重做：
+   旧版是 `#modalBody` 滚动容器里的一条 sticky 纯白实心条 + 两个左对齐按钮，浅色弹窗上像贴了张白纸。
+   现在把按钮条移出滚动容器（见 AdminJs1.openModal），成为 .modal-box 的 flex 兄弟节点：
+   背景透明即可继承面板色（浅色/深色/玻璃三主题都自然），只用一条细线分隔；
+   按钮右对齐、主次分明（取消=描边次级，保存=实心主色），移动端保存撑满整行更好点。 */
+.modal-foot{flex-shrink:0;display:flex;gap:10px;justify-content:flex-end;align-items:center;
+background:transparent;padding:14px 0 8px;border-top:1px solid var(--border)}
+.modal-foot .btn{padding:9px 22px;border-radius:8px;font-size:13px;font-weight:600;min-width:96px;box-shadow:0 2px 8px rgba(var(--primary-rgb),.22)}
+.modal-foot .btn-ghost{padding:9px 18px;border-radius:8px;font-size:13px;color:var(--muted);border:1px solid var(--border);background:transparent;min-width:76px}
+.modal-foot .btn-ghost:hover{color:var(--text);border-color:var(--muted);background:var(--surface2)}
+/* 浅色主题下弹窗里的分组卡片：--inset 与页面底色同值(#F4F5F7)，铺在白弹窗上会显得脏；
+   换成 --surface2(#EDF0F3) 并补圆角，白底上才是「浅灰分区」而不是「蒙了层灰」。 */
+[data-theme="light"] .modal-box .card{background:var(--surface2)!important;border-radius:10px}
+/* 浅色弹窗里的输入框改用白底：灰分组上放白字段，一眼能看出「哪里能填」，不会灰套灰糊成一片 */
+[data-theme="light"] .modal-box .input{background:var(--surface);border-color:#DFE4EA}
+[data-theme="light"] .modal-box .input:focus{border-color:var(--primary)}
+/* 深色主题下 --inset(#0E1117) 几乎是纯黑，铺在 #1E293B 面板上像挖了个洞；改用 --surface2 只下一档 */
+[data-theme="dark"] .modal-box .card{background:var(--surface2)!important}
+/* 深色下取消按钮的 1px 描边几乎看不见，抬一点对比度，别让次级按钮消失 */
+[data-theme="dark"] .modal-foot .btn-ghost{border-color:rgba(255,255,255,.18);color:var(--text)}
 @media (max-width:640px){
  .modal{align-items:flex-end;padding:0}
  /* vh 回退在前、dvh 在后：dvh 跟随地址栏伸缩，避免 92vh 大于真实可视区把按钮顶出屏幕 */
- .modal-box{width:100vw;max-width:100vw;max-height:92vh;max-height:92dvh;border-radius:14px 14px 0 0;padding:18px 18px 0}
+ .modal-box{width:100vw;max-width:100vw;max-height:92vh;max-height:92dvh;border-radius:16px 16px 0 0;padding:18px 18px 0;border-bottom:0;box-shadow:0 -8px 40px rgba(15,23,42,.24)}
  /* 键盘弹出（visualViewport 缩小）时用 JS 写入的 --vvh 压高度，保证保存按钮不被键盘挡住 */
  .modal-box{max-height:min(92dvh, var(--vvh, 92dvh))}
- .modal-foot{padding-bottom:calc(env(safe-area-inset-bottom,0px) + 12px);margin-left:-18px;margin-right:-18px;padding-left:18px;padding-right:18px}
+ .modal-close{font-size:22px;padding:2px 6px;margin-right:-4px}
+ /* 底部按钮条：取消定宽 88，保存吃满剩余空间，拇指区更好点；安全区避让保留 */
+ .modal-foot{gap:10px;padding-top:12px;padding-bottom:calc(env(safe-area-inset-bottom,0px) + 12px);margin-left:-18px;margin-right:-18px;padding-left:18px;padding-right:18px}
+ .modal-foot .btn-ghost{flex:0 0 88px;padding:12px 0;font-size:14px;min-width:0}
+ .modal-foot .btn{flex:1;padding:12px 0;font-size:14px;border-radius:10px;min-width:0}
 }
 /* ===== 聊天（★v1.120 DeepSeek式全屏贴合：无卡片留白，左会话抽屉+右消息全宽，输入固定底部） ===== */
 .chat-layout{position:relative;display:flex;gap:0;width:100%;height:100%;min-height:420px;background:var(--surface);overflow:hidden}
@@ -807,6 +830,12 @@ background:var(--surface);
 -webkit-backdrop-filter:none;
 backdrop-filter:none;
 box-shadow:6px 0 28px rgba(0,0,0,.22)}
+/* ★ v1.313.12 弹窗同理必须实心：玻璃模式下弹窗透出底下被蒙黑的页面，浅色主题实拍变成 #D2D2D2 灰块，
+   里面又是不透明的灰分组卡片、底下再压一条纯白按钮条 —— 灰叠灰叠白，三色拼接最难看。弹窗只保留投影做悬浮感。 */
+[data-glass="on"] .modal-box,[data-theme="light"][data-glass="on"] .modal-box{
+background:var(--surface);
+-webkit-backdrop-filter:none;
+backdrop-filter:none}
 /* 系统级减少透明度偏好：自动退回实心面板 */
 @media (prefers-reduced-transparency: reduce){
 [data-glass="on"] .topbar,[data-glass="on"] .sidebar,[data-glass="on"] .modal-box,[data-glass="on"] .cmdk-box,[data-glass="on"] .toast,[data-glass="on"] .bottom-nav{

@@ -49,8 +49,19 @@ function openModal(title, html, onSave, opts){
  // ★ v1.166 修复“保存无保存”：未传 onSave 的纯展示弹窗自动隐藏保存按钮，不覆盖 window.modalSave
  if(typeof onSave !== 'function'){ opts.hideFooter = true; onSave = function(){}; }
  $('modalTitle').textContent = title;
- var footer = opts.hideFooter ? '' : '<div class="modal-foot"><button class="btn" onclick="modalSave()">保存</button><button class="btn-ghost" onclick="closeModal()">取消</button></div>';
- $('modalBody').innerHTML = html + footer;
+ // ★ v1.313.12 底部按钮条从 #modalBody（滚动容器）里挪出来，挂在 .modal-box 上做 flex 兄弟节点：
+ //   放滚动容器里时它必须是不透明白底去盖住滚上来的内容，浅色主题下就是一块白贴纸；挪出来后按钮条
+ //   与滚动区互不重叠，背景透明即可继承面板色，三种主题都不再有断层。
+ var _mb = document.querySelector('.modal-box');
+ var _oldFoot = _mb ? _mb.querySelector('.modal-foot') : null;
+ if(_oldFoot) _oldFoot.remove();
+ $('modalBody').innerHTML = html;
+ if(!opts.hideFooter && _mb){
+   var _foot = document.createElement('div');
+   _foot.className = 'modal-foot';
+   _foot.innerHTML = '<button class="btn-ghost" onclick="closeModal()">取消</button><button class="btn" onclick="modalSave()">保存</button>';
+   _mb.appendChild(_foot);
+ }
  window.modalSave = onSave;
  $('modal').classList.add('show');
  syncModalViewport();
