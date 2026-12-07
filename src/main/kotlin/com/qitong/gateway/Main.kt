@@ -5458,6 +5458,27 @@ fun Application.moduleWeb(database: Database) {
                     put("runtimeActiveKey", JsonPrimitive(com.qitong.gateway.http.GatewayProxy.lastServedKey))
                     put("runtimeActiveAt", JsonPrimitive(com.qitong.gateway.http.GatewayProxy.lastServedAt))
                     put("forcedPool", JsonArray(forcedPoolStr.split(",").filter { it.isNotBlank() }.map { JsonPrimitive(it) }))
+                    // ★ v1.315.0 首页「正在调用」：在途请求快照（服务商名 + 模型 + 已跑毫秒）
+                    put("inflight", JsonArray(
+                        com.qitong.gateway.http.InFlightTracker
+                            .snapshot(userId = if (isAdmin) 0L else viewerId)
+                            .map { row ->
+                                buildJsonObject {
+                                    row.forEach { (k, v) ->
+                                        when (v) {
+                                            null -> put(k, JsonNull)
+                                            is Boolean -> put(k, JsonPrimitive(v))
+                                            is Int -> put(k, JsonPrimitive(v))
+                                            is Long -> put(k, JsonPrimitive(v))
+                                            is Double -> put(k, JsonPrimitive(v))
+                                            else -> put(k, JsonPrimitive(v.toString()))
+                                        }
+                                    }
+                                }
+                            }
+                    ))
+                    put("inflightCount", JsonPrimitive(com.qitong.gateway.http.InFlightTracker.count(if (isAdmin) 0L else viewerId)))
+                    put("modelFailoverThreshold", JsonPrimitive(database.getConfig("model_failover_threshold", "20").trim().toIntOrNull() ?: 20))
                     // ★ v1.174 Agent 实时运行状态（沙盒可视化；管理员看全部，普通用户看自己的）
                     put("agentRuns", JsonArray(
                         com.qitong.gateway.http.AgentRunTracker.snapshot(if (isAdmin) 0L else viewerId).map { row ->
@@ -5689,8 +5710,8 @@ fun Application.moduleWeb(database: Database) {
                     "globalVersion" to com.qitong.gateway.http.ActiveModelWriter.globalVersion(database),
                     "userVersion" to com.qitong.gateway.http.ActiveModelWriter.userVersion(database, u.id),
                     "isAdmin" to isAdmin,
-                    "runtimeServedKey" to com.qitong.gateway.http.GatewayProxy.lastServedKey,
-                    "runtimeServedAt" to com.qitong.gateway.http.GatewayProxy.lastServedAt,
+                    "runtimeServedKey" to com.qitong.gateway.http.GatewayProxy.servedKeyOf(u.id),
+                    "runtimeServedAt" to com.qitong.gateway.http.GatewayProxy.servedAtOf(u.id),
                     "brainEnabled" to com.qitong.gateway.http.SmartDispatcher.isEnabled(database, u.id),
                 ),
                 "ok",

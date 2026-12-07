@@ -362,45 +362,45 @@ class GatewayProxy(private val database: Database) {
             return fallback
         }
 
-        // 具体模型请求：请求模型置首（含 provider 过滤），其余按测速排行/权重/健康排序（★不走强制池，自动切测速排行）
+        // ★ v1.315.0 【核心语义修正 · 綦桐明确要求】显式选定的模型 = 只用它：不掺强制池、不一次错就切。
+        //   原话：「我直接选某模型、不选 qtai-sj，就不该走强制切换；强制切换只给每个隔离用户的 qtai-sj 用。
+        //   测速列表里选的模型直接转发，错误 20 次以上再切到排行里判断好的模型。」
+        //   旧实现有两个违反点：
+        //     ① 下面无条件的 `if (forcedModels.isNotEmpty())` 会把强制池插到候选最前面 →「选了 DeepSeek-F 却走强制池」；
+        //     ② 请求循环里 `poolExtended` 兜底无条件追加 12 个测速排行模型 →「一次错就切到别的模型」。
+        //   现在：连续失败（failStreak，跨请求累计）未达阈值时，候选只有它自己。
         val primary = available.firstOrNull { m ->
             m.modelId == modelId && (providerId == null || m.providerId == providerId)
         }
-        val others = available.filter { it.modelId != (primary?.modelId) || it.providerId != (primary?.providerId) }
-        // ★ v1.160 快速失败优化：候选先只放健康模型（测速排行），健康的全失败才兜底不健康的
-        //   避免请求不存在的模型/上游挂起的模型时，逐个 connect 8s+read 20s 卡死用户
+        val failoverThreshold = runCatching {
+            database.getConfig("model_failover_threshold", "20").trim().toInt()
+        }.getOrDefault(20).coerceIn(1, 200)
+
+        if (primary != null) {
+            val streak = runCatching {
+                ModelUsageStats.statOf(primary.providerId, primary.modelId)?.failStreak ?: 0
+            }.getOrDefault(0)
+            if (streak < failoverThreshold) {
+                if (forcedModels.isNotEmpty()) {
+                    println("[Gateway] 显式模型 ${primary.modelId}：忽略强制池 ${forcedModels.size} 个（池只服务 qtai-sj）")
+                }
+                println("[Gateway] 显式模型 ${primary.modelId} 直接转发（连续失败 $streak/$failoverThreshold，未达阈值不切换）")
+                return listOf(primary)
+            }
+            println("[Gateway] 显式模型 ${primary.modelId} 连续失败 $streak 次 ≥ 阈值 $failoverThreshold → 允许启用测速排行兜底")
+        }
+
+        val others = available.filter { m -> m.modelId != (primary?.modelId) || m.providerId != (primary?.providerId) }
         // ★ v1.313.8 排序换成「能力感知」：能力满足度 → 健康 → 真实成功率/速度/权重综合分，
         //   并用上下文护栏剔掉明显装不下这次请求的模型。
         val healthySorted = CapabilityRouter.order(others, need, database)
             .filter { m -> GatewayScheduler.healthCache[GatewayScheduler.routeKey(m.providerId, m.modelId)]?.isHealthy == true }
-        // 不健康模型兜底（排在健康之后；仅当健康全部失败才轮到）
         val unhealthySorted = CapabilityRouter.order(others, need, database)
             .filter { m -> GatewayScheduler.healthCache[GatewayScheduler.routeKey(m.providerId, m.modelId)]?.isHealthy != true }
-        // ★ v1.160 primary 是否健康：不健康的 primary 不置首（避免卡 28s），排到健康候选之后
-        // ★ v1.313.8 primary 还得过能力关：请求要工具但 primary 不会 → 别置首，让它排队尾
-        val primaryHealthy = primary != null &&
-            GatewayScheduler.healthCache[GatewayScheduler.routeKey(primary.providerId, primary.modelId)]?.isHealthy == true
-        val primaryOk = primary != null && CapabilityRouter.satisfies(primary, need)
-        val ordered = if (primaryHealthy && primaryOk) {
-            listOfNotNull(primary) + healthySorted + unhealthySorted
-        } else if (primaryOk) {
-            healthySorted + listOfNotNull(primary) + unhealthySorted
-        } else {
-            healthySorted + unhealthySorted + listOfNotNull(primary)
-        }
-        var sortedRest = ordered.distinctBy { it.providerId to it.modelId }
-        // ★ v1.166 强制故障转移池内循环（不跳出池）：用户/全局配了强制池时，故障转移候选 = 请求模型置首 + 池内其余按序
-        //   池内模型全部失败后，才跳出池走测速排行兜底（对齐綦桐语义「强制故障转移里的不跳出去，只循环故障转移里」）
-        if (forcedModels.isNotEmpty()) {
-            val poolOthers = forcedModels.filter { it.modelId != (primary?.modelId) || it.providerId != (primary?.providerId) }
-            val inPool = (listOfNotNull(primary) + poolOthers).distinctBy { it.providerId to it.modelId }
-            if (inPool.isNotEmpty()) {
-                // 池内按序循环在前；池外测速排行兜底在后（池内全失败才轮到）
-                val poolOut = sortedRest.filter { m -> inPool.none { it.providerId == m.providerId && it.modelId == m.modelId } }
-                sortedRest = inPool + poolOut
-            }
-        }
-        // ★ v1.123 多模态自动切换：图片/语音/视频请求，支持对应模态的模型优先（故障转移不会跳去纯文本模型）
+        var sortedRest = (listOfNotNull(primary) + healthySorted + unhealthySorted)
+            .distinctBy { it.providerId to it.modelId }
+        // ★ v1.315.0 显式模型请求不再注入强制池（池只服务 qtai-sj，见上方语义说明）
+        // ★ v1.123 多模态自动切换：图片/语音/视频请求，支持对应模态的模型优先
         if (modality.isNotBlank()) {
             val (mm, rr) = sortedRest.partition { m ->
                 when (modality) {
@@ -809,9 +809,23 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             }
         }
 
+        // ★ v1.315.0 显式模型严格单模：非 qtai-sj、非映射/分组、且首选就一个模型时，
+        //   连续失败未达阈值 → 禁止扩兜底池（不然就是「一次错就切到别的模型」，綦桐明确说要 20 次）。
+        val explicitThreshold = runCatching {
+            database.getConfig("model_failover_threshold", "20").trim().toInt()
+        }.getOrDefault(20).coerceIn(1, 200)
+        val explicitStreak = attemptModels.firstOrNull()?.let { m ->
+            runCatching { ModelUsageStats.statOf(m.providerId, m.modelId)?.failStreak ?: 0 }.getOrDefault(0)
+        } ?: 0
+        val strictSingleModel = !isQtaiSj && mappingTargets == null && groupFilter == null &&
+            attemptModels.size == 1 && explicitStreak < explicitThreshold
+        if (strictSingleModel) {
+            println("[Gateway] 显式模型严格模式：只试 ${attemptModels[0].modelId}（连续失败 $explicitStreak/$explicitThreshold），不扩兜底池")
+        }
+
         // ★ v1.262 关键修复「qtai-sj 返回200空白/全失败」根因：强制池内模型全挂（429配额打光/参数错）时，
         //   自动扩到全量已启用模型按测速排行兜底，绝不让 3 个死模型拖死整个 qtai-sj。
-        val poolExtended = run {
+        val poolExtended = if (strictSingleModel) attemptModels else run {
             val poolKeys = attemptModels.map { it.providerId to it.modelId }.toSet()
             // ★ v1.265 兜底池：排除首选已含的 + 排除冷却中的（避免反复撞 429/故障模型），只取测速排行前 12
             // ★ v1.313.8 兜底池也必须过能力关：要工具的请求，兜底时同样优先「实测/声明有工具」的模型，
@@ -836,6 +850,9 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         println("[Gateway] 故障转移开始 model=$modelId 首选=${attemptModels.size} 兜底池=${poolExtended.size}")
         var usedList = attemptModels
         var idx = 0
+        // ★ v1.315.0 实时在途追踪：首页「正在调用」卡片的数据源（请求结束即消失）
+        val inflightReqId = InFlightTracker.newReqId()
+        var attemptNo = 0
         while (idx < usedList.size) {
 val targetModel = usedList[idx]
             val provider = database.getProviderById(targetModel.providerId)
@@ -845,6 +862,13 @@ val targetModel = usedList[idx]
             attemptedModels.add(targetModel.modelId)
             // ★ v1.313.8 真实调用计时：成功/失败都记进 ModelUsageStats（调度大脑与管家按它排序）
             val attemptStartMs = System.currentTimeMillis()
+            attemptNo++
+            runCatching {
+                InFlightTracker.register(
+                    inflightReqId, targetModel.providerId, provider.name, targetModel.modelId,
+                    isQtaiSj, ownerId, attemptNo
+                )
+            }
             try {
                 // ★ v1.126 每次上游尝试加 320s 总超时（流式读超时 300s + 余量）：上游挂起直接判失败走下一模型，杜绝卡死
                 // ★ v1.262 非流式收紧到 25s：模型挂起时快速切换，避免用户等 100+ 秒看到空白/超时
@@ -864,8 +888,8 @@ val targetModel = usedList[idx]
                     ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, true,
                         System.currentTimeMillis() - attemptStartMs, if (lastUpstreamCode > 0) lastUpstreamCode else 200)
                     // 记录实际命中的模型，首页灯跟随它
-                    lastServedKey = "${targetModel.providerId}::${targetModel.modelId}"
-                    lastServedAt = System.currentTimeMillis()
+                    // ★ v1.315.0 同时写全局与用户级（首页按登录用户隔离展示）
+                    rememberServed(ownerId, "${targetModel.providerId}::${targetModel.modelId}")
                     // ★ v1.172 预测式预热：实际命中模型切换完成，登记（统计预热命中 + 清空预热态，为下一轮思考预热腾位）
                     runCatching { com.qitong.gateway.http.PredictivePrewarm.notifySwitchCompleted(lastServedKey) }
                     // ★ v1.160 系统动态持久化：记录模型切换（去重：与上一条相同不重复记）
@@ -898,6 +922,9 @@ val targetModel = usedList[idx]
                 GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
                 ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
                     System.currentTimeMillis() - attemptStartMs, 502)
+            } finally {
+                // ★ v1.315.0 无论成功/失败/异常，本次尝试都必须摘下在途灯（首页「正在调用」随即消失）
+                runCatching { InFlightTracker.complete(inflightReqId) }
             }
             idx++
             // ★ v1.262 首选池试完仍无命中 → 自动扩到全量兜底池继续（彻底解决池小全挂就空白）
@@ -1486,13 +1513,37 @@ val targetModel = usedList[idx]
         @Volatile
         var running = true
 
-        /** 最近一次实际成功转发的模型 key（providerId::modelId），用于首页"灯跟随实际命中" */
+        /** 最近一次实际成功转发的模型 key（providerId::modelId），用于首页"灯跟随实际命中"（全站） */
         @Volatile
         var lastServedKey: String = ""
 
         /** 最近一次实际命中时间戳 */
         @Volatile
         var lastServedAt: Long = 0L
+
+        // ★ v1.315.0 按用户隔离的「最近命中」：原先只有全局 lastServedKey，普通用户在首页会看到
+        //   别人（或管理员）跑的模型，违反「所有页面数据只显示当前登录用户自己的数据」产品原则。
+        private val lastServedByUser = java.util.concurrent.ConcurrentHashMap<Long, String>()
+        private val lastServedAtByUser = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
+        /** 记录一次命中（ownerId<=0 记为全局） */
+        fun rememberServed(ownerId: Long, key: String) {
+            val now = System.currentTimeMillis()
+            lastServedKey = key
+            lastServedAt = now
+            if (ownerId > 0L) {
+                lastServedByUser[ownerId] = key
+                lastServedAtByUser[ownerId] = now
+            }
+        }
+
+        /** 取某用户视角的最近命中 key（userId<=0 → 全局） */
+        fun servedKeyOf(userId: Long): String =
+            if (userId <= 0L) lastServedKey else (lastServedByUser[userId] ?: "")
+
+        /** 取某用户视角的最近命中时间戳 */
+        fun servedAtOf(userId: Long): Long =
+            if (userId <= 0L) lastServedAt else (lastServedAtByUser[userId] ?: 0L)
 
         /** 自动测速协程句柄 */
         @Volatile

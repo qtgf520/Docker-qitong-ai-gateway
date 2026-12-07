@@ -319,3 +319,30 @@
 - **根因**：Operit 的 Android 文件层对 `.git/objects` 下的临时对象做了符号链接/映射，标准 cp 解不开。
 - **修法**：回滚锚点不要依赖不完整的 `.git` 快照，改用 ①`git bundle create xxx.bundle --all`（本次实测 99MB / 441 refs，`git bundle verify` 通过）；②关键待改文件单独 `.bak`；③记录 `ROLLBACK_HEAD=<sha>`。三者齐备再动手。
 - **必查**：`.git.bak` 能不能 `git --git-dir=x rev-parse HEAD` 读出目标 sha，读不出就当备份不存在。
+
+## A31 · 「显式选模型」被强制池接管 + 一次失败就换人（两条独立违反）
+
+- **症状**：在测速/模型列表点选 DeepSeek-F 直接调，请求却走到了强制池里的别的模型；或者第一个模型偶尔失败一次，立刻被换到另一个模型。
+- **根因（两处）**：
+  1. `buildAttemptModels` 的「具体模型」分支里，末尾有一个**无条件**的 `if (forcedModels.isNotEmpty())` 把强制池插到候选最前面——它没有区分 qtai-sj 与显式模型，于是强制池接管了所有请求。
+  2. 请求循环里 `poolExtended` **无条件**追加 12 个测速排行模型，`idx` 一撞到首选末尾就自动扩池，等于「一次失败立刻换人」。
+- **修法（v1.315.0）**：
+  - 显式模型分支直接 `return listOf(primary)`，并在连续失败（`ModelUsageStats.failStreak`，跨请求累计）未达 `model_failover_threshold`（默认 20）时短路；
+  - 达到阈值后才构造测速排行兜底；
+  - 请求循环增加 `strictSingleModel` 短路，`poolExtended = attemptModels`，彻底断掉「一次错就切」。
+- **验证方法（可复现）**：把阈值临时改成 2，让上游固定返回 500，观察日志应依次出现 `连续失败 0/2 → 1/2 → 2 次 ≥ 阈值 → 允许启用测速排行兜底`，且前两次请求的尝试列表里**只有那一个模型**。
+- **必查**：凡是「用户明确指定了某个东西」的入口，都要检查后面有没有无条件回退逻辑把它盖掉——这类覆盖通常写在函数末尾，最容易被忽略。
+
+## A32 · 「最近命中模型」用全局单值 → 普通用户看到别人的模型
+
+- **症状**：普通用户首页显示的「当前/最近调用模型」是管理员或别人的模型，与自己实际请求无关。
+- **根因**：`GatewayProxy.lastServedKey` 是 companion 里的 `@Volatile` 单值，全站共享；`/api/status` 直接透出它。违反「所有页面只显示当前登录用户自己的数据」。
+- **修法（v1.315.0）**：新增 `lastServedByUser` / `lastServedAtByUser`（按 ownerId），命中时 `rememberServed(ownerId, key)` 双写；`/api/status` 与个人页改用 `servedKeyOf(viewerId)` / `servedAtOf(viewerId)`，admin 用全局值。
+- **必查**：任何放在 `companion object` 里给前端展示的运行时状态，先问「这是不是应该按用户隔离」，别默认单例就是对的。
+
+## A33 · 前端读了一个后端从没提供的字段（恒 undefined，功能静默失效）
+
+- **症状**：系统动态里的「自动切换 → 某模型」提示从来不出现，也不报错，看不出坏了。
+- **根因**：JS 里写 `st.runtimeActiveMid || st.runtimeActive`，但后端 `/api/status` 从未输出 `runtimeActiveMid`（只有 `runtimeActive` / `runtimeActiveKey`）。undefined 落在 `||` 左边，虽然后备值能兜住，但同一段里的其它判断（如叠加服务商名）全按空值走，实际显示逻辑与设计不符。
+- **修法（v1.315.0）**：改读 `runtimeActive` + `runtimeActiveKey`，从中拆出 providerId 显示「P1 / model」。
+- **必查**：改前端展示逻辑前，先用 `/api/status` 真实响应打印一遍 key 列表，确认字段名真的存在（`grep` 后端 put( 的名字比对），不要凭记忆写。

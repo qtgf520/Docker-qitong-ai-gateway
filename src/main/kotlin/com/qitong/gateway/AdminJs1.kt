@@ -553,6 +553,8 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
       '<div style="margin-top:6px;font-size:12px;color:var(--cyan)" id="dashCountdown"></div></div>',
     '</div>',
     // ★ v1.125 系统动态 + 性能监控（首页一体，不再独立页）
+    // ★ v1.315.0 正在调用（实时）：有在途请求才显示，全部结束自动消失
+    '<div class="card" id="inflightCard" style="display:none"><h3>🟢 正在调用 <span id="inflightCountTag" style="font-size:12px;color:var(--muted)"></span></h3><div id="inflightBody"></div></div>',
     '<div class="card" id="perfCard"><h3>系统状态 · 实时监控</h3><div style="color:var(--muted);padding:10px;font-size:13px">加载中…</div></div>',
     '<div class="card"><h3>⚡ 系统动态</h3><div id="sysFeed" style="max-height:200px;overflow-y:auto;font-size:12.5px;color:var(--muted)">加载中…</div></div>',
     '</div>',
@@ -566,6 +568,8 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
     // ★ v1.307 卡片渲染必须在 innerHTML 注入之后调用：此时 #sdBody / #stwBody 才真正存在于 DOM
     if(typeof renderSmartDispatch === 'function') renderSmartDispatch();
     if(st.isAdmin && typeof renderSteward === 'function') renderSteward();
+    // ★ v1.315.0 正在调用卡片（1s 轮询，有在途即显示）
+    startInflight();
     // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）
     startSysFeed();
   // 加载公告填充公告卡片
@@ -670,6 +674,42 @@ function startPerfTimer(){
    }, 5000);
 }
 
+// ★ v1.315.0 首页「正在调用」：轮询 /api/status 的 inflight 快照，有则显示「服务商 / 模型 · 秒数」，无则整卡隐藏。
+var _inflightTimer = null;
+function renderInflight(list){
+  var card = $('inflightCard'); if(!card) return;
+  var body = $('inflightBody'); var tag = $('inflightCountTag');
+  list = list || [];
+  if(!list.length){ card.style.display='none'; if(body) body.innerHTML=''; if(tag) tag.textContent=''; return; }
+  card.style.display = '';
+  if(tag) tag.textContent = '（' + list.length + ' 个请求在跑）';
+  body.innerHTML = list.map(function(e){
+    var sec = Math.max(0, Math.round((e.elapsedMs||0)/1000));
+    var prov = esc(e.providerName || ('P'+e.providerId));
+    var mid = esc(e.modelId || '');
+    var badge = e.isQtaiSj ? '<span class="badge" style="background:var(--cyan);color:#08222b;margin-left:6px">qtai-sj</span>' : '';
+    var att = (e.attemptNo && e.attemptNo > 1) ? '<span style="color:var(--amber);font-size:11px;margin-left:6px">第' + e.attemptNo + '次尝试</span>' : '';
+    return '<div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--border)">' +
+      '<span style="width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 6px var(--green);flex:0 0 auto"></span>' +
+      '<span style="font-size:13px;color:var(--muted)">' + prov + '</span>' +
+      '<span style="color:var(--muted)">/</span>' +
+      '<b style="font-size:13.5px;color:var(--text)">' + mid + '</b>' + badge + att +
+      '<span style="margin-left:auto;font-family:monospace;font-size:12px;color:var(--cyan)">' + sec + 's</span>' +
+    '</div>';
+  }).join('');
+}
+function startInflight(){
+  if(_inflightTimer) clearInterval(_inflightTimer);
+  function tick(){
+    if(!$('view-dashboard') || !$('view-dashboard').classList.contains('active')){ clearInterval(_inflightTimer); _inflightTimer=null; return; }
+    api('/api/status').then(function(r){
+      if(r.code!==0 || !r.data) return;
+      renderInflight(r.data.inflight || []);
+    });
+  }
+  tick();
+  _inflightTimer = setInterval(tick, 1000);
+}
 // ★ v1.166 系统动态实时流（更克制：只推重要事件、模型切换去重合并、样式低调不打扰；★ 先渲染历史记录再实时增量，刷新不丢）
 var _sysFeedTimer = null;
 function startSysFeed(){
@@ -723,10 +763,14 @@ function startSysFeed(){
       });
       window._lastFeedMaxId = logs.length ? Math.max.apply(null, logs.map(function(l){return l.id||0;})) : maxId;
       // 兼容旧字段：实际命中模型变化（10秒去重已覆盖）、测速完成、掉线恢复
-      var rt = st.runtimeActiveMid || st.runtimeActive || '';
+      // ★ v1.315.0 runtimeActiveMid 后台从未提供（旧代码字段名写错，恒 undefined）；改读 runtimeActive，
+      //   并把真实命中的服务商一起显示，便于确认「到底走的哪家」。
+      var rt = st.runtimeActive || '';
+      var rtKey = st.runtimeActiveKey || '';
+      var rtProv = rtKey ? ('P' + rtKey.split('::')[0]) : '';
       if(rt && window._lastFeedRt !== rt && rt !== 'qtai-sj'){
         window._lastFeedRt = rt;
-        push('自动切换 → <b style="color:var(--green)">'+esc(rt)+'</b>', 'var(--muted)', '');
+        push('实际命中 → ' + (rtProv ? esc(rtProv) + ' / ' : '') + '<b style="color:var(--green)">'+esc(rt)+'</b>', 'var(--muted)', '');
       }
       if(st.lastSpeedTestAt && window._lastSpeedAt !== st.lastSpeedTestAt){
         window._lastSpeedAt = st.lastSpeedTestAt;
