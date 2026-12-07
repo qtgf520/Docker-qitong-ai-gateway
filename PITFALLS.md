@@ -310,7 +310,7 @@
 - **症状**：`git push` 返回 `remote: <CH.00905403> This operation is not allowed because the repository is an image repository.` + `HTTP 403`；API 拉 `/repos/{ns}/{repo}` 返回的 `repository_type` 仍是 `code`，看不出异常。
 - **根因**：该仓库在 AtomGit 侧被设为「镜像/导入仓库」（daily mirror），服务端只允许从其上游同步，**任何客户端 push（含 tag）一律 403**，与 token 权限、分支保护、端口都无关。
 - **判别**：①push 报 CH.00905403；②`GET /api/v5/repos/{ns}/{repo}/branches` 能读；③同一 token 对同命名空间下**非镜像**仓库 push 正常。三条齐就是镜像仓库。
-- **修法**：在 AtomGit 网页端把该仓库的镜像设置关掉（或另建一个普通仓库做发布区），本地只改 remote 地址，不重建历史。不要在客户端反复重试——不会因为重试而放行。
+- **修法**：`Docker-gateway-1` 在 AtomGit 侧就是「从 GitHub 自动镜像」的仓库，GitHub 推成功后会由平台每日自动同步，**发布闭环无需单独 push gitcode**；本地 gitcode remote 只作只读对照（`git ls-remote` 能看落后到哪个版本）。若确实要即时写入，只能在网页端关闭镜像或另建普通仓库。不要在客户端反复重试——不会因为重试而放行。
 - **必查**：远程仓库的 `default_branch` 与「仓库类型」先对齐再 push；`Docker-qitong-ai-gateway` 在 gitcode 的对应仓库是 `Docker-gateway-1`（默认 master），而 `gateway-1` 是 Android APP 仓库（默认 main），别推错。
 
 ## A30 · 工作区 `.git` 在 Android 卷上复制会因异常符号链接报错，快照不完整
