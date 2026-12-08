@@ -439,6 +439,8 @@ api('/api/status').then(function(r){
   var active = st.forcedActive || st.activeModel || ''; // 当前强制活跃
   var runtimeKey = st.runtimeActiveKey || '';           // 最近一次实际成功命中的模型 key
   var runtimeMid = st.runtimeActive || '';
+   // ★ v1.318.8 该变量现在由 liveModelBox 渲染时统一从 /api/gateway/forced-pool/status 取，
+   //   这里保留声明仅供兼容（避免历史引用报未定义）。
   // ★ v1.317 三态灯基础数据（对齐 APP 版语义）
   var runtimeActiveNow = !!st.runtimeServedActive;        // 最近 30 秒内真的在干活
   var runtimeAgeMs = (typeof st.runtimeServedAgeMs === 'number') ? st.runtimeServedAgeMs : -1;
@@ -549,11 +551,16 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
      '<div class="stat"><div class="num" style="font-size:20px">' + (st.autoFailover ? '已开启' : '已关闭') + '</div><div class="lbl">故障转移</div></div>' +
     '</div>',
     '<div class="grid grid-2" style="gap:16px;margin-top:4px">',
-     '<div class="card" id="gwCtrlCard"><h3>网关控制</h3><div style="display:flex;gap:10px;align-items:center">' +
-      '<span id="gwDot" class="dot ' + (st.running ? '' : 'off') + '"></span>' +
-      '<span id="gwState" style="font-weight:700;color:' + (st.running ? 'var(--green)' : 'var(--red)') + '">' + (st.running ? '运行中' : '已停止') + '</span>' +
-      (st.isAdmin ? '<button class="btn" id="gwToggleBtn" onclick="toggleGateway()">' + (st.running ? '暂停' : '启动') + '</button>' : '') +
-     '</div><div style="margin-top:8px;font-size:12px;color:var(--muted)">强制模型：' + esc(st.activeModel || 'qtai-sj') + (runtimeMid ? '　·　<span style="color:var(--cyan)">实际命中：' + esc(runtimeMid) + '</span>' : '') + '</div></div>',
+'<div class="card" id="gwCtrlCard"><h3>网关控制</h3><div style="display:flex;gap:10px;align-items:center">' +
+       '<span id="gwDot" class="dot ' + (st.running ? '' : 'off') + '"></span>' +
+       '<span id="gwState" style="font-weight:700;color:' + (st.running ? 'var(--green)' : 'var(--red)') + '">' + (st.running ? '运行中' : '已停止') + '</span>' +
+       (st.isAdmin ? '<button class="btn" id="gwToggleBtn" onclick="toggleGateway()">' + (st.running ? '暂停' : '启动') + '</button>' : '') +
+      '</div>' +
+      // ★ v1.318.8 首页「正在使用模型」实时动态显示（对齐 APP 版 MainScreen 的 active_model 行）
+      //   APP 做法：LaunchedEffect 每 2 秒读 GatewayForegroundService.activeNodeName 刷新文字。
+      //   Docker 版同样每 2 秒拉 /api/gateway/forced-pool/status，按三态渲染：
+      //     调用中(青色呼吸) / 刚刚命中(绿色) / 点灯待命(空心绿边) / 强制模型(灰)
+      '<div id="liveModelBox" style="margin-top:10px"></div></div>',
      '<div class="card" id="autoSpeedCard"><h3>自动测速</h3><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
       '<button class="btn" id="autoSpeedBtn" onclick="toggleAutoSpeed()">' + (st.autoSpeedTest ? '停止自动测速' : '启动自动测速') + '</button>' +
       '<button class="btn-ghost" onclick="runHomeSpeedTest()">立即测速</button>' +
@@ -586,10 +593,12 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
     // ★ v1.307 卡片渲染必须在 innerHTML 注入之后调用：此时 #sdBody / #stwBody 才真正存在于 DOM
     if(typeof renderSmartDispatch === 'function') renderSmartDispatch();
     if(st.isAdmin && typeof renderSteward === 'function') renderSteward();
-    // ★ v1.315.0 正在调用卡片（1s 轮询，有在途即显示）
-    startInflight();
-    // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）
-    startSysFeed();
+// ★ v1.315.0 正在调用卡片（1s 轮询，有在途即显示）
+     startInflight();
+     // ★ v1.318.8 首页「正在使用模型」实时块（2s 轮询，对齐 APP 版 active_model）
+     if(typeof renderLiveModel === 'function') renderLiveModel();
+     // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）
+     startSysFeed();
   // 加载公告填充公告卡片
   api('/api/announcements').then(function(ar){
    if(ar && ar.code === 0){
@@ -920,12 +929,14 @@ window.toggleForcedModel = function(key){
 };
 // 点灯=强制切换到此模型（对齐原APP：点池灯=强制切到该模型，qtai-sj 优先走它）
 // ★ v1.310 乐观点灯：点击立刻在本地标亮（不等轮询）+ 按钮置灰防重复点击 + 失败回滚并 toast 原因
+// ★ v1.318.8 【修复：点灯后灯不跟随】旧实现 `dots.forEach(d => remove('on'))` 把 calling/lit 也一起清掉，
+//   点完灯整排灯瞬间全灭再等 3 秒才回来，用户以为点灯失败。现在只把"点灯态"迁移到新模型，
+//   调用中/池首等真实运行态一律不动，等服务端返回值再整体校正。
 window.forceSwitchModel = function(key){
  var dot = document.querySelector('.pool-dot[data-key="' + key + '"]');
- var dots = document.querySelectorAll('.pool-dot');
- // ① 乐观：先全部灭，再把这一盏立刻点亮（不等服务端）
- dots.forEach(function(d){ d.classList.remove('on'); d.classList.remove('pending'); });
- if(dot){ dot.classList.add('on'); dot.classList.add('pending'); }
+ // ① 乐观：只把 lit 态迁到目标灯（保留其他灯的真实 calling/live 状态）
+ document.querySelectorAll('.pool-dot').forEach(function(d){ d.classList.remove('pending'); d.classList.remove('lit'); });
+ if(dot){ dot.classList.add('lit'); dot.classList.add('pending'); }
  // ② 防止重复点击
  var busy = window._lightBusy;
  if(busy){ toast('正在切换，请稍候…', false); return; }
@@ -940,39 +951,128 @@ window.forceSwitchModel = function(key){
    toast('✅ 已切到 ' + String(shown).split('::').pop() + scope, true);
    // ③ 用服务端真实返回值校正一次，保证灯位置绝对准
    renderPoolLightsFromServer();
+   // ★ v1.318.8 立刻重渲染首页卡片，让"正在使用模型"文字同步跟随（不必等下一轮轮询）
+   if(typeof loaders.dashboard === 'function') loaders.dashboard();
   } else {
-   // ④ 失败：回滚乐观点亮的灯
-   if(dot){ dot.classList.remove('on'); dot.classList.remove('pending'); }
+   // ④ 失败：整体回服务端真实状态（不靠本地猜测）
    toast(r.msg || '切换失败', false);
    renderPoolLightsFromServer();
   }
  });
 };
 // ★ v1.310 从服务端拉真实生效模型来校灯（不靠前端自己算谁是第一）
+// ★ v1.318.8 【修复：点灯后灯不跟随 + 呼吸灯被抹掉】
+//   旧实现两个致命缺陷：
+//     ① `d.classList.remove('pending')` 之后只 toggle 'on'，把 calling（调用中脉冲）/lit（池首待命）
+//        全部清掉了 —— 用户看到的呼吸灯只闪一下就没了，所以感觉「灯没有跟随」；
+//     ② 判定条件只有 `k === eff || k === served`，池首模型在「点灯值=别的模型」时点不亮，
+//        用户点完灯看到自己点的那个亮、池首那个灭，以为没生效。
+//   新实现完全对齐 APP 版三态语义（MainScreen 里的 active 灯 + 页面 2 秒轮询）：
+//     calling > live(on) > lit(pooled lit) > inPool(pooled) > 无
+//   并且每 2 秒刷新一次（原 3 秒），与 APP 的 2 秒轮询对齐。
 window.renderPoolLightsFromServer = function(){
  api('/api/gateway/forced-pool/status').then(function(r){
   if(r.code !== 0 || !r.data) return;
   var eff = r.data.effectiveActive || '';
   var served = r.data.runtimeServedKey || '';
+  var inflightKeys = r.data.inflightKeys || [];
+  var servedActive = !!r.data.runtimeServedActive;
+  var pool = r.data.pool || [];
+  var poolHead = pool.length ? pool[0] : '';
+  function inflightOf(k){ return inflightKeys.indexOf(k) >= 0; }
   document.querySelectorAll('.pool-dot').forEach(function(d){
    d.classList.remove('pending');
    var k = d.getAttribute('data-key') || '';
-   var on = (k && (k === eff || k === served));
-   d.classList.toggle('on', on);
+   if(!k) return;
+   // 三态判定（与 renderPool 里完全一致，避免两处算出不同结果）
+   var isCalling = inflightOf(k);
+   var isLive = servedActive && served && served === k;
+   var isLit = (k === eff) || (k === poolHead);
+   var inPool = pool.indexOf(k) >= 0;
+   d.classList.toggle('calling', isCalling);
+   d.classList.toggle('on', isLive && !isCalling);
+   d.classList.toggle('lit', isLit && !isCalling && !isLive);
+   d.classList.toggle('pooled', inPool && !isLit && !isLive && !isCalling);
   });
  }).catch(function(){});
 };
-// 每 3 秒轮询校正一次（页面切回前台也拉一次），灯永远跟服务端一致
+// 每 2 秒轮询校正一次（对齐 APP 版 MainScreen 的 2 秒 activeModel 轮询），页面切回前台也拉一次
+// ★ v1.318.8 同时刷新首页「正在使用模型」实时动态块（liveModelBox）
 (function(){
  var t = setInterval(function(){
   var box = document.getElementById('view-dashboard');
   if(!box || !box.classList.contains('active')) return;
   if(document.getElementById('stewardCard') || document.querySelector('.pool-dot')) renderPoolLightsFromServer();
- }, 3000);
+  renderLiveModel();
+ }, 2000);
  document.addEventListener('visibilitychange', function(){
-  if(!document.hidden) renderPoolLightsFromServer();
+  if(!document.hidden){ renderPoolLightsFromServer(); renderLiveModel(); }
  });
 })();
+
+// ★ v1.318.8 首页「正在使用模型」实时动态块（对齐 APP 版 active_model InfoRow + 呼吸灯）
+//   三态语义与 .pool-dot 完全一致，避免首页文字和排行榜灯说法不一样：
+//     ① 调用中 → 青色呼吸点 + 「⏳ 正在调用」
+//     ② 刚刚命中 → 绿色实点 + 「✅ 刚刚命中 Ns 前」
+//     ③ 点灯待命 → 空心绿边 + 「🎯 点灯待命」
+//     ④ 无流量 → 灰点 + 「强制模型：xxx」（回落到旧显示，保持信息不丢）
+window.renderLiveModel = function(){
+ api('/api/gateway/forced-pool/status').then(function(r){
+  var box = document.getElementById('liveModelBox');
+  if(!box) return;
+  if(r.code !== 0 || !r.data){ box.innerHTML = ''; return; }
+  var d = r.data;
+  var eff = d.effectiveActive || '';
+  var effMid = String(eff).split('::').pop() || '';
+  var served = d.runtimeServedKey || '';
+  var servedMid = String(served).split('::').pop() || '';
+  var servedActive = !!d.runtimeServedActive;
+  var ageMs = (typeof d.runtimeServedAgeMs === 'number') ? d.runtimeServedAgeMs : -1;
+  var inflightKeys = d.inflightKeys || [];
+  var effectived = effMid || 'qtai-sj';
+
+  // 优先级：调用中 > 刚刚命中 > 点灯待命 > 强制模型（回落）
+  var callingKey = '';
+  for(var i=0;i<inflightKeys.length;i++){
+    // qtai-sj 请求的在途 key 才是"正在使用"；其他用户的并发不算我的
+    if(inflightKeys[i]){ callingKey = inflightKeys[i]; break; }
+  }
+  if(callingKey){
+    var cm = String(callingKey).split('::').pop();
+    box.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;padding:6px 0">' +
+       '<span class="live-dot calling"></span>' +
+       '<span style="font-size:12px;color:var(--muted)">正在使用</span>' +
+       '<b style="font-size:13.5px;color:var(--cyan)">' + esc(cm) + '</b>' +
+       '<span style="font-size:11.5px;color:var(--cyan)">⏳ 正在调用</span>' +
+      '</div>';
+    return;
+  }
+  if(servedActive && servedMid){
+    var sec = ageMs > 0 ? Math.round(ageMs/1000) : 0;
+    box.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;padding:6px 0">' +
+       '<span class="live-dot on"></span>' +
+       '<span style="font-size:12px;color:var(--muted)">正在使用</span>' +
+       '<b style="font-size:13.5px;color:var(--green)">' + esc(servedMid) + '</b>' +
+       '<span style="font-size:11.5px;color:var(--green)">✅ 刚刚命中 ' + sec + 's前</span>' +
+      '</div>';
+    return;
+  }
+  if(effMid){
+    box.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;padding:6px 0">' +
+       '<span class="live-dot lit"></span>' +
+       '<span style="font-size:12px;color:var(--muted)">正在使用</span>' +
+       '<b style="font-size:13.5px;color:var(--text)">' + esc(effMid) + '</b>' +
+       '<span style="font-size:11.5px;color:var(--muted)">🎯 点灯待命（下一轮就用它）</span>' +
+      '</div>';
+    return;
+  }
+  // 完全没有点灯/没有流量：显示强制模型兜底（信息不丢）
+  box.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:6px 0">强制模型：' + esc(effectived) + '</div>';
+ }).catch(function(){});
+};
 // ★ v1.166 调整强制池顺序（序号=切换优先）：up=上移提高优先 / down=下移降低优先
 window.movePoolItem = function(key, dir, ev){
  if(ev){ ev.stopPropagation(); ev.preventDefault(); }

@@ -5787,9 +5787,19 @@ fun Application.moduleWeb(database: Database) {
                 }
                 when (action) {
                     "add" -> {
-                        proxy.userForceModel(u.id, modelKey) // 点灯=强制切到该模型（置首位+活跃）
+                        // ★ v1.318.8 如实回报：点灯失败必须让前端看到错误，而不是假成功（灯不跟随的根因之一）
+                        val ok = proxy.userForceModel(u.id, modelKey) // 点灯=强制切到该模型（置首位+活跃）
+                        if (!ok) {
+                            AdminApi.fail(call, "点灯失败：该模型可能已停用或不存在（$modelKey）", 400)
+                            return@post
+                        }
                         val pool = database.getUserConfig(u.id, "forced_pool_keys", "").split(",").filter { it.isNotBlank() }
-                        AdminApi.ok(call, mapOf("forcedPool" to pool, "activeModel" to modelKey.substringAfter("::", modelKey)), "已强制切换到 $modelKey")
+                        AdminApi.ok(call, mapOf(
+                            "forcedPool" to pool,
+                            "activeModel" to modelKey.substringAfter("::", modelKey),
+                            "activeKey" to modelKey,
+                            "scope" to "USER"
+                        ), "已强制切换到 $modelKey")
                     }
                     "remove" -> {
                         proxy.userUnforceModel(u.id, modelKey)

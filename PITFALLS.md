@@ -659,3 +659,37 @@
   3. **历史自愈**：`ModelUsageStats.healOnStartup(database)` 在 `Main.kt` 服务启动后立即执行一次（幂等），把超过阈值的 `failStreak`（内存 + 落库 `model_fail_streak_*`）复位为 0。否则升级完脏数据还在，用户仍看到全站不可用。
 - **验收方法**：`curl -X POST /v1/usage` 返回 200 本地统计，同时**上游 mock 命中数为 0**；`/v1/chat/completions` 仍正常命中上游；启动日志出现 `[UsageStats] 自愈完成：…复位 N 个`。
 - **教训**：凡是「统一透传」的兜底路由，都必须显式列举白名单。默认全放行 = 把自己的健康状态交给随便一个客户端轮询去毁。
+
+---
+
+## A69 · 配了「智能调度大脑」后点灯永远不生效（brain 抢了模型解析权）
+- **症状**：用户点灯 A，实际一直跑 B；灯不跟随；「点了没用」。
+- **根因**：`resolveModelId` 把 `qtai_brain` 排在最优先（①），点灯值 `active_model_key` 排第二。只要配过大脑绑定，点灯 100% 被覆盖。
+- **对照 APP 找真相**：APP `GatewayService.kt` 第 763/784/807/865/887/928/950 行共 7 处，完全一致地写 `if (modelId=="qtai-sj") { val active = activeNodeName; if(active.isNotBlank()) modelId = active }` —— **brain 完全不参与模型解析**。APP 的 `getQtaiSjBrain()` 只用于机器人硬指令/群聊那条独立分支（1795 行起），和 AI 对话转发不是同一条链路。这是当年的移植错误。
+- **解法**：优先级改为 `用户 active → 用户池首 → 全局 active → 全局池首 → 用户 brain（仅无点灯兜底）→ 智能路由`。brain 只作「决策大脑」，不抢模型解析权。
+- **验收**：设 `qtai_brain=1::sensenova-6.8-flash-lite` + `active_model_key=1::glm-5.2`，发 qtai-sj 请求 → mock 上游必须收到 `model=glm-5.2`。
+
+## A70 · 点灯被能力分层重排挤到后面
+- **症状**：点了灯，但请求带工具/图片时还是别的模型在答。
+- **根因**：`buildAttemptModels` 里 `poolCapOk + poolCapUnknown` 无条件重排候选池。点灯模型若「能力未知」，池里别的模型声明支持工具，就会被排到点灯模型前面。
+- **解法**：点灯模型永远置首（用户明确指定 > 能力猜测），能力分层只作用于「点灯之后」的候选：`listOf(litModel) + capOrdered`。
+
+## A71 · 点灯模型在池里反查不到就静默退化为池序
+- **症状**：点灯看起来成功了，但灯不跟随、答案还是别人。
+- **根因**：旧实现只在 `forcedList`（用户配的池字符串）里按 `modelId` 反查。遇到「同名模型属于别的服务商」「池被清过」「别名差异」就匹配失败 → `litModel=null` → 静默退化成按池序。
+- **解法**：直接读权威 `active_model_key`（`providerId::modelId`），在 `available`（全部已启用模型）里**精确匹配**，不受池内容影响；取不到时打 `⚠ 点灯模型 xxx 未在已启用模型中`，不再无声失败。
+
+## A72 · 点灯失败静默：接口回“已切换”，其实什么都没变
+- **症状**：toast 说「✅ 已切到 xxx」，灯却不跟随。
+- **根因**：`userForceModel` 失败只 `println` 就 return，调用方无条件回成功；且失败时已把模型写进池，留下脏数据。
+- **解法**：改返回 `Boolean`；失败时回滚刚写进池的项 + 接口如实 400。
+
+## A73 · 灯的三态呼吸动画被轮询抹掉（看着像「灯不跟随」）
+- **症状**：点灯后呼吸灯闪一下就没了；calling 脉冲看不到。
+- **根因**：`renderPoolLightsFromServer` 每 3 秒只 `d.classList.toggle('on', ...)`，把 `calling` / `lit` 两个类全清掉了。更糟的是旧判定只有 `k===eff || k===served`，池首/点灯在特定组合下点不亮。
+- **解法**：完整复现三态优先级 `calling > on(live) > lit > pooled`，每个类显式 toggle；轮询 3s→2s 对齐 APP 版 2 秒 activeModel 轮询。
+
+## A74 · 点灯后整排灯瞬灭 3 秒（用户以为点灯失败）
+- **症状**：点灯瞬间所有灯灭掉，过几秒才恢复。
+- **根因**：`forceSwitchModel` 乐观更新用 `dots.forEach(d => d.classList.remove('on'))` 把所有灯清空。
+- **解法**：只把「点灯态（lit）」迁到目标灯，其他灯的真实运行态（calling/live）不动；成功后整体校正 + 立即 `loaders.dashboard()` 重渲染。

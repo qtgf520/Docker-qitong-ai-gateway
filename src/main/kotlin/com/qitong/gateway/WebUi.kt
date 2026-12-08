@@ -558,6 +558,13 @@ th .sort-ind{color:var(--primary);font-size:10px;margin-left:3px}
 /* ★ v1.310 乐观点灯：点击后 0.8 秒内呼吸闪烁，表示「正在确认」，服务端返回后落到 .on 或回滚 */
 .pool-dot.pending{animation:dotPending .8s ease-in-out infinite}
 @keyframes dotPending{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
+/* ★ v1.318.8 首页「正在使用模型」实时呼吸灯（对齐 APP 版 active_model 显示）
+   三态：calling=青色呼吸(正在调用) / on=绿色实点(刚刚命中) / lit=空心绿边(点灯待命) */
+.live-dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:0 0 auto;background:var(--surface2);border:1.5px solid var(--border);vertical-align:middle;transition:.2s}
+.live-dot.on{background:var(--green);border-color:var(--green);box-shadow:0 0 6px rgba(63,178,127,.55)}
+.live-dot.lit{background:transparent;border-color:var(--green);box-shadow:0 0 0 2px rgba(63,178,127,.18) inset}
+.live-dot.calling{background:var(--cyan);border-color:var(--cyan);animation:liveDotCalling 1.2s ease-in-out infinite}
+@keyframes liveDotCalling{0%,100%{box-shadow:0 0 0 0 rgba(6,182,212,.6);transform:scale(1)}50%{box-shadow:0 0 0 6px rgba(6,182,212,0);transform:scale(1.18)}}
 .pool-move{display:inline-block;font-size:9px;margin:0 2px;color:var(--primary);cursor:pointer;user-select:none;vertical-align:middle;line-height:1}
 .pool-move:hover{color:var(--cyan)}
 .pool-move.dim{color:var(--muted);opacity:.4;cursor:default}

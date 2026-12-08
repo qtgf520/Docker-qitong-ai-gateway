@@ -1,3 +1,16 @@
+## ✅ v1.318.8（点灯真正生效 + 灯跟随 + 首页实时模型呼吸灯）
+> 记录时间：2026-12-09 00:10 / 本地端到端验证通过（mock 上游计数法）
+- **① 点灯不生效真根因：brain 抢模型解析权**：resolveModelId 把 qtai_brain 排在①位，点灯值排②，配过大脑绑定就永远覆盖点灯。对照 APP GatewayService.kt 7 处 `if(modelId=="qtai-sj") modelId=activeNodeName` 确认 brain 完全不参与解析（仅机器人硬指令/群聊分支用），属移植错误。改为 `用户active→用户池首→全局active→全局池首→brain(仅无点灯兜底)→智能路由`
+- **② 点灯被能力分层挤走**：`poolCapOk+poolCapUnknown` 无条件重排，点灯模型能力未知时会被声明支持工具的模型挤到后面。改为点灯模型永远置首 `listOf(litModel)+capOrdered`
+- **③ 点灯模型反查不到静默退化**：旧实现只在 forcedList 按 modelId 反查，同名异商/池被清/别名差异即失败→静默按池序。改为直接读 active_model_key 在 available 精确匹配，取不到打「⚠ 点灯模型 xxx 未在已启用模型中」
+- **④ 点灯失败假成功**：userForceModel 失败只 println 仍回「已切换」。改返回 Boolean + 失败回滚池项 + 接口 400
+- **⑤ 呼吸灯被轮询抹掉**：renderPoolLightsFromServer 每 3s 只 toggle("on")，把 calling/lit 全清。改为完整三态 `calling>on(live)>lit>pooled` 全部显式 toggle，轮询 3s→2s
+- **⑥ 点灯后整排灯瞬灭**：forceSwitchModel 乐观更新 remove("on") 清空所有灯。改为只迁移 lit 态，其他灯运行态不动
+- **⑦ 首页「正在使用模型」实时动态块**：对齐 APP 版 MainScreen 每 2s 轮询 activeNodeName。新增 #liveModelBox + .live-dot 三态 CSS + liveDotCalling 呼吸关键帧，四态：调用中(青色呼吸)/刚刚命中Ns前(绿实点)/点灯待命(空心绿边)/强制模型兜底
+- **实测（mock 计数法）**：① 设 brain=sensenova + active=glm-5.2 → mock 收到 `HIT model=glm-5.2`（点灯生效，brain 不再覆盖） ② 保护期设 0（过期）仍 `点灯模型精确命中：1::glm-5.2` ③ 管理员点灯清空 1 个 user:1:active_model_key（全站语义正确） ④ 点灯后 effectiveActive=pool[0]=glm-5.2，isLit 正确 ⑤ 三态 JS 单测：调用中/刚命中/点灯待命/全空 四分支全对 ⑥ AdminJs1 等 5 个文件 node --check 全过
+- **编译**：BUILD SUCCESSFUL 2m36s（首次因子注释缺 */ 失败一次，已修）
+- **PITFALLS**：新增 A69（brain抢解析权）/A70（能力分层挤点灯）/A71（反查不到静默退化）/A72（失败假成功）/A73（呼吸灯被轮询抹掉）/A74（整排灯瞬灭）
+
 ## ✅ v1.318.7（非推理端点本地终结 · 修「线上总是掉」的隐藏元凶）
 > 记录时间：2026-12-08 23:05 / 本地端到端验证通过，发布中
 - **① 入口终结（防护层1）**：`proxyRequest` 开头调 `handleLocalOnlyEndpoint`，只放行推理端点白名单（chat/completions、completions、messages、embeddings、rerank、moderations、audio、images、video、v1beta/models、responses）

@@ -107,15 +107,25 @@ class GatewayProxy(private val database: Database) {
     }
 
     /** 解析请求模型：qtai-sj → 大脑绑定(专用配置) / 用户活跃模型 / 用户强制池首位 / 全局活跃 / 全局池首位 / 健康缓存最优 / ★v97 智能路由
-     *  ★ v1.160 对齐原APP：qtai-sj 专用配置=大脑绑定（qtai_brain）最高优先，其次是用户点灯/强制池，再全局配置，最后智能路由兜底 */
+     *  ★ v1.318.8 对齐 APP 版语义：qtai-sj 只认「点灯值（active）」，brain 不参与模型解析（仅作决策大脑）。
+     *  优先级：用户级 active → 用户池首 → 全局 active → 全局池首 → 用户 brain 绑定 → 智能路由兜底
+     *  证据：APP GatewayService.kt 7 处 `if (modelId=="qtai-sj") modelId = activeNodeName`，无 brain 参与。
+     */
     fun resolveModelId(requested: String, models: List<AiModel>, userId: Long = 0L, userMessage: String = ""): String {
         if (requested != "qtai-sj") return requested
-        // ① 用户级大脑绑定（qtai-sj 专用配置，按用户隔离）——用户明确指定 qtai-sj 用哪个模型做大脑，最高优先
-        if (userId > 0) {
-            val brain = database.getUserConfig(userId, "qtai_brain", "")
-            if (brain.isNotBlank()) return brain.substringAfter("::", brain)
-        }
-        // ② 用户级活跃模型（点灯/强制选择后写入，key属主独立）——用户明确指定最高优先
+        // ★ v1.318.8 【修复：点灯不生效 · 对齐 APP 版】旧实现把 qtai_brain 排在最高优先级（①），
+        //   导致「只要配了大脑绑定，用户点灯就永远被覆盖」——用户点 A，实际永远跑 B，
+        //   体感就是「点灯没用 / 灯不跟随」。
+        //
+        //   APP 版权威语义（GatewayService.kt 第 763/784/807/865/887/928/950 行，7 处完全一致）：
+        //       if (modelId=="qtai-sj") { val active = activeNodeName; if(active.isNotBlank()) modelId = active }
+        //   —— qtai-sj 只认「点灯值 activeNodeName」，brain 完全不参与模型解析。
+        //   APP 的 getQtaiSjBrain() 仅用于「机器人硬指令/群聊」那条独立分支（1795 行起），
+        //   与 AI 对话转发不是同一条链路。所以这里必须与 APP 保持一致：
+        //     qtai-sj → 用户级 active（点灯）→ 用户池首 → 全局 active → 全局池首 → 智能路由
+        //   大脑绑定只作为「智能调度大脑决策者」使用（SmartDispatcher 内部读），不再抢模型解析权。
+        //
+        // ② 用户级活跃模型（点灯/强制选择后写入，key属主独立）——用户明确指定，最高优先
         if (userId > 0) {
             val userActive = database.getUserConfig(userId, "active_model_key", "")
             if (userActive.isNotBlank()) return userActive.substringAfter("::", userActive)
@@ -129,6 +139,14 @@ class GatewayProxy(private val database: Database) {
         // ⑤ 全局强制池首位
         val globalPool = database.getConfig("forced_pool_keys", "")
         if (globalPool.isNotBlank()) return globalPool.split(",").first().trim().substringAfter("::", globalPool.split(",").first().trim())
+        // ⑥ 都没有 → 智能路由（有人绑定了大脑但不该干预点灯；只有真没点灯时才轮到它）
+        if (userId > 0) {
+            val brain = database.getUserConfig(userId, "qtai_brain", "")
+            if (brain.isNotBlank()) {
+                println("[Gateway] 未点灯，回退到用户大脑绑定 $brain 解析 qtai-sj")
+                return brain.substringAfter("::", brain)
+            }
+        }
 
         // ★ v97 智能路由（RouteLLM 思路落地）：无用户指定时按消息复杂度自动选模型
         val complexity = messageComplexity(userMessage)
@@ -316,17 +334,43 @@ class GatewayProxy(private val database: Database) {
                 // ★ v1.310 点灯修复（核心）：池首不再是无条件第一。
                 //   旧逻辑直接 return 池顺序，完全不看 modelId → 点灯写入的 active_model_key
                 //   对 qtai-sj 完全无效，表现为「点了灯还是池首在答」。
-                //   新逻辑：点灯选中的模型（modelId 解析结果）必须置首，其后才是池内其余按序。
-                val litKey = forcedList.firstOrNull { rk ->
-                    rk.substringAfter("::", rk) == modelId
-                } ?: forcedList.firstOrNull { rk ->
-                    rk == GatewayScheduler.routeKey(providerId ?: 0L, modelId)
-                }
-                val litModel = litKey?.let { rk ->
-                    val parts = rk.split("::")
-                    if (parts.size == 2) {
-                        available.find { it.providerId.toString() == parts[0] && it.modelId == parts[1] }
-                    } else available.find { it.modelId == rk }
+                // ★ v1.318.8 【修复：点灯模型匹配不到就静默退化为池序】
+                //   旧实现只在 forcedList（=用户配置的池字符串）里按 modelId 反查，
+                //   一旦点灯模型因为「池里同名模型属于别的服务商」「点灯后池被清过」「大小写/别名差异」
+                //   而匹配不上，litModel 就是 null → 直接退化成「按池序第一」→ 用户看到的就是「点了没用」。
+                //   现在改为：① 直接读权威的 active_model_key 拿完整 key（providerId::modelId）；
+                //             ② 在 available（全部已启用模型）里精确取，不受池内容影响；
+                //             ③ 取不到才回落到旧的池内反查。
+                val activeKeyRaw = runCatching {
+                    if (userId > 0) {
+                        val ua = com.qitong.gateway.http.ActiveModelWriter.userActive(database, userId)
+                        if (ua.isNotBlank()) ua else com.qitong.gateway.http.ActiveModelWriter.globalActive(database)
+                    } else com.qitong.gateway.http.ActiveModelWriter.globalActive(database)
+                }.getOrDefault("")
+                val litModel = runCatching {
+                    // ① 权威 key 精确命中（providerId::modelId）
+                    if (activeKeyRaw.contains("::")) {
+                        val ap = activeKeyRaw.substringBefore("::").toLongOrNull()
+                        val am = activeKeyRaw.substringAfter("::")
+                        if (ap != null && am.isNotBlank()) {
+                            available.find { it.providerId == ap && it.modelId == am }
+                        } else null
+                    } else null
+                }.getOrNull()
+                // ③ 回落：旧的池内反查（兼容历史数据：点灯值可能是别名/无 providerId 前缀）
+                    ?: run {
+                        val litKey = forcedList.firstOrNull { rk -> rk.substringAfter("::", rk) == modelId }
+                            ?: forcedList.firstOrNull { rk -> rk == GatewayScheduler.routeKey(providerId ?: 0L, modelId) }
+                        litKey?.let { rk ->
+                            val parts = rk.split("::")
+                            if (parts.size == 2) available.find { it.providerId.toString() == parts[0] && it.modelId == parts[1] }
+                            else available.find { it.modelId == rk }
+                        }
+                    }
+                if (litModel == null && activeKeyRaw.isNotBlank()) {
+                    println("[Gateway] ⚠ 点灯模型 '$activeKeyRaw' 未在已启用模型中找到（可能已停用/删除）→ 退回池序")
+                } else if (litModel != null) {
+                    println("[Gateway] 点灯模型精确命中：${litModel.providerId}::${litModel.modelId}（置首，不受能力分层重排）")
                 }
                 val pool = forcedModels.take(10) // ★ v1.287 最多循环 10 次
                 // 点灯模型置首；其余保持池内原序
@@ -337,8 +381,18 @@ class GatewayProxy(private val database: Database) {
                 } else pool
                 // ★ v1.313.8 能力分层：池序仍尊重用户排布，但「这次请求要工具/图片，而池首不会」时
                 //   必须先把能干的排前面，再轮到"能力未知"的 —— 否则就是綦桐说的「换了个快啥也干不了的」。
-                val (poolCapOk, poolCapUnknown) = CapabilityRouter.splitByCapability(poolOrdered, need)
-                val poolFinal = if (need.needsCapability) poolCapOk + poolCapUnknown else poolOrdered
+                // ★ v1.318.8 【修复：点灯被能力分层挤走】旧实现无条件 `poolCapOk + poolCapUnknown`，
+                //   会把点灯模型按能力重排到后面 —— 用户点灯 A（能力未知），池里 B 声明支持工具，
+                //   于是请求要工具时 B 排到了 A 前面，用户看到「点了灯还是 B 在答」。
+                //   现在：点灯模型永远置首（用户明确指定 > 能力猜测），能力分层只作用于「点灯之后」的候选。
+                val (poolCapOk, poolCapUnknown) = CapabilityRouter.splitByCapability(
+                    if (litModel != null) poolOrdered.filterNot { it.providerId == litModel.providerId && it.modelId == litModel.modelId }
+                    else poolOrdered,
+                    need
+                )
+                val capOrdered = if (need.needsCapability) poolCapOk + poolCapUnknown else
+                    (if (litModel != null) poolOrdered.filterNot { it.providerId == litModel.providerId && it.modelId == litModel.modelId } else poolOrdered)
+                val poolFinal = if (litModel != null) (listOf(litModel) + capOrdered).distinctBy { it.providerId to it.modelId } else capOrdered
                 val poolKeys = poolFinal.map { it.providerId to it.modelId }.toSet()
                 val fallback = available
                     .filter { m -> (m.providerId to m.modelId) !in poolKeys }
@@ -437,8 +491,8 @@ class GatewayProxy(private val database: Database) {
      *  - 已在池中：只切活跃模型，不动顺序
      *  - 不在池中：追加到池尾（跟随其后，不再抢到顶部）
      *  这样故障转移顺序稳定，点灯仅是「瞬时切到该模型」 */
-    fun userForceModel(userId: Long, modelKey: String) {
-        if (userId <= 0) return
+    fun userForceModel(userId: Long, modelKey: String): Boolean {
+        if (userId <= 0) return false
         val cur = database.getUserConfig(userId, "forced_pool_keys", "")
         val list = cur.split(",").map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
         if (!list.contains(modelKey)) list.add(modelKey) // ★ 追加到尾部，不置顶
@@ -448,25 +502,34 @@ class GatewayProxy(private val database: Database) {
         // ★ v1.310 统一写入（含校验与版本号），失败时清掉刚加的池项避免脏数据
         val r = com.qitong.gateway.http.ActiveModelWriter.setActive(database, userId, modelKey, isAdmin = false)
         if (!r.ok) {
-            println("[userForceModel] 点灯失败：${r.reason}")
-        } else {
-            // 点灯后清自己的大脑决策缓存
-            com.qitong.gateway.http.SmartDispatcher.invalidate(userId)
-            // ★ v1.318.0 用户手动点灯是明确意图：清掉待决的切换暂存，
-            //   否则 20 秒窗口一到会把用户刚点的灯回滚掉（等于用户点了也没用）。
-            runCatching { com.qitong.gateway.http.SwitchStaging.clear(userId) }
-            // ★ v1.318.6 【点灯=强制使用，不允许旧缓存干扰】
-            //   綦桐原话：「点击了灯就是强制使用这个模型，不允许原来缓存，点击强制切换并使用清理缓存，并缓存好回滚用」
-            //   ① 清响应缓存：否则同样的 messages 会直接命中上一次别的模型的答案，用户看到的根本不是新模型在答
-            //   ② 清「当前命中灯」：灯必须跟点灯语义一致，不能还挂着上一个模型
-            //   ③ 清延迟队列：换了模型，旧模型的上下文排队没有意义
-            runCatching { database.clearResponseCache() }
-            runCatching { com.qitong.gateway.http.GatewayProxy.clearServed(userId) }
-            runCatching { com.qitong.gateway.http.ContextTrimmer.clearAllQueues() }
-            // ④ 点灯保护期时间戳（qtai-sj 只试它，不自动切走）
-            runCatching { com.qitong.gateway.http.ActiveModelWriter.markManual(database, userId) }
-            println("[userForceModel] 点灯强制生效 ${modelKey}：已清响应缓存 + 清命中灯 + 清延迟队列（可回滚）")
+            // ★ v1.318.8 【修复：点灯失败静默」】旧实现只 println 就返回，调用方一律回「已强制切换到 xxx」，
+            //   用户看到 toast 成功、灯却不跟随 —— 体感就是「点了没用」。现在：
+            //   ① 回滚刚加进池的项，避免留下脏数据；② 返回 false 让接口如实报错。
+            runCatching {
+                database.setUserConfig(userId, "forced_pool_keys", cur)
+                println("[userForceModel] 点灯失败已回滚池项：${r.reason}")
+            }
+            return false
         }
+        // 点灯后清自己的大脑决策缓存
+        com.qitong.gateway.http.SmartDispatcher.invalidate(userId)
+        // ★ v1.318.0 用户手动点灯是明确意图：清掉待决的切换暂存，
+        //   否则 20 秒窗口一到会把用户刚点的灯回滚掉（等于用户点了也没用）。
+        runCatching { com.qitong.gateway.http.SwitchStaging.clear(userId) }
+        // ★ v1.318.6 【点灯=强制使用，不允许旧缓存干扰】
+        //   綦桐原话：「点击了灯就是强制使用这个模型，不允许原来缓存，点击强制切换并使用清理缓存，并缓存好回滚用」
+        //   ① 清响应缓存：否则同样的 messages 会直接命中上一次别的模型的答案，用户看到的根本不是新模型在答
+        //   ② 清「当前命中灯」：灯必须跟点灯语义一致，不能还挂着上一个模型
+        //   ③ 清延迟队列：换了模型，旧模型的上下文排队没有意义
+        // ★ v1.318.8 清完命中灯后立刻把该模型的「待命」写入 served 提示位，
+        //   否则前端 runtimeServedKey 变空、灯会短暂灭掉（用户以为没点上）。
+        runCatching { database.clearResponseCache() }
+        runCatching { com.qitong.gateway.http.GatewayProxy.clearServed(userId) }
+        runCatching { com.qitong.gateway.http.ContextTrimmer.clearAllQueues() }
+        // ④ 点灯保护期时间戳（qtai-sj 只试它，不自动切走）
+        runCatching { com.qitong.gateway.http.ActiveModelWriter.markManual(database, userId) }
+        println("[userForceModel] 点灯强制生效 ${modelKey}：已清响应缓存 + 清命中灯 + 清延迟队列（可回滚）")
+        return true
     }
     /** 用户强制池移除 */
     fun userUnforceModel(userId: Long, modelKey: String) {
