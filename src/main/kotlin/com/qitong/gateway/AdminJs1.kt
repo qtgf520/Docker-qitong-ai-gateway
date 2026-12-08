@@ -570,6 +570,8 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
     '</div>',
     // ★ v1.125 系统动态 + 性能监控（首页一体，不再独立页）
     // ★ v1.315.0 正在调用（实时）：有在途请求才显示，全部结束自动消失
+    // ★ v1.318.0 切换暂存提示条：切换后 20 秒内没有下一次请求验证，就会回滚（对齐 APP 版 snapshot/commit/rollback）
+    '<div class="card" id="switchStageCard" style="display:none"><h3>🔀 切换暂存中</h3><div id="switchStageBody"></div></div>',
     '<div class="card" id="inflightCard" style="display:none"><h3>🟢 正在调用 <span id="inflightCountTag" style="font-size:12px;color:var(--muted)"></span></h3><div id="inflightBody"></div></div>',
     '<div class="card" id="perfCard"><h3>系统状态 · 实时监控</h3><div style="color:var(--muted);padding:10px;font-size:13px">加载中…</div></div>',
     '<div class="card"><h3>⚡ 系统动态</h3><div id="sysFeed" style="max-height:200px;overflow-y:auto;font-size:12.5px;color:var(--muted)">加载中…</div></div>',
@@ -721,10 +723,23 @@ function startInflight(){
     api('/api/status').then(function(r){
       if(r.code!==0 || !r.data) return;
       renderInflight(r.data.inflight || []);
+      if(typeof renderSwitchStage === 'function') renderSwitchStage(r.data.switchStage);
     });
   }
   tick();
   _inflightTimer = setInterval(tick, 1000);
+}
+// ★ v1.318.0 切换暂存提示条渲染：拿到 switchStage 就显示「从 X 切到 Y，还剩 N 秒等下一次请求验证」
+function renderSwitchStage(stg){
+  var card = $('switchStageCard'); if(!card) return;
+  var body = $('switchStageBody');
+  if(!stg || !stg.pending || !body){ card.style.display='none'; return; }
+  card.style.display='';
+  var from = esc(String(stg.fromKey||'').split('::').pop());
+  var to = esc(String(stg.toKey||'').split('::').pop());
+  var remain = Math.max(0, Math.round((stg.remainMs||0)/1000));
+  var win = Math.round((stg.windowMs||20000)/1000);
+  body.innerHTML = '<div style="font-size:13px;color:var(--muted);line-height:1.9">刚从 <b style="color:var(--text)">' + from + '</b> 切到 <b style="color:var(--cyan)">' + to + '</b><br>剩 <b style="color:var(--amber)">' + remain + 's</b> / 共 ' + win + 's：这段时间内有下一次请求打到新模型就确认，没有就自动回滚到 ' + from + '。</div>';
 }
 // ★ v1.166 系统动态实时流（更克制：只推重要事件、模型切换去重合并、样式低调不打扰；★ 先渲染历史记录再实时增量，刷新不丢）
 var _sysFeedTimer = null;

@@ -5478,6 +5478,23 @@ fun Application.moduleWeb(database: Database) {
                             }
                     ))
                     put("inflightCount", JsonPrimitive(com.qitong.gateway.http.InFlightTracker.count(if (isAdmin) 0L else viewerId)))
+                    // ★ v1.318.0 切换暂存（20 秒窗口）：null 表示当前没有待决切换
+                    put("switchStage", run {
+                        val snap = com.qitong.gateway.http.SwitchStaging.snapshotOf(if (isAdmin) 0L else viewerId)
+                        if (snap == null) JsonNull else buildJsonObject {
+                            snap.forEach { (k, v) ->
+                                when (v) {
+                                    null -> put(k, JsonNull)
+                                    is Boolean -> put(k, JsonPrimitive(v))
+                                    is Int -> put(k, JsonPrimitive(v))
+                                    is Long -> put(k, JsonPrimitive(v))
+                                    is Double -> put(k, JsonPrimitive(v))
+                                    else -> put(k, JsonPrimitive(v.toString()))
+                                }
+                            }
+                        }
+                    })
+                    put("switchStageWindowMs", JsonPrimitive(com.qitong.gateway.http.SwitchStaging.STAGE_TIMEOUT_MS))
                     put("modelFailoverThreshold", JsonPrimitive(database.getConfig("model_failover_threshold", "20").trim().toIntOrNull() ?: 20))
                     // ★ v1.174 Agent 实时运行状态（沙盒可视化；管理员看全部，普通用户看自己的）
                     put("agentRuns", JsonArray(
@@ -5728,6 +5745,9 @@ fun Application.moduleWeb(database: Database) {
                         .filter { it.isNotBlank() },
                     "inflightActiveCount" to com.qitong.gateway.http.InFlightTracker.count(if (isAdmin) 0L else u.id),
                     "brainEnabled" to com.qitong.gateway.http.SmartDispatcher.isEnabled(database, u.id),
+                    // ★ v1.318.0 切换暂存（20 秒窗口）：前端据此显示「切换暂存中，N 秒内没有下一次请求就回滚」
+                    "switchStage" to com.qitong.gateway.http.SwitchStaging.snapshotOf(if (isAdmin) 0L else u.id),
+                    "switchStageWindowMs" to com.qitong.gateway.http.SwitchStaging.STAGE_TIMEOUT_MS,
                 ),
                 "ok",
             )

@@ -438,6 +438,9 @@ class GatewayProxy(private val database: Database) {
         } else {
             // 点灯后清自己的大脑决策缓存
             com.qitong.gateway.http.SmartDispatcher.invalidate(userId)
+            // ★ v1.318.0 用户手动点灯是明确意图：清掉待决的切换暂存，
+            //   否则 20 秒窗口一到会把用户刚点的灯回滚掉（等于用户点了也没用）。
+            runCatching { com.qitong.gateway.http.SwitchStaging.clear(userId) }
         }
     }
     /** 用户强制池移除 */
@@ -569,6 +572,19 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         // ★ v1.115 并发安全：改用局部变量+参数传递（原全局 volatile 在万人并发流式响应期间会被其他请求覆盖→按密钥统计串号/不同步）
         val apiKeyLabel = try { call.attributes[ApiKeyLabelKey] } catch (_: Exception) { "" }
         currentApiKeyLabel = apiKeyLabel  // 保留全局供其他读取点兼容
+        // ★ v1.318.0 切换暂存窗口（20 秒）检查点：放在「下一次请求发起」这一刻。
+        //   为什么放这里而不是定时器：定时器会在用户盯着页面时偷偷把灯改回去，观感是灯自己乱跳；
+        //   放在请求入口，回滚永远发生在有真实流量要进来的时刻，语义就是
+        //   「上一次切换在 20 秒内没有被下一轮流量验证，就撤销它」。
+        val probedRollbackKey = runCatching { SwitchStaging.pollStale(ownerId) }.getOrNull()
+        if (!probedRollbackKey.isNullOrBlank()) {
+            rememberServed(ownerId, probedRollbackKey)
+            runCatching {
+                database.addGatewayLog("switch", "切换未被验证 → 回滚 ${probedRollbackKey.substringAfter("::", probedRollbackKey)}（${SwitchStaging.STAGE_TIMEOUT_MS / 1000}s 内无下一次请求）")
+            }
+        }
+        // 本轮请求开始前「正在生效」的模型 key：用于判断这一次是否会构成一次新的切换
+        val keyAtRequestStart = runCatching { servedKeyOf(ownerId) }.getOrDefault("")
         val ownerUserRaw = if (ownerId > 0) database.getUserById(ownerId) else null
         // ★ v1.136 套餐到期自动降级：过期套餐视为 free
         val ownerUser: User? = if (ownerUserRaw != null && ownerUserRaw.role != "admin" && ownerUserRaw.plan != "free" && ownerUserRaw.planExpireAt > 0 && ownerUserRaw.planExpireAt < System.currentTimeMillis()) {
@@ -898,6 +914,18 @@ val targetModel = usedList[idx]
                     // 记录实际命中的模型，首页灯跟随它
                     // ★ v1.315.0 同时写全局与用户级（首页按登录用户隔离展示）
                     rememberServed(ownerId, "${targetModel.providerId}::${targetModel.modelId}")
+                    // ★ v1.318.0 切换暂存 / 确认（对齐 APP 版 snapshotSwitch / commitSwitch）：
+                    //   · 本次命中的模型与请求发起时在用的模型不同 → 这是一次真实切换，先暂存「旧模型」，
+                    //     20 秒内如果下一次请求是发往同一个新模型（说明切换被验证）→ 由下一次请求的 commit 确认；
+                    //   · 本次命中的模型 == 请求发起时在用的模型 → 说明这次切换被下一轮流量验证了，确认它。
+                    runCatching {
+                        val nowKey = "${targetModel.providerId}::${targetModel.modelId}"
+                        if (keyAtRequestStart.isNotBlank() && keyAtRequestStart != nowKey) {
+                            SwitchStaging.snapshotSwitch(ownerId, keyAtRequestStart, nowKey, "failover")
+                        } else if (keyAtRequestStart == nowKey) {
+                            SwitchStaging.commitSwitch(ownerId)
+                        }
+                    }
                     // ★ v1.172 预测式预热：实际命中模型切换完成，登记（统计预热命中 + 清空预热态，为下一轮思考预热腾位）
                     runCatching { com.qitong.gateway.http.PredictivePrewarm.notifySwitchCompleted(lastServedKey) }
                     // ★ v1.160 系统动态持久化：记录模型切换（去重：与上一条相同不重复记）

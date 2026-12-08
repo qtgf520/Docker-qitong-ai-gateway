@@ -1,3 +1,13 @@
+## ✅ v1.318.0（切换暂存 · 20 秒窗口等下一次请求验证）
+> 记录时间：2026-12-08 02:36 / 本地端到端三路径验证通过，待发布
+- **新增 `SwitchStaging.kt`**：snapshotSwitch / commitSwitch / rollbackSwitch / pollStale / snapshotOf，`STAGE_TIMEOUT_MS = 20_000L`
+- **接入点**：`proxyRequest` 入口 pollStale（超窗回滚）；成功分支按「本轮命中 vs 请求发起时在用」决定 snapshot 还是 commit；`userForceModel` 点灯清空暂存
+- **对外字段**：`/api/status` 与 `/api/gateway/forced-pool/status` 增 `switchStage`（fromKey/toKey/ageMs/windowMs/remainMs/reason/pending）+ `switchStageWindowMs`
+- **前端**：首页新增 `switchStageCard` 🔀 切换暂存中，`renderSwitchStage()` 跟着 1s 轮询刷新
+- **实测三路径**：① 暂存 `9001::ma → 9002::mb`（windowMs=20000, remainMs=18992）② 等 28.6s 无请求 → 下次请求发起时回滚 `mb → ma` ③ 窗口内（19.4s）再发请求 → `确认切换`，switchStage 变 null
+- **页面 JS**：html 542,159 / js 490,917 / node --check rc=0
+- **PITFALLS**：新增 A42（切换成功一次就永久生效）/A43（定时器回滚导致灯乱跳）/A44（10 秒窗口太短）/A45（$? 取到 tail 退出码）
+
 ## ✅ v1.317.0（绿灯三态对齐 APP 版 + qtai-sj 大脑真正懂事 · 已构建/已验证/本地全绿）
 > 记录时间：2026-12-08 01:45 / 本地端到端三态验证通过，待发布
 - **① 绿灯三态**：`.pool-dot.calling`（青色脉冲=此刻在跑）/ `.pool-dot.on`（实心绿=30 秒内命中）/ `.pool-dot.lit`（空心绿边=点灯待命）；优先级 inflight > 30s 命中 > 点灯
