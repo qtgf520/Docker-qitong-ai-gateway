@@ -1159,8 +1159,8 @@ window.editProvider = function(id){
    // ★ v1.299 1. 上下文设置
    '<div class="card" style="background:var(--inset);margin-top:10px;padding:12px"><h3 style="margin:0 0 8px;font-size:14px">① 上下文设置</h3>'+
     '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">上下文长度：建议设为您日常使用的最大值。最大上下文长度：建议设为模型 API 支持的最大值。上下文达到阈值时由客户端自动压缩，防止超限。上下文并非越大越好。</div>'+
-    '<div class="form-row"><label>上下文长度（k tokens）</label><input id="pvCtxLen" class="input" type="number" value="'+((p.contextLen||0)>0?Math.round((p.contextLen)/1000):10)+'"><small style="color:var(--muted)">模型记忆对话长度（k tokens），默认 10</small></div>'+
-    '<div class="form-row"><label>最大上下文长度（k tokens）</label><input id="pvMaxCtxLen" class="input" type="number" value="'+((p.maxContextLen||0)>0?Math.round((p.maxContextLen)/1000):128)+'"><small style="color:var(--muted)">模型 API 支持的最大上下文（k tokens），默认 128</small></div>'+
+    '<div class="form-row"><label>最大上下文长度（k tokens）</label><input id="pvCtxLen" class="input" type="number" value="'+(((((p.maxContextLen||0)||(p.contextLen||0)))>0)?Math.round((((p.maxContextLen||0)||(p.contextLen||0)))/1000):128)+'"><small style="color:var(--muted)">该服务商模型支持的最大上下文（k tokens），默认 128。超出的历史会被自动裁剪（丢最旧、保 system 与本次提问）</small></div>'+
+    '
    '</div>'+
    // ★ v1.299 2. 模型参数设置
    '<div class="card" style="background:var(--inset);margin-top:10px;padding:12px"><h3 style="margin:0 0 8px;font-size:14px">② 模型参数设置</h3>'+
@@ -1195,7 +1195,9 @@ openModal(id ? '编辑服务商' : '添加服务商', html, function(){
    gpAdd('presence_penalty','pvPresPen','pvPresPenEn');
    gpAdd('repetition_penalty','pvRepPen','pvRepPenEn');
    var body = { id: id||0, name:$('pvName').value.trim(), type:$('pvType').value, baseUrl:$('pvUrl').value.trim(), port:$('pvPort').value.trim(), apiKey:$('pvKey').value.trim(), chatPath:$('pvPath').value.trim(), customId:$('pvCid').value.trim(), isEnabled:$('pvEnabled').checked, isPublic:$('pvPublic').checked,
-    contextLen: (parseInt($('pvCtxLen').value)||0)*1000, maxContextLen: (parseInt($('pvMaxCtxLen').value)||0)*1000,
+    // ★ v1.316.0 合并为一个字段：contextLen 与 maxContextLen 语义重复且常配不一致，
+            //   现在只保留 maxContextLen（真正用于转发/裁剪的那个），contextLen 同步写同值兼容旧逻辑。
+            contextLen: (parseInt($('pvCtxLen').value)||0)*1000, maxContextLen: (parseInt($('pvCtxLen').value)||0)*1000,
     genParams: JSON.stringify(gp), rateLimitRpm: parseInt($('pvRpm').value)||0, maxConcurrency: parseInt($('pvConcurrency').value)||0,
     keyPoolEnabled: $('pvKeyPoolEn')&&$('pvKeyPoolEn').checked, keyPool: $('pvKeyPool')?$('pvKeyPool').value.trim():'' };
    if(!body.name || !body.baseUrl){ toast('请填写名称和Base URL', false); return; }

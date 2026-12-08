@@ -1027,8 +1027,8 @@ val targetModel = usedList[idx]
             // max_tokens：若模型支持上下文且未指定，用 genParams；否则按配置
             enabledMap.forEach { (k, v) ->
                 if (k == "max_tokens") {
-                    // 上下文上限收缩：不超过服务商 maxContextLen - 输入估算（粗略，防超限）
-                    val ctxCap = provider.maxContextLen
+                    // 上下文上限收缩：不超过服务商上下文上限（v1.316 起两字段合并，contextLen 作旧数据兜底）
+                    val ctxCap = if (provider.maxContextLen > 0) provider.maxContextLen else provider.contextLen
                     val req = runCatching { v.jsonPrimitive.content.toLong() }.getOrNull() ?: 0L
                     val finalMax = if (ctxCap > 0 && req > ctxCap) ctxCap else req
                     if (finalMax > 0) mutable["max_tokens"] = JsonPrimitive(finalMax)
@@ -1176,8 +1176,29 @@ val targetModel = usedList[idx]
             poolKeys[(Math.random() * poolKeys.size).toInt().coerceIn(0, poolKeys.size - 1)]
         else provider.apiKey
 
+        // ★ v1.316.0 【关键修复】转发前按模型上下文裁剪输入。
+        //   之前 body 从不裁剪，20 万 token 的历史原样发给 20 万窗口的上游 → 必然 400：
+        //   "maximum context length is 200000 tokens. However, your prompt contains at least 200001 input tokens"。
+        //   现在超预算就先丢最旧历史、必要时截断最后一条，保住 system 与本次提问。
+        val genParamsMaxOut = runCatching {
+            val root = json.parseToJsonElement(provider.genParams).jsonObject
+            val mt = root["max_tokens"]?.jsonObject
+            val en = mt?.get("enabled")?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
+            if (en) mt?.get("value")?.jsonPrimitive?.content?.toIntOrNull() ?: 0 else 0
+        }.getOrDefault(0)
+        val trimRes = runCatching {
+            ContextTrimmer.trim(finalBody, targetModel, provider.maxContextLen, genParamsMaxOut)
+        }.getOrElse { ContextTrimmer.Result(finalBody) }
+        if (trimRes.trimmed) {
+            println("[Gateway] 上下文裁剪 ${targetModel.providerId}::${targetModel.modelId} " +
+                "≈${trimRes.estBefore}→${trimRes.estAfter}tok（预算${trimRes.budget}，丢${trimRes.droppedMessages}条${if (trimRes.note.isNotBlank()) "，${trimRes.note}" else ""}）")
+        } else if (trimRes.note.isNotBlank() && trimRes.note != "非 messages 接口，跳过裁剪") {
+            println("[Gateway] 上下文未裁剪 ${targetModel.providerId}::${targetModel.modelId}：${trimRes.note}")
+        }
+        val bodyAfterTrim = trimRes.body
+
         // ★ v1.299 注入服务商级生成参数 + 上下文长度（仅对启用的参数键生效）
-        val finalBodyStr = applyProviderGenParams(provider, finalBody, targetModel)
+        val finalBodyStr = applyProviderGenParams(provider, bodyAfterTrim, targetModel)
         val req = okhttp3.Request.Builder()
             .url("$upstreamUrl$targetPath")
             .post(finalBodyStr.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
@@ -1187,15 +1208,62 @@ val targetModel = usedList[idx]
             }
             .build()
 
-        val response = withContext(Dispatchers.IO) { runCatching { client.newCall(req).execute() }.getOrNull() }
+        var response = withContext(Dispatchers.IO) { runCatching { client.newCall(req).execute() }.getOrNull() }
             ?: return false
 
-        val isSuccess = response.isSuccessful
+        // ★ v1.316.0 isSuccess 必须可重算：上下文超限重试成功后 response 会换成 r2，
+        //   若沿用重试前的旧值，会把「重试成功」误判成失败（本轮实测踩过：日志出现「上游失败 code=200」）。
+        var isSuccess = response.isSuccessful
         recordTraffic(upload = uploadBytes)
         // ★ v1.265 供故障转移读取真实上游状态码（用于失败分类冷却：429/5xx/401 区分）
         lastUpstreamCode = response.code
         if (!isSuccess) {
-            println("[Gateway] 上游返回非2xx: ${provider.id}::${targetModel.modelId} code=${response.code} body=${runCatching { response.peekBody(200).string() }.getOrNull()?.take(120)}")
+            val errPreview = runCatching { response.peekBody(400).string() }.getOrNull().orEmpty()
+            println("[Gateway] 上游返回非2xx: ${provider.id}::${targetModel.modelId} code=${response.code} body=${errPreview.take(160)}")
+            // ★ v1.316.0 上下文超限兜底重试：模型声明的窗口可能小于上游真实限制（或估算偏小），
+            //   上游明确报 context_length / maximum context 超限时，按「更小预算」强制再裁一次并立即重试一次。
+            //   这样做的好处：用户不会看到那条英文 400 报错，而是一次自动恢复。
+            if (response.code == 400 || response.code == 413) {
+                val low = errPreview.lowercase()
+                val ctxOver = low.contains("context length") || low.contains("maximum context") ||
+                    low.contains("prompt is too long") || low.contains("input tokens")
+                if (ctxOver) {
+                    runCatching { response.close() }
+                    println("[Gateway] 判定上游上下文超限 → 强制收缩预算后重试一次")
+                    val shrink = (targetModel.contextWindow.toLong().takeIf { it > 0 }
+                        ?: provider.maxContextLen.takeIf { it > 0 } ?: 0L)
+                    val retryBudgetCap = if (shrink > 0) (shrink * 0.6).toLong() else 0L
+                    val retryBody = runCatching {
+                        ContextTrimmer.forceFit(finalBody, retryBudgetCap)
+                    }.getOrNull()
+                    if (retryBody != null) {
+                        // 重试请求复用同一套参数注入（不再二次裁剪，已经强裁过）
+                        val retryFinal = runCatching { applyProviderGenParams(provider, retryBody, targetModel) }.getOrDefault(retryBody)
+                        val retryReq = okhttp3.Request.Builder()
+                            .url("$upstreamUrl$targetPath")
+                            .post(retryFinal.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
+                            .apply {
+                                if (!effectiveKey.isNullOrBlank()) header("Authorization", "Bearer $effectiveKey")
+                                if (stream) header("Accept", "text/event-stream")
+                            }
+                            .build()
+                        val r2 = withContext(Dispatchers.IO) { runCatching { client.newCall(retryReq).execute() }.getOrNull() }
+                        if (r2 != null && r2.isSuccessful) {
+                            // ★ 重试成功：用 r2 覆盖 response 引用，让下方同一套成功处理逻辑接手
+                            lastUpstreamCode = r2.code
+                            println("[Gateway] 收缩重试成功 code=${r2.code} → 继续走成功分支")
+                            response = r2
+                            isSuccess = true   // 重算：否则下方仍按失败处理
+                        } else {
+                            println("[Gateway] 收缩重试仍失败 code=${r2?.code} body=${r2?.let { runCatching { it.peekBody(160).string() }.getOrNull() }}")
+                            r2?.let { runCatching { it.close() } }
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
+                }
+            }
         }
 
         if (isSuccess) {

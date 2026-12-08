@@ -346,3 +346,20 @@
 - **根因**：JS 里写 `st.runtimeActiveMid || st.runtimeActive`，但后端 `/api/status` 从未输出 `runtimeActiveMid`（只有 `runtimeActive` / `runtimeActiveKey`）。undefined 落在 `||` 左边，虽然后备值能兜住，但同一段里的其它判断（如叠加服务商名）全按空值走，实际显示逻辑与设计不符。
 - **修法（v1.315.0）**：改读 `runtimeActive` + `runtimeActiveKey`，从中拆出 providerId 显示「P1 / model」。
 - **必查**：改前端展示逻辑前，先用 `/api/status` 真实响应打印一遍 key 列表，确认字段名真的存在（`grep` 后端 put( 的名字比对），不要凭记忆写。
+
+## A34 · 上下文只用来「选模型」，从不用来「裁请求」→ 20 万 token 原样发给 20 万窗口，必然 400
+
+- **症状**：上游回 `This model's maximum context length is 200000 tokens. However, your prompt contains at least 200001 input tokens... Please reduce the length of the input prompt. (parameter=input_tokens, value=200001)`。
+- **根因（两层）**：
+  1. `CapabilityRouter.contextFits` 只参与**排序**（把装不下的模型剔出候选），但 `bodyStr` 从头到尾没被裁剪过，选出来的模型照样收到超限请求。
+  2. `applyProviderGenParams` 里只对 `max_tokens` 做了 `ctxCap` 收缩（限制输出），与输入无关。
+- **修法（v1.316.0）**：新增 `ContextTrimmer`，在 `forwardToUpstream` 里转发前按「模型 contextWindow × 0.90 − 预留输出」算预算；超出就 **保 system + 保最后一条 → 丢最旧中间历史 → 仍超则截断最后一条文本**。日志打印 `≈367876→159997tok（预算N，丢M条）`。
+- **追加防线**：上游 400/413 且报文含 `context length` / `maximum context` / `input tokens` → `forceFit` 强裁（×0.6 再 ×0.5）后自动重试一次。注意 `isSuccess` 必须在重试后重算，否则会「重试成功却判失败」。
+- **必查**：凡是有 `contextWindow` 的配置项，都要追问「它到底影响路由、输出、还是输入？」三者经常只做了一两个。
+
+## A35 · 两个「上下文长度」字段并存，语义重复且常配不一致
+
+- **症状**：服务商编辑页同时有「上下文长度」和「最大上下文长度」，用户不知道填哪个，两边填不一样就出现诡异行为（配置显示的与实际生效的不是同一个）。
+- **根因**：`contextLen` 与 `maxContextLen` 并存，代码里只有 `maxContextLen` 参与 `max_tokens` 收缩，`contextLen` 几乎没被用 —— 填了等于没填。
+- **修法（v1.316.0）**：界面只保留「最大上下文长度」（绑 `pvCtxLen`），保存时 `contextLen` 与 `maxContextLen` 同步写同值；`AdminApi` 读取时优先 `maxContextLen`，为空则回落旧的 `contextLen`，历史数据无缝迁移。
+- **必查**：同一语义出现两个字段名，八成是历史遗留没收敛，先查「哪个真的被读」，只留那个。

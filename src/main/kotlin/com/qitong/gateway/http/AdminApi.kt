@@ -267,8 +267,13 @@ private fun providerToMap(p: Provider) = mapOf(
             ownerId = ownerId,
             isPublic = body["isPublic"]?.let { parseBool(it) } ?: false,
             // ★ v1.299 服务商高级配置
-            contextLen = body["contextLen"]?.jsonPrimitive?.content?.toLongOrNull() ?: (existing?.contextLen ?: 0L),
-            maxContextLen = body["maxContextLen"]?.jsonPrimitive?.content?.toLongOrNull() ?: (existing?.maxContextLen ?: 0L),
+            // ★ v1.316.0 上下文合并：只认 maxContextLen（真正参与转发与裁剪的值），contextLen 同步写同值
+            contextLen = body["maxContextLen"]?.jsonPrimitive?.content?.toLongOrNull()
+                ?: body["contextLen"]?.jsonPrimitive?.content?.toLongOrNull()
+                ?: (existing?.maxContextLen?.takeIf { it > 0 } ?: (existing?.contextLen ?: 0L)),
+            maxContextLen = body["maxContextLen"]?.jsonPrimitive?.content?.toLongOrNull()
+                ?: body["contextLen"]?.jsonPrimitive?.content?.toLongOrNull()
+                ?: (existing?.maxContextLen?.takeIf { it > 0 } ?: (existing?.contextLen ?: 0L)),
             genParams = body["genParams"]?.jsonPrimitive?.content ?: (existing?.genParams ?: ""),
             rateLimitRpm = body["rateLimitRpm"]?.jsonPrimitive?.content?.toIntOrNull() ?: (existing?.rateLimitRpm ?: 0),
             maxConcurrency = body["maxConcurrency"]?.jsonPrimitive?.content?.toIntOrNull() ?: (existing?.maxConcurrency ?: 0),
