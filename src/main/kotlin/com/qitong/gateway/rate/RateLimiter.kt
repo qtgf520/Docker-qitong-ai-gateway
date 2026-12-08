@@ -6,11 +6,27 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * API 限流器 —— 防刷防滥用（复用现有架构，轻量内存实现）
- * 1) QPS 限流：每秒每 Key 最多 N 次（默认 60，可配 user:{id}:rate_qps）
- * 2) 每日配额：每 Key 每日最多 M 次调用（默认 10000，可配 user:{id}:rate_daily）
- * 管理员 / 本地请求不限流
+ *
+ * ★ v1.318.5 【对齐 APP 版：默认不限制】
+ *   APP 版从不拿限流去拦自己的正常对话，Docker 版旧实现给了一堆硬编码默认值
+ *   （QPS 60 / 每日 10000 / RPM 600 / TPM 100000），配置为空就套默认 → 长对话几轮就撞 TPM 10 万，
+ *   用户看到的就是「聊着聊着突然掉线」。綦桐原话：「把服务商和模型限额搞一个开关，默认不限制，学 APP，APP 不断但线上总是掉」。
+ *
+ *   现在的语义：
+ *   - 【总开关】gateway_config.limits_enforced 默认 false = 完全不拦（谁都拦不住）；
+ *     只有管理员显式打开，限流规则才生效。
+ *   - 【默认值全归零】QPS/每日/RPM/TPM 缺省一律 0 = 不限，不再偷偷套默认值。
+ *   - 管理员 / 本地请求永远不限。
+ *
+ * 1) QPS 限流：每秒每 Key 最多 N 次（0=不限，可配 user:{id}:rate_qps）
+ * 2) 每日配额：每 Key 每日最多 M 次调用（0=不限，可配 user:{id}:rate_daily）
+ * 3) RPM / TPM：分钟级请求数与 token 数（0=不限）
  */
 object RateLimiter {
+
+    /** ★ v1.318.5 总开关：默认关闭 = 完全不限（对齐 APP 版） */
+    fun enforced(database: Database): Boolean =
+        runCatching { database.getConfig("limits_enforced", "false").toBoolean() }.getOrDefault(false)
 
     private class Bucket {
         val window = LongArray(60)  // 每秒计数（环形秒窗）
@@ -121,10 +137,13 @@ object RateLimiter {
     fun check(database: Database, apiKey: String, ownerId: Long, isAdmin: Boolean): String? {
         if (isAdmin) return null
         if (ownerId <= 0) return null
+        // ★ v1.318.5 总开关：默认关闭 = 完全不限（对齐 APP 版，「默认不限制」）
+        //   只有管理员在后台显式打开，限流规则才生效。
+        if (!enforced(database)) return null
 
-        // 读取用户限流配置（未配置用默认值）
-        val qpsLimit = database.getUserConfig(ownerId, "rate_qps", "").toIntOrNull() ?: 60
-        val dailyLimit = database.getUserConfig(ownerId, "rate_daily", "").toIntOrNull() ?: 10000
+        // 读取用户限流配置（未配置用默认值；★ v1.318.5 默认全部 0 = 不限，不再偷偷套 60/10000/600/100000）
+        val qpsLimit = database.getUserConfig(ownerId, "rate_qps", "").toIntOrNull() ?: 0
+        val dailyLimit = database.getUserConfig(ownerId, "rate_daily", "").toIntOrNull() ?: 0
         if (qpsLimit <= 0 && dailyLimit <= 0) return null  // 配置为0=不限
 
         val b = bucket(apiKey)
@@ -137,13 +156,14 @@ object RateLimiter {
         if (dailyLimit > 0 && b.daily.get() >= dailyLimit) {
             return "今日调用已达上限（$dailyLimit 次），请明天再试或联系管理员提升配额"
         }
-        // ★ v1.125 RPM 检查（每分钟请求数，默认 600）
-        val rpmLimit = database.getUserConfig(ownerId, "rate_rpm", "").toIntOrNull() ?: 600
+        // ★ v1.125 RPM 检查（每分钟请求数，★ v1.318.5 默认 0 = 不限）
+        val rpmLimit = database.getUserConfig(ownerId, "rate_rpm", "").toIntOrNull() ?: 0
         if (rpmLimit > 0) {
             if (rpmInWindow(b) >= rpmLimit) return "请求过于频繁（每分钟限 $rpmLimit 次），请稍后再试"
         }
-        // ★ v1.125 TPM 检查（每分钟 token 数，默认 100000）
-        val tpmLimit = database.getUserConfig(ownerId, "rate_tpm", "").toIntOrNull() ?: 100000
+        // ★ v1.125 TPM 检查（每分钟 token 数，★ v1.318.5 默认 0 = 不限）
+        //   旧默认 100000 是「聊着聊着掉线」的元凶之一：长上下文对话几轮就把 10 万 token 打满。
+        val tpmLimit = database.getUserConfig(ownerId, "rate_tpm", "").toIntOrNull() ?: 0
         if (tpmLimit > 0) {
             if (tpmInWindow(b) >= tpmLimit) return "Token 用量已达每分钟上限（$tpmLimit），请稍后再试"
         }
@@ -163,4 +183,73 @@ object RateLimiter {
     fun reset(apiKey: String) {
         buckets.remove(apiKey)
     }
+
+    // ============ ★ v1.318.5 服务商级限额（rate_limit_rpm / max_concurrency）实际执行 ============
+    //
+    // 背景：这两个字段早就在 providers 表和后台表单里，但全工程从未读取执行 —— 纯摆设。
+    //      綦桐要求「把服务商和模型限额搞一个开关，默认不限制」，所以这里的语义是：
+    //      · limits_enforced=false（默认）→ 直接放行，一次判断都不多做
+    //      · limits_enforced=true 且 rate_limit_rpm>0 → 按服务商维度做分钟窗限流
+    //      · limits_enforced=true 且 max_concurrency>0 → 按服务商维度做并发闸门
+
+    private val providerMinWindow = ConcurrentHashMap<Long, LongArray>()
+    private val providerLastMin = ConcurrentHashMap<Long, Long>()
+    private val providerInflight = ConcurrentHashMap<Long, AtomicLong>()
+
+    /** 服务商分钟窗计数（跨进程单实例内存实现，重启归零可接受） */
+    private fun providerRpmCount(providerId: Long): Long {
+        val nowMin = System.currentTimeMillis() / 60_000
+        val arr = providerMinWindow.getOrPut(providerId) { LongArray(60) }
+        synchronized(arr) {
+            val last = providerLastMin.getOrDefault(providerId, nowMin)
+            if (nowMin != last) {
+                val diff = ((nowMin - last) % 60).toInt().coerceIn(0, 59)
+                for (i in 0 until diff) arr[((last + 1 + i) % 60).toInt()] = 0
+                providerLastMin[providerId] = nowMin
+            }
+            var sum = 0L
+            for (i in 0 until 60) sum += arr[((nowMin - i) % 60).toInt()]
+            return sum
+        }
+    }
+
+    private fun providerRpmInc(providerId: Long) {
+        val nowMin = System.currentTimeMillis() / 60_000
+        val arr = providerMinWindow.getOrPut(providerId) { LongArray(60) }
+        synchronized(arr) { arr[(nowMin % 60).toInt()]++ }
+    }
+
+    /**
+     * 上游调用前闸门：检查服务商 RPM 与并发上限。
+     * @return null=放行；非 null=拒绝原因
+     * 注意：调用方拿到 null 之后**必须**在 finally 里调 [releaseProvider] 释放并发名额。
+     */
+    fun acquireProvider(database: Database, providerId: Long, rpmLimit: Int, maxConcurrency: Int): String? {
+        // 总开关关闭（默认）→ 完全不拦
+        if (!enforced(database)) return null
+        if (rpmLimit <= 0 && maxConcurrency <= 0) return null
+
+        if (rpmLimit > 0 && providerRpmCount(providerId) >= rpmLimit) {
+            return "服务商每分钟请求数已达上限（$rpmLimit 次），请稍后再试"
+        }
+        if (maxConcurrency > 0) {
+            val cur = providerInflight.getOrPut(providerId) { AtomicLong(0) }
+            if (cur.get() >= maxConcurrency) {
+                return "服务商并发已达上限（$maxConcurrency 个），请稍后再试"
+            }
+            cur.incrementAndGet()
+        }
+        if (rpmLimit > 0) providerRpmInc(providerId)
+        return null
+    }
+
+    /** 释放服务商并发名额（acquireProvider 放行后必须调用） */
+    fun releaseProvider(database: Database, providerId: Long, maxConcurrency: Int) {
+        if (maxConcurrency <= 0) return
+        if (!enforced(database)) return
+        providerInflight[providerId]?.let { if (it.get() > 0) it.decrementAndGet() }
+    }
+
+    /** 当前服务商并发占用（供状态展示/排障） */
+    fun providerInflightOf(providerId: Long): Long = providerInflight[providerId]?.get() ?: 0L
 }

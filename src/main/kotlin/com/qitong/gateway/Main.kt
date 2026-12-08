@@ -5526,6 +5526,11 @@ fun Application.moduleWeb(database: Database) {
                         put("candidatesCount", JsonPrimitive(pw["candidatesCount"] as? Int ?: 0))
                         put("contextModel", JsonPrimitive(pw["contextModel"] as? String ?: ""))
                     })
+                    // ★ v1.318.5 限额总开关状态（默认 false = 不限制，对齐 APP 版）
+                    put("limits", buildJsonObject {
+                        put("enforced", JsonPrimitive(com.qitong.gateway.rate.RateLimiter.enforced(database)))
+                        put("speedMinIntervalMin", JsonPrimitive(database.getConfig("speed_min_interval_min", "10")))
+                    })
                     // 自动测速：管理员=全局；用户=自己的
                     val autoSpeedStr = if (isAdmin) {
                         database.getConfig("auto_speedtest", "false")

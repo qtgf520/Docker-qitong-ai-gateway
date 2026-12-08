@@ -620,13 +620,53 @@ object GatewayScheduler {
     /**
      * 串行测速所有启用模型（对齐原APP：逐个串行，500ms 间隔防限流）
      * 三指标全部写入 healthCache
+     *
+     * ★ v1.318.5 【修「线上总是掉线」的主要根因之一】
+     *   旧实现任何调用方都能随时触发一轮全量测速：每个用户各自的 auto_speedtest 定时器、
+     *   qtai-sj 线路管家、请求内联触发……几路并发跑同一批模型，上游配额被打光，
+     *   真实业务请求撞 429 直接掉线。綦桐：「学 APP，APP 不断但线上总是掉」。
+     *   现在两道闸：
+     *     ① 全局互斥：同一时刻只允许一轮全量测速在跑（后到的直接拿现有缓存，不排队、不重跑）
+     *     ② 最小间隔：非 force 情况下，两轮全量测速之间至少间隔 minIntervalMs（默认 10 分钟）
      */
+    private val refreshMutex = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    @Volatile
+    private var lastFullRefreshAt: Long = 0L
+
+    /** 全站测速最小间隔（分钟，可配 speed_min_interval_min，默认 10） */
+    private fun minRefreshIntervalMs(database: Database): Long {
+        val min = runCatching { database.getConfig("speed_min_interval_min", "10").trim().toInt() }.getOrDefault(10)
+        return min.coerceIn(1, 240) * 60_000L
+    }
+
     suspend fun refreshHealthCache(database: Database, force: Boolean = false): List<ModelHealth> {
         val now = System.currentTimeMillis()
         if (!force && now - cacheTime < CACHE_TTL) {
             return synchronized(healthCache) { healthCache.values.toList() }
         }
+        // ★ v1.318.5 最小间隔：非强制调用太频繁就直接给缓存，避免自己把上游打到 429
+        if (!force) {
+            val gap = minRefreshIntervalMs(database)
+            if (lastFullRefreshAt > 0 && now - lastFullRefreshAt < gap) {
+                println("[Scheduler] 全量测速距上次 ${(now - lastFullRefreshAt) / 1000}s < ${gap / 1000}s，本次跳过（用现有缓存，避免打爆上游配额）")
+                return synchronized(healthCache) { healthCache.values.toList() }
+            }
+        }
+        // ★ v1.318.5 全局互斥：同一时刻只跑一轮（force 也要守，否则手动点几下就是几轮）
+        if (!refreshMutex.compareAndSet(false, true)) {
+            println("[Scheduler] 已有一轮全量测速在跑，本次跳过（避免多路并发打爆上游配额）")
+            return synchronized(healthCache) { healthCache.values.toList() }
+        }
+        try {
+            lastFullRefreshAt = now
+            return refreshHealthCacheLocked(database, now)
+        } finally {
+            refreshMutex.set(false)
+        }
+    }
 
+    private suspend fun refreshHealthCacheLocked(database: Database, now: Long): List<ModelHealth> {
         val models = database.getEnabledModels()
         if (models.isEmpty()) return emptyList()
         cacheTime = now

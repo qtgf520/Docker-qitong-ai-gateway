@@ -943,6 +943,24 @@ val targetModel = usedList[idx]
             if (provider == null || !provider.isEnabled) {
                 idx++; continue
             }
+            // ★ v1.318.5 服务商限额闸门（rate_limit_rpm / max_concurrency）
+            //   这两个字段以前只在后台表单里存着、从未执行 —— 纯摆设。现在真正生效，
+            //   但受 totalswitch limits_enforced 控制：默认 false = 完全不拦（对齐 APP 版「默认不限制」）。
+            //   开关打开且配置了上限时，超限的这次尝试直接跳过换下一个模型，而不是把 429 甩给用户。
+            var providerSlotHeld = false
+            if (provider.rateLimitRpm > 0 || provider.maxConcurrency > 0) {
+                val deny = runCatching {
+                    com.qitong.gateway.rate.RateLimiter.acquireProvider(
+                        database, provider.id, provider.rateLimitRpm, provider.maxConcurrency
+                    )
+                }.getOrNull()
+                if (deny != null) {
+                    println("[Gateway] 服务商限额拦截 ${provider.name}：$deny → 跳过该模型换下一个")
+                    lastError = deny
+                    idx++; continue
+                }
+                providerSlotHeld = provider.maxConcurrency > 0
+            }
             attemptedModels.add(targetModel.modelId)
             // ★ v1.313.8 真实调用计时：成功/失败都记进 ModelUsageStats（调度大脑与管家按它排序）
             val attemptStartMs = System.currentTimeMillis()
@@ -1042,6 +1060,14 @@ val targetModel = usedList[idx]
                 //   导致故障转移期间首页卡片「消失→再出现」反复闪（綦桐：请求一次显示一次）。
                 //   现在改为「按请求」追踪：切换模型只更新这条记录，整个请求结束才摘灯。
                 //   摘灯动作统一放在 proxyRequest 的最外层 finally（见 reqInflightId）。
+                // ★ v1.318.5 释放服务商并发名额（acquireProvider 放行后才会有占用）
+                if (providerSlotHeld) {
+                    runCatching {
+                        com.qitong.gateway.rate.RateLimiter.releaseProvider(
+                            database, provider.id, provider.maxConcurrency
+                        )
+                    }
+                }
             }
             idx++
             // ★ v1.262 首选池试完仍无命中 → 自动扩到全量兜底池继续（彻底解决池小全挂就空白）
