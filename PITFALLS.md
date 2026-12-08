@@ -527,3 +527,21 @@
 - **根因**：`AdminJs1` 里 `var ver = ' v' + d.activeVersion` 直接拼到 toast。`activeVersion` 是乐观锁用的内部计数（点灯次数），不是给用户看的版本。
 - **修法**：提示里去掉版本号，只显示模型名与作用域。
 - **必查**：页面 HTML 里 `activeVersion` 出现次数应为 0。
+
+## A53 · InFlightTracker 按「上游尝试」记录 → 故障转移期间首页卡片反复闪
+
+- **症状**：请求跑着跑着，首页「正在调用」卡片突然消失、又出现、再消失（綦桐：「请求一次显示一次」）。
+- **根因**：每次上游尝试结束都在 `finally` 里 `complete(reqId)`，而 `complete` 是 `remove`。故障转移 = 尝试 A 失败 → remove → 尝试 B → register，中间必然有一段 count=0。
+- **修法**：改成「按请求」——一个请求全程只有一条记录，切换模型只更新这条记录的 modelId/provider（attemptNo 递增），只有整个请求真正结束才 remove。`register` 重复调用同一 reqId 时走更新分支。
+- **必查**：发一个 18 秒才回字的请求，全程 `reqId` 不变、`count` 持续为 1，结束才归 0。
+
+## A54 · 流中断被当成正常结束 → 用户看到「跑着跑着就断了」但系统以为成功
+
+- **症状**：上游半路掐连接，客户端只收到半截内容，网关却判成功，既不重试也不报警。
+- **根因**：`runCatching { source.read(buf) }.getOrNull() ?: -1` 把「读异常」当成正常 EOF；且没有检查 SSE 是否以 `data: [DONE]` 收尾。OkHttp 读到 EOF 时是返回 -1 而不是抛异常，光看异常抓不到断流。
+- **修法**：
+  1. 异常单独捕获，标记 `streamBroken`。
+  2. 每次读到字节检查是否含 `[DONE]`，记 `sawDone`。
+  3. 流结束后：无产出 → `return false` 走故障转移重试；有产出但没收尾 → 记录降级（不能重试，客户端已收到半截）。
+- **坑**：断流判定必须放在 `respondBytesWriter` 的 lambda **外部**（lambda 内不能 `return false`）。
+- **必查**：模拟上游发一条就断连，日志必须出现「上游流未正常收尾」；正常流不应误判。

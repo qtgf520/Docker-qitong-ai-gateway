@@ -707,11 +707,19 @@ function renderInflight(list){
     var mid = esc(e.modelId || '');
     var badge = e.isQtaiSj ? '<span class="badge" style="background:var(--cyan);color:#08222b;margin-left:6px">qtai-sj</span>' : '';
     var att = (e.attemptNo && e.attemptNo > 1) ? '<span style="color:var(--amber);font-size:11px;margin-left:6px">第' + e.attemptNo + '次尝试</span>' : '';
+    // ★ v1.318.3 两态区分：等待上游首字节 vs 已经在出字。两者都不消失。
+    var waiting = (e.phase || 'STREAMING') === 'WAITING';
+    var dotColor = waiting ? 'var(--amber)' : 'var(--green)';
+    var stateTxt = waiting
+      ? '<span style="font-size:11.5px;color:var(--amber);margin-left:6px">⏳ 等待上游响应</span>'
+      : '<span style="font-size:11.5px;color:var(--green);margin-left:6px">🟢 正在输出</span>';
+    var silent = (typeof e.silentMs === 'number' && e.silentMs > 15000)
+      ? '<span style="font-size:11px;color:var(--muted);margin-left:6px">静默 ' + Math.round(e.silentMs/1000) + 's</span>' : '';
     return '<div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--border)">' +
-      '<span style="width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 6px var(--green);flex:0 0 auto"></span>' +
+      '<span style="width:8px;height:8px;border-radius:50%;background:' + dotColor + ';box-shadow:0 0 6px ' + dotColor + ';flex:0 0 auto"></span>' +
       '<span style="font-size:13px;color:var(--muted)">' + prov + '</span>' +
       '<span style="color:var(--muted)">/</span>' +
-      '<b style="font-size:13.5px;color:var(--text)">' + mid + '</b>' + badge + att +
+      '<b style="font-size:13.5px;color:var(--text)">' + mid + '</b>' + badge + att + stateTxt + silent +
       '<span style="margin-left:auto;font-family:monospace;font-size:12px;color:var(--cyan)">' + sec + 's</span>' +
     '</div>';
   }).join('');

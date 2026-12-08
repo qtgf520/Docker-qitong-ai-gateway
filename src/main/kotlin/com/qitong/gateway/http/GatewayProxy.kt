@@ -906,6 +906,7 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         // ★ v1.315.0 实时在途追踪：首页「正在调用」卡片的数据源（请求结束即消失）
         val inflightReqId = InFlightTracker.newReqId()
         var attemptNo = 0
+        try {
         while (idx < usedList.size) {
 val targetModel = usedList[idx]
             val provider = database.getProviderById(targetModel.providerId)
@@ -931,7 +932,7 @@ val targetModel = usedList[idx]
                 //   改为：非流式 120s。宁可多等，也不要在上游还在思考时把它判死。
                 val attemptTimeoutMs = if (stream) 320_000L else 120_000L
                 val success = kotlinx.coroutines.withTimeoutOrNull(attemptTimeoutMs) {
-                    forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need)
+                    forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need, inflightReqId)
                 } ?: run {
                     lastError = "上游响应超时（${targetModel.modelId}）"
                     lastStatusCode = 504
@@ -999,8 +1000,10 @@ val targetModel = usedList[idx]
                 ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
                     System.currentTimeMillis() - attemptStartMs, 502)
             } finally {
-                // ★ v1.315.0 无论成功/失败/异常，本次尝试都必须摘下在途灯（首页「正在调用」随即消失）
-                runCatching { InFlightTracker.complete(inflightReqId) }
+                // ★ v1.318.3 【不再在这里摘灯】旧实现在每次尝试的 finally 里 complete，
+                //   导致故障转移期间首页卡片「消失→再出现」反复闪（綦桐：请求一次显示一次）。
+                //   现在改为「按请求」追踪：切换模型只更新这条记录，整个请求结束才摘灯。
+                //   摘灯动作统一放在 proxyRequest 的最外层 finally（见 reqInflightId）。
             }
             idx++
             // ★ v1.262 首选池试完仍无命中 → 自动扩到全量兜底池继续（彻底解决池小全挂就空白）
@@ -1009,6 +1012,10 @@ val targetModel = usedList[idx]
                 usedList = poolExtended
                 idx = 0
             }
+        }
+        } finally {
+            // ★ v1.318.3 整个请求结束才摘灯（成功 return / 循环耗尽 / 异常 三条路径都会走到这里）
+            runCatching { InFlightTracker.complete(inflightReqId) }
         }
 
         // 全部失败：返回中文友好提示（含尝试过的模型），格式像正常AI回答（HTTP 200 + chat completion），绝不报错/空白
@@ -1221,7 +1228,8 @@ val targetModel = usedList[idx]
         path: String,
         ownerUser: User? = null,
         apiKeyLabel: String = "",  // ★ v1.115 并发安全：调用方传入（原全局 volatile 会被并发请求覆盖）
-        need: CapabilityRouter.Need = CapabilityRouter.Need()  // ★ v1.314 本次需求（用于响应质检与分档统计）
+        need: CapabilityRouter.Need = CapabilityRouter.Need(),  // ★ v1.314 本次需求（用于响应质检与分档统计）
+        inflightReqId: String = ""  // ★ v1.318.3 请求级在途 id（首页「等待/调用中」用）
     ): Boolean {
         val startMs = System.currentTimeMillis()
         val upstreamUrl = provider.resolvedBaseUrl.trimEnd('/')
@@ -1378,6 +1386,13 @@ val targetModel = usedList[idx]
                 call.response.headers.append("Cache-Control", "no-cache")
                 call.response.headers.append("Connection", "keep-alive")
                 var sawToolDelta = false
+                // ★ v1.318.3 上游流是否异常中断（区别于正常 EOF）——断流必须判失败走重试，
+                //   否则用户看到的就是「跑着跑着就断了」但系统以为成功。
+                var streamBroken = false
+                // ★ v1.318.3 SSE 正常收尾标志：OpenAI 兼容流必须以 "data: [DONE]" 结束。
+                //   上游半路掐连接时 read 只会返回 -1（EOF，不抛异常），光看异常抓不到断流，
+                //   必须同时检查「有没有见到 [DONE]」。
+                var sawDone = false
                 try {
                     call.respondBytesWriter(ContentType.Text.EventStream, HttpStatusCode.OK) {
                         val source = bufferedSrc
@@ -1406,14 +1421,26 @@ val targetModel = usedList[idx]
                             }
                             try {
                                 while (true) {
-                                    n = runCatching { source.read(buf) }.getOrNull() ?: -1
+                                    // ★ v1.318.3 【流中断识别】旧代码用 runCatching{...} ?: -1 把「读异常(断流)」
+                                    //   当成「上游正常结束」，于是上游半路断流时用户看到的是「跑着跑着就断了」却判成功。
+                                    //   现在把异常单独捕获：正常 EOF 才算结束，异常要标记 streamBroken 走失败重试。
+                                    val readRes = runCatching { source.read(buf) }
+                                    if (readRes.isFailure) {
+                                        streamBroken = true
+                                        println("[Gateway] 上游流中断 ${targetModel.providerId}::${targetModel.modelId} → ${readRes.exceptionOrNull()?.message}")
+                                        break
+                                    }
+                                    n = readRes.getOrDefault(-1)
                                     if (n < 0) break
                                     if (n > 0) {
                                         runCatching { writeFully(buf, 0, n); flush() }
                                         lastWriteAt.set(System.currentTimeMillis())
+                                        // ★ v1.318.3 首字节到达 → 首页从「⏳ 等待上游响应」切到「🟢 正在调用」
+                                        runCatching { InFlightTracker.markStreaming(inflightReqId) }
                                         downloadBytes += n
                                         // 提取 SSE 数据行中的 usage（OpenAI 流式结尾会带 usage）
                                         val chunk = String(buf, 0, n, Charsets.UTF_8)
+                                        if (chunk.contains("[DONE]")) sawDone = true
                                         if (!sawToolDelta && (chunk.contains("tool_calls") || chunk.contains("function"))) sawToolDelta = true
                                         sb.append(chunk)
                                         val s = sb.toString()
@@ -1447,10 +1474,31 @@ val targetModel = usedList[idx]
                                 // v1.318.1 心跳定时器必须停，否则线程泄漏
                                 runCatching { beatJob.cancel() }
                             }
+                            // ★ v1.318.3 【断流判失败】上游读异常（非正常 EOF）= 流中断，必须让上层走故障转移/重试。
+                            //   注意：这里在 respondBytesWriter 的 lambda 内，不能直接 return false，
+                            //   改为记录标志，由 lambda 退出后统一处理（见下方 streamBroken 判定）。
+                            if (streamBroken) {
+                                println("[Gateway] 上游流中断，判失败：${targetModel.providerId}::${targetModel.modelId}")
+                            }
                         }
                     }
                 } catch (e: Exception) {
                     // 客户端断开不影响上游标记成功（已完成内容已推流）
+                }
+                // ★ v1.318.3 【断流判失败】上游读异常 = 流中断（不是正常结束）。
+                //   这里必须 return false，让上层走故障转移/重试；否则用户看到「跑着跑着就断了」，
+                //   系统却当成正常完成，既不重试也不报错。
+                //   判据：异常 OR （有产出但没见到 [DONE]）
+                if ((streamBroken || !sawDone) && downloadBytes > 0L) {
+                    println("[Gateway] 上游流未正常收尾（streamBroken=$streamBroken sawDone=$sawDone output=${downloadBytes}B）：${targetModel.providerId}::${targetModel.modelId}")
+                    GatewayScheduler.degradeChannel(targetModel.providerId, targetModel.modelId, GatewayScheduler.ChBit.TEXT, "流中途断开")
+                }
+                if ((streamBroken || !sawDone) && downloadBytes <= 0L) {
+                    // 一个字节都没推出去就断了 → 完全失败，允许重试换模型
+                    println("[Gateway] 上游流中断（未产出任何内容），判失败：${targetModel.providerId}::${targetModel.modelId}")
+                    GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
+                    GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                    return false
                 }
                 // ★ v1.314 流式无法回滚重试，但必须把"带工具有没有真发起调用"记进分档统计，
                 //   下一轮调度才会知道这个模型在工具场景下到底靠不靠谱。
