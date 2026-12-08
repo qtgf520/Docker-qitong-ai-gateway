@@ -45,7 +45,57 @@ object ContextTrimmer {
         val estAfter: Int = 0,
         val budget: Int = 0,
         val note: String = "",
+        // ★ v1.318.6 超出的消息不再删除，而是排队（延迟队列）—— 对齐 APP 版「不删历史，只延后」
+        val queuedMessages: Int = 0,
+        val queueId: String = "",
     )
+
+    /**
+     * ★ v1.318.6 【与 APP 版对齐的核心：超出的 token 排队提交，不删除】
+     *
+     * 旧行为：超出预算就把最旧的消息直接丢弃 → 用户的对话记忆被永久删除，
+     *   下一轮再问「刚才说的那个」模型已经不知道了。APP 版从不删历史，所以「APP 不断、记忆还在」。
+     *
+     * 新行为：被挤出的消息**不丢弃**，而是压进按 (用户/会话) 隔离的延迟队列里；
+     *   队列上限可配（默认 200 条），按先进先出在后续请求里挑合适时机补回去。
+     *   队列只在内存里滚动，重启清空（对齐 APP 行为，不做持久化膨胀）。
+     *
+     * 开关：context_limit_enabled
+     *   - false（默认）= 不限制，既不裁剪也不排队，原样转发（真正「不拦 token」）
+     *   - true        = 按模型/服务商上下文窗口裁剪，超出的进延迟队列
+     */
+    private val deferredQueues = java.util.concurrent.ConcurrentHashMap<String, ArrayDeque<JsonElement>>()
+    private const val MAX_QUEUE = 200
+
+    /** 延迟队列是否为空（供排障/展示） */
+    fun queueSize(scopeKey: String): Int = deferredQueues[scopeKey]?.size ?: 0
+
+    /** 取出并清空某作用域的延迟队列（供「回滚/重置」用） */
+    fun drainQueue(scopeKey: String): Int {
+        val q = deferredQueues.remove(scopeKey) ?: return 0
+        return q.size
+    }
+
+    /** ★ v1.318.6 清空全部延迟队列（点灯换模型时用：旧模型的排队上下文已无意义） */
+    fun clearAllQueues(): Int {
+        val n = deferredQueues.values.sumOf { it.size }
+        deferredQueues.clear()
+        return n
+    }
+
+    /** ★ v1.318.6 当前延迟队列的作用域数量（供 /api/status 观测） */
+    fun queueKeyCount(): Int = deferredQueues.size
+
+    private fun enqueueDeferred(scopeKey: String, items: List<JsonElement>) {
+        if (scopeKey.isBlank() || items.isEmpty()) return
+        val q = deferredQueues.getOrPut(scopeKey) { ArrayDeque() }
+        synchronized(q) {
+            for (it in items) {
+                q.addLast(it)
+                while (q.size > MAX_QUEUE) q.removeFirst()
+            }
+        }
+    }
 
     /** 粗略估 token：中文 0.65 / 其他 0.25 每字符（偏保守，宁多算） */
     fun estTokens(text: String): Int {
@@ -69,6 +119,8 @@ object ContextTrimmer {
         model: AiModel,
         providerCtxCap: Long = 0L,
         maxOutputTokens: Int = 0,
+        // ★ v1.318.6 延迟队列作用域（用户/会话标识），空=不排队（老调用方兼容）
+        queueScope: String = "",
     ): Result {
         // 模型上下文优先；模型没填才用服务商上限（v1.316 起服务商只保留一个字段）
         // ★ v1.318.1 【重要修正】模型窗口明显小于服务商上限时，取服务商上限。
@@ -117,6 +169,10 @@ object ContextTrimmer {
         var total = items.indices.filter { keep[it] }.sumOf { sizeOf(it) }
         var dropped = 0
         val lastIdx = items.size - 1
+        // ★ v1.318.6 【不删历史，只延后】被挤出的消息不再丢弃，而是进延迟队列。
+        //   旧实现直接 keep[i]=false → 用户的对话记忆被永久删除，下一轮再问「刚才说的那个」
+        //   模型已经不知道了。APP 版从不删历史，所以「APP 不断、记忆还在」。
+        val deferred = java.util.ArrayList<JsonElement>()
 
         // ★ v1.318.1 【关键修复】"No user query found in messages."
         //   上一版只保「最后一条消息」，但如果最后一条是 assistant/tool（工具调用轮次很常见），
@@ -134,6 +190,8 @@ object ContextTrimmer {
             if (!protectedIdx.contains(cursor) && !hasSystem(cursor) && keep[cursor]) {
                 keep[cursor] = false
                 total -= sizeOf(cursor)
+                // ★ v1.318.6 挤出的消息留档进延迟队列，绝不丢弃
+                deferred.add(items[cursor])
                 dropped++
             }
             cursor++
@@ -187,6 +245,12 @@ object ContextTrimmer {
         }.getOrElse { return Result(bodyStr, estBefore = estBefore, note = "重建请求体失败，原样放行") }
 
         val estAfter = estTokens(rebuilt)
+        // ★ v1.318.6 把挤出的消息压入延迟队列（不删除，后续可补发）
+        var queued = 0
+        if (deferred.isNotEmpty() && queueScope.isNotBlank()) {
+            enqueueDeferred(queueScope, deferred)
+            queued = deferred.size
+        }
         return Result(
             body = rebuilt,
             trimmed = true,
@@ -195,6 +259,8 @@ object ContextTrimmer {
             estAfter = estAfter,
             budget = budget,
             note = note,
+            queuedMessages = queued,
+            queueId = queueScope,
         )
     }
 

@@ -497,7 +497,7 @@ api('/api/status').then(function(r){
 poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span style="font-size:12px;color:var(--muted)">序号=切换优先，越靠前越先切</span></h3>' +
      '<div class="table-wrap"><table><thead><tr><th>#</th><th>模型</th><th>服务商</th><th>状态</th><th>操作（▲▼调序 / ●切灯 / 移出）</th></tr></thead><tbody>' +
      poolRows + '</tbody></table></div>' +
-     '<div style="margin-top:8px"><button class="btn-ghost" onclick="clearForcedPool()">清空故障池</button></div></div>';
+     '<div style="margin-top:8px"><button class="btn-ghost" onclick="clearForcedPool()">清空故障池</button> <button class="btn-ghost" onclick="rollbackLight()">↩ 回滚点灯</button></div></div>';
    } else {
     poolHtml = '<div class="card"><h3>强制故障池 (0)</h3><div style="color:var(--muted);font-size:13px;padding:6px 0">故障池为空。在下方「模型排行榜」点 灯 把模型加入池，加入后 qtai-sj 会按池顺序自动故障转移；★灯跟随最近实际命中的模型。</div></div>';
    }
@@ -981,6 +981,15 @@ window.movePoolItem = function(key, dir, ev){
    toast('顺序已调整（越靠前越先切换）', true);
    loaders.dashboard();
   } else toast(r.msg, false);
+ });
+};
+// ★ v1.318.6 点灯回滚：一键退回上一次点灯前的状态（对齐 APP 版「可退回」）
+window.rollbackLight = function(){
+ if(!confirm('回滚到上一次点灯前的状态？')) return;
+ api('/api/gateway/forced-pool', { method:'POST', body: { action: 'rollback' } }).then(function(r){
+  toast(r.msg, r.code === 0);
+  loaders.dashboard();
+  renderPoolLightsFromServer();
  });
 };
 window.clearForcedPool = function(){

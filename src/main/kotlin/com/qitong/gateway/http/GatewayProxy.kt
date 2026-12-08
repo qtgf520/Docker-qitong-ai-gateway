@@ -443,6 +443,8 @@ class GatewayProxy(private val database: Database) {
         val list = cur.split(",").map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
         if (!list.contains(modelKey)) list.add(modelKey) // ★ 追加到尾部，不置顶
         database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
+        // ★ v1.318.6 点灯前先存一份「回滚快照」，供用户反悔一键退回（对齐 APP 的力保可退回）
+        runCatching { com.qitong.gateway.http.LightRollback.save(database, userId) }
         // ★ v1.310 统一写入（含校验与版本号），失败时清掉刚加的池项避免脏数据
         val r = com.qitong.gateway.http.ActiveModelWriter.setActive(database, userId, modelKey, isAdmin = false)
         if (!r.ok) {
@@ -453,6 +455,17 @@ class GatewayProxy(private val database: Database) {
             // ★ v1.318.0 用户手动点灯是明确意图：清掉待决的切换暂存，
             //   否则 20 秒窗口一到会把用户刚点的灯回滚掉（等于用户点了也没用）。
             runCatching { com.qitong.gateway.http.SwitchStaging.clear(userId) }
+            // ★ v1.318.6 【点灯=强制使用，不允许旧缓存干扰】
+            //   綦桐原话：「点击了灯就是强制使用这个模型，不允许原来缓存，点击强制切换并使用清理缓存，并缓存好回滚用」
+            //   ① 清响应缓存：否则同样的 messages 会直接命中上一次别的模型的答案，用户看到的根本不是新模型在答
+            //   ② 清「当前命中灯」：灯必须跟点灯语义一致，不能还挂着上一个模型
+            //   ③ 清延迟队列：换了模型，旧模型的上下文排队没有意义
+            runCatching { database.clearResponseCache() }
+            runCatching { com.qitong.gateway.http.GatewayProxy.clearServed(userId) }
+            runCatching { com.qitong.gateway.http.ContextTrimmer.clearAllQueues() }
+            // ④ 点灯保护期时间戳（qtai-sj 只试它，不自动切走）
+            runCatching { com.qitong.gateway.http.ActiveModelWriter.markManual(database, userId) }
+            println("[userForceModel] 点灯强制生效 ${modelKey}：已清响应缓存 + 清命中灯 + 清延迟队列（可回滚）")
         }
     }
     /** 用户强制池移除 */
@@ -1335,11 +1348,28 @@ val targetModel = usedList[idx]
             if (en) mt?.get("value")?.jsonPrimitive?.content?.toIntOrNull() ?: 0 else 0
         }.getOrDefault(0)
         val trimRes = runCatching {
-            ContextTrimmer.trim(finalBody, targetModel, provider.maxContextLen, genParamsMaxOut)
+            // ★ v1.318.6 【上下文限制总开关】
+            //   context_limit_enabled=false（默认）→ 完全不裁剪、不排队，原样转发（真正「不拦 token」）
+            //   context_limit_enabled=true         → 按模型/服务商上下文窗口裁剪，超出的进延迟队列（不删除）
+            //   綦桐原话：「模型的单独上下文也按照 k，然后服务商的也按照 k，是给上下文限制装开关，
+            //   开启就启用限速拦截，不开启不拦截 token，对于超出的 token 排队提交，但不要删除」
+            val ctxLimitOn = runCatching { database.getConfig("context_limit_enabled", "false").toBoolean() }.getOrDefault(false)
+            if (!ctxLimitOn) {
+                ContextTrimmer.Result(finalBody)
+            } else {
+                // 延迟队列按「用户 + 模型」隔离：不同用户的对话历史绝不串台
+                val scopeUid = ownerUser?.id ?: 0L
+                ContextTrimmer.trim(
+                    finalBody, targetModel, provider.maxContextLen, genParamsMaxOut,
+                    queueScope = "u${scopeUid}:${targetModel.providerId}::${targetModel.modelId}"
+                )
+            }
         }.getOrElse { ContextTrimmer.Result(finalBody) }
         if (trimRes.trimmed) {
             println("[Gateway] 上下文裁剪 ${targetModel.providerId}::${targetModel.modelId} " +
-                "≈${trimRes.estBefore}→${trimRes.estAfter}tok（预算${trimRes.budget}，丢${trimRes.droppedMessages}条${if (trimRes.note.isNotBlank()) "，${trimRes.note}" else ""}）")
+                "≈${trimRes.estBefore}→${trimRes.estAfter}tok（预算${trimRes.budget}，移出${trimRes.droppedMessages}条" +
+                "，排队${trimRes.queuedMessages}条（队列共 ${ContextTrimmer.queueSize(trimRes.queueId)} 条）" +
+                "${if (trimRes.note.isNotBlank()) "，${trimRes.note}" else ""}）")
         } else if (trimRes.note.isNotBlank() && trimRes.note != "非 messages 接口，跳过裁剪") {
             println("[Gateway] 上下文未裁剪 ${targetModel.providerId}::${targetModel.modelId}：${trimRes.note}")
         }
@@ -1372,10 +1402,13 @@ val targetModel = usedList[idx]
             //   上游明确报 context_length / maximum context 超限时，按「更小预算」强制再裁一次并立即重试一次。
             //   这样做的好处：用户不会看到那条英文 400 报错，而是一次自动恢复。
             if (response.code == 400 || response.code == 413) {
+                val ctxLimitOn2 = runCatching { database.getConfig("context_limit_enabled", "false").toBoolean() }.getOrDefault(false)
                 val low = errPreview.lowercase()
                 val ctxOver = low.contains("context length") || low.contains("maximum context") ||
                     low.contains("prompt is too long") || low.contains("input tokens")
-                if (ctxOver) {
+                // ★ v1.318.6 开关关闭时不自动强裁（用户明确要求「不开启不拦截 token」），
+                //   只在开关打开时才做收缩重试。
+                if (ctxOver && ctxLimitOn2) {
                     runCatching { response.close() }
                     println("[Gateway] 判定上游上下文超限 → 强制收缩预算后重试一次")
                     val shrink = (targetModel.contextWindow.toLong().takeIf { it > 0 }
@@ -1901,6 +1934,21 @@ val targetModel = usedList[idx]
             if (ownerId > 0L) {
                 lastServedByUser[ownerId] = key
                 lastServedAtByUser[ownerId] = now
+            }
+        }
+
+        /**
+         * ★ v1.318.6 点灯清「当前命中灯」：用户点了灯，灯就必须跟着点灯的模型走，
+         *   不能再挂着「最近一次实际命中」的旧模型（那样看起来像点灯没生效）。
+         *   ownerId<=0 清全局；>0 清该用户级（不清别人的）。
+         */
+        fun clearServed(ownerId: Long) {
+            if (ownerId <= 0L) {
+                lastServedKey = ""
+                lastServedAt = 0L
+            } else {
+                lastServedByUser.remove(ownerId)
+                lastServedAtByUser.remove(ownerId)
             }
         }
 

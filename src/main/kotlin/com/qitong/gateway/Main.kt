@@ -5530,6 +5530,9 @@ fun Application.moduleWeb(database: Database) {
                     put("limits", buildJsonObject {
                         put("enforced", JsonPrimitive(com.qitong.gateway.rate.RateLimiter.enforced(database)))
                         put("speedMinIntervalMin", JsonPrimitive(database.getConfig("speed_min_interval_min", "10")))
+                        // ★ v1.318.6 上下文限制开关 + 延迟队列规模（超出的 token 排队不删除）
+                        put("contextLimitEnabled", JsonPrimitive(database.getConfig("context_limit_enabled", "false").toBoolean()))
+                        put("contextQueueKeys", JsonPrimitive(com.qitong.gateway.http.ContextTrimmer.queueKeyCount()))
                     })
                     // 自动测速：管理员=全局；用户=自己的
                     val autoSpeedStr = if (isAdmin) {
@@ -5770,6 +5773,13 @@ fun Application.moduleWeb(database: Database) {
             // 非管理员走用户级隔离（用户自己的池 + 活跃模型互不串）
             if (!isAdmin) {
                 val proxy = GatewayProxy(database)
+                // ★ v1.318.6 点灯回滚：一键退回上一次点灯前的状态（对齐 APP 版「可退回」）
+                if (body["action"]?.jsonPrimitive?.content == "rollback") {
+                    val ok = com.qitong.gateway.http.LightRollback.rollback(database, u.id)
+                    val pool = database.getUserConfig(u.id, "forced_pool_keys", "").split(",").filter { it.isNotBlank() }
+                    AdminApi.ok(call, mapOf("forcedPool" to pool, "activeModel" to database.getUserConfig(u.id, "active_model_key", "").substringAfter("::", "")), if (ok) "已回滚到上一次点灯前的状态" else "没有可回滚的快照")
+                    return@post
+                }
                 when (action) {
                     "add" -> {
                         proxy.userForceModel(u.id, modelKey) // 点灯=强制切到该模型（置首位+活跃）
@@ -5808,6 +5818,13 @@ fun Application.moduleWeb(database: Database) {
             // 管理员：全局池（不改用户级）
             val key = "forced_pool_keys"
             val current = database.getConfig(key, "").split(",").filter { it.isNotBlank() }.toMutableList()
+            // ★ v1.318.6 管理员点灯回滚：一键退回上一次点灯前的状态（对齐 APP 版「可退回」）
+            if (action == "rollback") {
+                val ok = com.qitong.gateway.http.LightRollback.rollbackGlobal(database)
+                val pool2 = database.getConfig(key, "").split(",").filter { it.isNotBlank() }
+                AdminApi.ok(call, mapOf("forcedPool" to pool2, "activeModel" to database.getConfig("active_model_key", "").substringAfter("::", "")), if (ok) "已回滚到上一次点灯前的状态" else "没有可回滚的快照")
+                return@post
+            }
             when (action) {
                 "add" -> {
                     // ★ v1.310 本接口的 add 同时承担「加入池」和「点灯」两种语义（前端两个按钮都走它）。
@@ -5835,6 +5852,8 @@ fun Application.moduleWeb(database: Database) {
                         return@post
                     }
                     if (!current.contains(modelKey)) current.add(modelKey) // 追加尾部，不置顶（v1.299 语义）
+                    // ★ v1.318.6 点灯前存回滚快照（全局作用域）
+                    runCatching { com.qitong.gateway.http.LightRollback.saveGlobal(database) }
                     database.setConfig(key, current.joinToString(","))
                     val r = com.qitong.gateway.http.ActiveModelWriter
                         .setActive(database, u.id, modelKey, isAdmin = true)
@@ -5844,6 +5863,11 @@ fun Application.moduleWeb(database: Database) {
                     }
                     // ★ v1.310 点灯后清大脑决策缓存，避免 20 秒旧决策把灯盖回去
                     com.qitong.gateway.http.SmartDispatcher.invalidate(u.id, 0L)
+                    // ★ v1.318.6 【点灯=强制使用，不允许旧缓存】清响应缓存 + 清命中灯 + 清延迟队列
+                    runCatching { database.clearResponseCache() }
+                    runCatching { com.qitong.gateway.http.GatewayProxy.clearServed(0L) }
+                    runCatching { com.qitong.gateway.http.ContextTrimmer.clearAllQueues() }
+                    println("[force-pool] 管理员点灯强制生效 $modelKey：已清响应缓存 + 清命中灯 + 清延迟队列（可回滚）")
                     // ★ v1.311 手动操作留痕：走统一层的作用域键，qtai-sj 管家据此进入静默期
                     com.qitong.gateway.http.ActiveModelWriter.markManual(database, 0L)
                     // ★ v1.311 该用户配了池 → 立即挂载专属管家实例（幂等）
