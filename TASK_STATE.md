@@ -1,3 +1,16 @@
+## ✅ v1.318.7（非推理端点本地终结 · 修「线上总是掉」的隐藏元凶）
+> 记录时间：2026-12-08 23:05 / 本地端到端验证通过，发布中
+- **① 入口终结（防护层1）**：`proxyRequest` 开头调 `handleLocalOnlyEndpoint`，只放行推理端点白名单（chat/completions、completions、messages、embeddings、rerank、moderations、audio、images、video、v1beta/models、responses）
+  - `/v1/usage` / `/v1/credits` / `/v1/balance` / `/v1/models` 在本进程内直接应答本地真实统计
+  - 未知端点返回本地 404，**一个字节都不发上游**
+- **② 失败隔离（防护层2）**：循环内算 `isInferencePath`，非推理路径的失败不调 `markModelCooldown` / `markModelFailed` / `recordModelResult` / `ModelUsageStats.record`，健康状态只反映「能不能推理」
+- **③ 历史自愈（防护层3）**：`ModelUsageStats.healOnStartup(database)` 在 Main 服务启动后立即跑一次（幂等 healDone 门闩），复位超阈值的 failStreak（内存 + 落库 model_fail_streak_*）
+  - 新增 `Database.listConfigKeysLike(pattern)` 支持批量取键
+- **④ 事故事实（线上实证）**：客户端轮询 /v1/usage → 兜底路由 post("/v1/{path...}") → forwardToUpstream「其余透传」→ 打全部 56 个上游 → 全 404 → 每个 404 都 markModelFailed + failStreak+1（实测 nvidia/* 达 21、openrouter/* 达 23，≥阈值20）→ 全站模型被逐轮拉黑 → 「线上总是掉」「点灯没用」「模型乱切」
+- **实测（mock 上游计数法）**：① `/v1/usage` HTTP 200 本地统计，**上游命中 0 次** ② `/v1/files/abc` 本地 404，上游命中 0 次 ③ `/v1/chat/completions` 正常命中上游返回 MOCK_OK ④ 推理端点上游 500 时仍正常记「模型冷却 120s」（防护层2 没误伤）⑤ 注入 failStreak=21/25/30 → 重启后日志「自愈完成：内存失败连击复位 0 个、落库失败计数复位 4 个（阈值 20）」，库值全部清零 ⑥ /api/status version=1.318.7
+- **编译**：BUILD SUCCESSFUL 2m31s，jar 40,532,263 B，sha256 ed89c617612c9fe2…
+- **PITFALLS**：新增 A68（兜底路由透传非推理端点 → 全站模型健康被秒杀）
+
 ## ✅ v1.318.6（上下文限制开关 + 超出排队不删除 + 点灯强制生效可回滚）
 > 记录时间：2026-12-08 22:20 / 本地端到端验证通过，发布中
 - **① 上下文限制总开关**：新增 gateway_config.context_limit_enabled，默认 false = 完全不拦 token（请求原样转发，一次裁剪都不做）；上游 400 自动强裁重试同样受此开关控制

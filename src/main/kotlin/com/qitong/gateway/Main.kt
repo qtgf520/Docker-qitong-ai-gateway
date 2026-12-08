@@ -256,6 +256,11 @@ fun main(args: Array<String>) {
     try {
         gatewayServer.start(wait = false)
         webServer.start(wait = false)
+        // ★ v1.318.7 启动即自愈：清掉 v1.318.7 之前「非推理端点被透传给上游」留下的假失败记录。
+        //   必须在对外服务后立刻做 —— 用户升级完第一眼看到首页，就不该再是全站模型不可用。
+        //   幂等（内部 healDone 门闩），只复位失败计数，不动成功统计/速度数据/用户数据。
+        runCatching { com.qitong.gateway.http.ModelUsageStats.healOnStartup(database) }
+            .onFailure { println("[Startup] 自愈跳过: ${it.message}") }
         println("🚀 启动完成！后台: :$webPort  网关: :$gatewayPort")
         Thread.currentThread().join()
     } catch (e: Exception) {

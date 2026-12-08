@@ -646,3 +646,16 @@
 - **坑二（用户名）**：新服务只认 `git` 用户，不是 `gitea`。remote 里的 `gitea@` 必须改成 `git@`。
 - **坑三（路径大小写）**：仓库路径变成小写 `/qitong-docker-1/qitong-docker-xs.git`，旧的是 `qitong-Docker-1/qitong-Docker-xs.git`。Linux 路径区分大小写，写错就是「仓库不存在」。
 - **必查**：`git ls-remote <url> refs/heads/master` 能返回 sha 才算连通。
+
+---
+
+## A68 · 兜底路由把非推理端点透传给全部上游，秒杀全站模型健康状态（「线上总是掉」的真凶之一）
+- **症状**：用户反复说「线上总是掉」「点灯没用」「模型乱切」。日志里满屏 `[Gateway] 上游返回非2xx: <provider>::<model> code=404 body={"error":{"message":"Invalid URL (POST /v1/usage)"}}`，一小时能刷 600+ 条；`/api/status` 的 `forcedPool` 里大量模型显示不可用；库里 `model_fail_streak_*` 出现 21、23 这种超过切换阈值（20）的值。
+- **根因**：`Main.kt` 有兜底路由 `post("/v1/{path...}")` / `get("/v1/{path...}")`，任何未单独注册的 `/v1/xxx` 都会进 `proxyRequest`。而 `forwardToUpstream` 的 `targetPath` 分支对「其余路径」是**透传**，于是客户端轮询的 `/v1/usage` 被原样拼到每个服务商 base_url 后面 → 全部 404。
+- **灾难链（这是关键，别只当成日志噪音）**：每个 404 走失败分支 → `GatewayScheduler.markModelFailed()` 把 `healthCache[key].isHealthy=false` + `recordModelResult(false)` → `ModelUsageStats.record(false)` 让 `failStreak += 1`。客户端轮询一次就打 56 个上游，几轮下来全站模型被集体拉黑；`failStreak` 冲破 `model_failover_threshold` 后「显式模型允许启用测速排行兜底」，用户点选的模型被偷偷换掉。
+- **解法（三层，缺一层都会复发）**：
+  1. **入口终结**：`proxyRequest` 开头调 `handleLocalOnlyEndpoint(call, path)`，只放行真正的推理端点白名单（chat/completions、completions、messages、embeddings、rerank、moderations、audio、images、video、v1beta/models、responses），其余全部本地应答（usage/credits/balance/models 返回本地真实统计，未知端点本地 404），**一个字节都不发上游**。
+  2. **失败隔离**：循环里算一个 `isInferencePath`，非推理路径的失败**不**调 `markModelCooldown` / `markModelFailed` / `recordModelResult` / `ModelUsageStats.record`。将来漏掉任何新端点也不会再污染健康状态。
+  3. **历史自愈**：`ModelUsageStats.healOnStartup(database)` 在 `Main.kt` 服务启动后立即执行一次（幂等），把超过阈值的 `failStreak`（内存 + 落库 `model_fail_streak_*`）复位为 0。否则升级完脏数据还在，用户仍看到全站不可用。
+- **验收方法**：`curl -X POST /v1/usage` 返回 200 本地统计，同时**上游 mock 命中数为 0**；`/v1/chat/completions` 仍正常命中上游；启动日志出现 `[UsageStats] 自愈完成：…复位 N 个`。
+- **教训**：凡是「统一透传」的兜底路由，都必须显式列举白名单。默认全放行 = 把自己的健康状态交给随便一个客户端轮询去毁。

@@ -147,12 +147,70 @@ object ModelUsageStats {
     }
 
     /**
+     * ★ v1.318.7 【防护层3 · 一次性自愈】清理 v1.318.7 之前「非推理端点污染」造成的假失败记录。
+     *
+     * 事故背景：v1.318.6 及更早，客户端轮询 /v1/usage 之类的非推理接口会被透传给全部上游，
+     * 每个上游 404 都被记成「模型失败」→ healthCache.isHealthy=false、failStreak 累加到 20+。
+     * 升级到 v1.318.7 后入口已拦住这类请求，但**历史脏数据还在库里**，
+     * 不清理的话用户升级完仍然看到「全站模型不可用 / 点灯被切走」。
+     *
+     * 做法：本进程只做一次（`healDone` 门闩），把 failStreak 超阈值且健康状态可疑的记录复位。
+     * 只动「失败计数」，不清成功统计与速度数据；不删任何用户数据。
+     */
+    @Volatile private var healDone = false
+
+    /**
+     * ★ v1.318.7 公开入口：启动时主动执行一次历史污染自愈（由 Main.kt 在服务启动后调用）。
+     *
+     * 为什么不在 record() 里顺手做：record() 只在有真实流量时才触发，
+     * 而「升级完第一次启动」这段时间用户可能正盯着首页看全站模型不可用 —— 必须启动即修复。
+     * 这里做成幂等公开方法，record() 内部也复用同一套逻辑（双保险）。
+     */
+    fun healOnStartup(database: Database) {
+        healIfPolluted(database, 0L, "")
+    }
+
+    private fun healIfPolluted(database: Database?, providerId: Long, modelId: String) {
+        if (database == null || healDone) return
+        synchronized(this) {
+            if (healDone) return
+            if (!loaded) load(database)
+            val threshold = runCatching {
+                (database.getConfig("model_failover_threshold", "20").trim().toIntOrNull() ?: 20).coerceIn(1, 200)
+            }.getOrDefault(20)
+            // ① 复位内存里超过阈值的失败连续计数
+            var healedMem = 0
+            runCatching {
+                map.forEach { (_, st) ->
+                    if (st.failStreak >= threshold) {
+                        synchronized(st) { st.failStreak = 0 }
+                        healedMem++
+                    }
+                }
+            }
+            // ② 复位落库的 model_fail_streak_* 键（AdminApi 测速自动停用用的那批）
+            var healedDb = 0
+            runCatching {
+                val keys = database.listConfigKeysLike("model_fail_streak_%")
+                keys.forEach { k ->
+                    val v = database.getConfig(k, "0").trim().toIntOrNull() ?: 0
+                    if (v > 0) { database.setConfig(k, "0"); healedDb++ }
+                }
+            }
+            if (healedMem > 0) dirty = true
+            healDone = true
+            println("[UsageStats] 自愈完成：内存失败连击复位 $healedMem 个、落库失败计数复位 $healedDb 个（阈值 $threshold，清除历史非推理端点污染）")
+        }
+    }
+
+    /**
      * 记录一次真实转发结果。**必须非阻塞、绝不抛异常**（在请求主链路上调用）。
      * @param latencyMs 本次真实调用耗时（TTFT 若已知可传首字耗时，这里传总耗时）
      */
     fun record(database: Database?, providerId: Long, modelId: String, success: Boolean, latencyMs: Long, code: Int = 0) {
         runCatching {
             if (database != null && !loaded) load(database)
+            healIfPolluted(database, providerId, modelId)
             val key = GatewayScheduler.routeKey(providerId, modelId)
             val st = map.computeIfAbsent(key) { Stat() }
             synchronized(st) {

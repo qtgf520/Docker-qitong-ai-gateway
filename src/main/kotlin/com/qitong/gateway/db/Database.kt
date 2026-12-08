@@ -3747,6 +3747,19 @@ Triple("v1.191", "说了不做根治（意图识别扩大 + 真执行才标完�
         return query("SELECT value FROM gateway_config WHERE key=?", key).firstOrNull()?.values?.firstOrNull()?.toString() ?: default
     }
 
+    /**
+     * ★ v1.318.7 按 LIKE 模式列出配置键（如 "model_fail_streak_%"）。
+     * 用途：启动自愈时批量复位被历史脏数据污染的失败计数键。
+     * 只返回 key，不返回 value，避免误用；空模式直接返回空列表。
+     */
+    fun listConfigKeysLike(likePattern: String): List<String> {
+        if (likePattern.isBlank()) return emptyList()
+        return runCatching {
+            query("SELECT key FROM gateway_config WHERE key LIKE ?", likePattern)
+                .mapNotNull { it.values.firstOrNull()?.toString()?.takeIf { k -> k.isNotBlank() } }
+        }.getOrDefault(emptyList())
+    }
+
     fun setConfig(key: String, value: String) {
         val exists = queryOne("SELECT COUNT(*) FROM gateway_config WHERE key=?", key) ?: 0
         if (exists > 0) {

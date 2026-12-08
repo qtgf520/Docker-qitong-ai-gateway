@@ -647,13 +647,32 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
                 return
             }
         }
-
         // 路由规则匹配（route/block）
         val rule = RoutingRuleManager.matchRule(database, path, call.request.headers["Authorization"] ?: "", call.request.queryParameters["model"] ?: "")
         if (rule != null && rule.action == "block") {
             respondJson(call, openAIError(403, rule.blockMessage.ifBlank { "Blocked by routing rule" }, "routing_blocked"), 403)
             return
         }
+
+        // ★ v1.318.7 【核心修复 · 对齐 APP 版】非对话类辅助端点绝不透传给上游模型。
+        //   线上实证（2026-12-08，60 分钟日志）：客户端（APP/第三方）轮询 /v1/usage、/v1/credits 等
+        //   余额/用量查询接口时，命中了 Main.kt 的 `post("/v1/{path...}")` 兜底路由 → 本函数收到
+        //   path="/v1/usage" → forwardToUpstream 的 targetPath 分支「其余透传」→ 拿 /v1/usage 去请求
+        //   Agnes/sensenova/AMD/openrouter 等等 56 个上游 → 全部 404。
+        //   灾难性后果（这才是「线上总是掉」的隐藏元凶）：
+        //     ① 每个上游 404 都会走失败分支 → markModelFailed() 把该模型 healthCache 写成
+        //        isHealthy=false 并同步进 modelHistory → 全站 56 个模型在一次次轮询中被集体拉黑，
+        //        首页/测速/排行全变「不可用」，真实对话请求排在它们后面，观感就是「掉」；
+        //     ② ModelUsageStats.record(false) 让 failStreak 暴涨（实测 nvidia/* 系列达 21、openrouter/* 达 23），
+        //        超过 model_failover_threshold(20) 后触发「显式模型允许启用测速排行兜底」，
+        //        用户点选的模型被偷偷换掉 → 「点灯没用」「模型乱切」；
+        //     ③ 一次轮询打 56 个上游 = 56 次无效出站流量 + 全站级 429 风险。
+        //   APP 版从不把非对话端点转给模型：它自己实现 /v1/usage 返回本地统计。
+        //   所以这里必须在本进程内直接答，绝不进上游循环。
+        if (handleLocalOnlyEndpoint(call, path)) {
+            return
+        }
+
 
         val rawBytes = call.receive<ByteArray>()
         recordTraffic(upload = rawBytes.size.toLong())
@@ -949,6 +968,21 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         // ★ v1.315.0 实时在途追踪：首页「正在调用」卡片的数据源（请求结束即消失）
         val inflightReqId = InFlightTracker.newReqId()
         var attemptNo = 0
+        // ★ v1.318.7 【防护层2】只有「真正的推理请求」才允许污染模型健康状态。
+        //   原因：健康状态（healthCache / modelHistory / ModelUsageStats）代表的是「这个模型能不能推理」。
+        //   如果拿一个非推理接口（如客户端轮询的 /v1/usage、/v1/files/xxx）去打上游，上游必然 404，
+        //   而 404 被当成「模型坏了」写进健康状态 → 全站模型被逐轮拉黑 → 用户看到「线上总是掉」。
+        //   防护层1（handleLocalOnlyEndpoint）已在入口拦掉已知的非推理端点；
+        //   这里是通用兜底：将来漏掉任何新端点，也不会再把它算成模型的错。
+        val isInferencePath = runCatching {
+            val pp = path.trim()
+            listOf(
+                "/v1/chat/completions", "/chat/completions", "/v1/completions",
+                "/v1/messages", "/v1/embeddings", "/v1/engines/", "/v1/rerank",
+                "/v1/moderations", "/v1/audio/", "/v1/images/", "/v1/video",
+                "/v1/videos", "/v1beta/models/", "/v1/responses"
+            ).any { pp.startsWith(it) }
+        }.getOrDefault(false)
         try {
         while (idx < usedList.size) {
 val targetModel = usedList[idx]
@@ -997,10 +1031,12 @@ val targetModel = usedList[idx]
                 } ?: run {
                     lastError = "上游响应超时（${targetModel.modelId}）"
                     lastStatusCode = 504
-                    GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
-                    GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
-                    ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
-                        System.currentTimeMillis() - attemptStartMs, 504)
+                    if (isInferencePath) {
+                        GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
+                        GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                        ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
+                            System.currentTimeMillis() - attemptStartMs, 504)
+                    }
                     false
                 }
                 if (success) {
@@ -1050,9 +1086,14 @@ val targetModel = usedList[idx]
                 // 非流式失败时记录错误并切换到下一模型（间隔缩短到 150ms，切换更流畅）
                 // ★ v1.265 失败分类冷却：优先用真实上游状态码（429→3min / 5xx→2min / 401→10min），否则用兜底 502
                 val realCode = if (lastUpstreamCode > 0) lastUpstreamCode else lastStatusCode
-                GatewayScheduler.markModelCooldown(targetModel.modelId, targetModel.providerId, realCode)
-                ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
-                    System.currentTimeMillis() - attemptStartMs, realCode)
+                // ★ v1.318.7 防护层2：非推理端点失败不记冷却、不记失败统计、不拉黑模型
+                if (isInferencePath) {
+                    GatewayScheduler.markModelCooldown(targetModel.modelId, targetModel.providerId, realCode)
+                    ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
+                        System.currentTimeMillis() - attemptStartMs, realCode)
+                } else {
+                    println("[Gateway] 非推理端点失败不计入模型健康（path=$path）：${targetModel.providerId}::${targetModel.modelId} code=$realCode")
+                }
                 println("[Gateway] 上游失败 ${targetModel.providerId}::${targetModel.modelId} code=$realCode err=${lastError ?: "空响应/非2xx"}")
                 lastUpstreamCode = 0
                 if (idx < usedList.size - 1) {
@@ -1062,12 +1103,15 @@ val targetModel = usedList[idx]
                 lastError = e.message
                 lastStatusCode = 502
                 // ★ v1.265 异常（网络/超时）也走冷却
-                GatewayScheduler.markModelCooldown(targetModel.modelId, targetModel.providerId, 0)
+                // ★ v1.318.7 防护层2：非推理端点异常同样不污染模型健康
+                if (isInferencePath) {
+                    GatewayScheduler.markModelCooldown(targetModel.modelId, targetModel.providerId, 0)
+                    GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
+                    GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                    ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
+                        System.currentTimeMillis() - attemptStartMs, 502)
+                }
                 println("[Gateway] 上游异常 ${targetModel.providerId}::${targetModel.modelId} → ${e.message}")
-                GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
-                GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
-                ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
-                    System.currentTimeMillis() - attemptStartMs, 502)
             } finally {
                 // ★ v1.318.3 【不再在这里摘灯】旧实现在每次尝试的 finally 里 complete，
                 //   导致故障转移期间首页卡片「消失→再出现」反复闪（綦桐：请求一次显示一次）。
@@ -2003,8 +2047,108 @@ val targetModel = usedList[idx]
         }
     }
 
-    // ============ 响应工具 ============
+    /**
+     * ★ v1.318.7 【本地终结端点】非对话类辅助接口在本进程内直接应答，绝不进上游故障转移循环。
+     *
+     * 背景（线上实证 2026-12-08）：客户端轮询 /v1/usage 时被 Main.kt 的兜底路由 post("/v1/{path...}")
+     * 接住 → 交给 proxyRequest → forwardToUpstream 的「其余透传」分支 → 拿 /v1/usage 请求全部 56 个上游
+     * → 全部 404 → 每一次 404 都执行 markModelFailed() + ModelUsageStats.record(false)，
+     * 导致全站模型被逐轮拉黑、failStreak 冲破模型切换阈值 → 用户观感就是「线上总是掉」「点灯没用」。
+     *
+     * 判定原则（对齐 APP 版）：只放行「真正的推理端点」，其余一律本地答。
+     * 这样即使将来客户端轮询任何未实现接口，也只会得到本地 404，绝不污染模型健康状态。
+     *
+     * @return true = 已在本进程内应答完毕，调用方必须立即 return，不能继续走上游。
+     */
+    private suspend fun handleLocalOnlyEndpoint(call: ApplicationCall, path: String): Boolean {
+        // 推理/生成类端点白名单：只有这些才允许转发上游（含透传能力）
+        val upstreamPrefixes = listOf(
+            "/v1/chat/completions", "/chat/completions", "/v1/completions",
+            "/v1/messages", "/v1/embeddings", "/v1/engines/", "/v1/rerank",
+            "/v1/moderations", "/v1/audio/", "/v1/images/", "/v1/video",
+            "/v1/videos", "/v1beta/models/", "/v1/responses"
+        )
+        val p = path.trim().substringBefore("?").ifBlank { "/" }
+        if (upstreamPrefixes.any { p.startsWith(it) }) return false
 
+        // 走到这里 = 非推理端点，全部本地处理
+        val ownerId = runCatching { call.attributes[ApiKeyOwnerKey] as Long }.getOrDefault(0L)
+        val owner = if (ownerId > 0) runCatching { database.getUserById(ownerId) }.getOrNull() else null
+        fun r2(v: Double): Double = Math.round(v * 100.0) / 100.0
+        val norm = p.removePrefix("/v1").ifBlank { "/" }
+        println("[Gateway][Local] 本地终结非推理端点 $p（owner=${ownerId}），不转发上游（保护模型健康状态）")
+
+        when {
+            // ---- 用量 / 余额查询族：客户端轮询最频繁的一批 ----
+            norm == "/usage" || norm == "/dashboard/billing/usage" || norm == "/billing/usage" -> {
+                val balance = owner?.let { runCatching { database.getUserBalance(it.id) }.getOrDefault(0.0) } ?: 0.0
+                val recharge = owner?.totalRecharge ?: 0.0
+                val used = (recharge - balance).coerceAtLeast(0.0)
+                val quotaUsed = owner?.quotaUsed?.coerceAtLeast(0L) ?: 0L
+                val quotaLimit = owner?.quotaLimit ?: 0L
+                respondJson(call, buildJsonObject {
+                    put("object", JsonPrimitive("billing"))
+                    put("total_usage", JsonPrimitive(r2(used)))
+                    put("total_balance", JsonPrimitive(r2(balance)))
+                    put("total_granted", JsonPrimitive(r2(recharge)))
+                    put("quota_used_tokens", JsonPrimitive(quotaUsed))
+                    put("quota_limit_tokens", JsonPrimitive(quotaLimit))
+                    put("username", JsonPrimitive(owner?.username ?: ""))
+                    put("data", buildJsonObject {
+                        put("total_usage", JsonPrimitive(r2(used)))
+                        put("total_balance", JsonPrimitive(r2(balance)))
+                        put("quotaUsed", JsonPrimitive(quotaUsed))
+                        put("quotaLimit", JsonPrimitive(quotaLimit))
+                    })
+                }.toString(), 200)
+                return true
+            }
+            norm == "/credits" || norm == "/balance" || norm == "/user/balance" -> {
+                val balance = owner?.let { runCatching { database.getUserBalance(it.id) }.getOrDefault(0.0) } ?: 0.0
+                val recharge = owner?.totalRecharge ?: 0.0
+                respondJson(call, buildJsonObject {
+                    put("code", JsonPrimitive(0))
+                    put("msg", JsonPrimitive("ok"))
+                    put("object", JsonPrimitive("credit_grants"))
+                    put("total_available", JsonPrimitive(r2(balance)))
+                    put("total_granted", JsonPrimitive(r2(recharge)))
+                    put("total_used", JsonPrimitive(r2((recharge - balance).coerceAtLeast(0.0))))
+                    put("data", buildJsonObject {
+                        put("total_usage", JsonPrimitive(r2((recharge - balance).coerceAtLeast(0.0))))
+                        put("total_balance", JsonPrimitive(r2(balance)))
+                        put("quotaUsed", JsonPrimitive(owner?.quotaUsed ?: 0L))
+                        put("quotaLimit", JsonPrimitive(owner?.quotaLimit ?: 0L))
+                        put("username", JsonPrimitive(owner?.username ?: ""))
+                    })
+                }.toString(), 200)
+                return true
+            }
+            // ---- 模型列表：本地可答（避免上游 /v1/models 各家格式不一）----
+            norm == "/models" -> {
+                val list = runCatching { database.getEnabledModels() }.getOrDefault(emptyList())
+                respondJson(call, buildJsonObject {
+                    put("object", JsonPrimitive("list"))
+                    put("data", kotlinx.serialization.json.JsonArray(list.map { m ->
+                        buildJsonObject {
+                            put("id", JsonPrimitive(m.modelId))
+                            put("object", JsonPrimitive("model"))
+                            put("owned_by", JsonPrimitive("qitong"))
+                        }
+                    }))
+                }.toString(), 200)
+                return true
+            }
+            // ---- 其余未知端点：本地 404，绝不打上游 ----
+            else -> {
+                respondJson(call, openAIError(404,
+                    "Endpoint $p is not proxied to upstream models. Only inference endpoints (/v1/chat/completions etc.) are forwarded.",
+                    "invalid_request_error"), 404)
+                return true
+            }
+        }
+    }
+
+    // ============ 响应工具 ============
     private suspend fun respondJson(call: ApplicationCall, body: String, status: Int, contentType: ContentType = ContentType.Application.Json) {
         try {
             call.respondText(body, contentType.withCharset(Charsets.UTF_8), HttpStatusCode.fromValue(status))
