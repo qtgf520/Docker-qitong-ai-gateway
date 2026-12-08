@@ -894,9 +894,13 @@ val targetModel = usedList[idx]
                 )
             }
             try {
-                // ★ v1.126 每次上游尝试加 320s 总超时（流式读超时 300s + 余量）：上游挂起直接判失败走下一模型，杜绝卡死
+                // ★ v1.126 每次上游尝试加总超时（流式读超时 + 余量）：上游挂起直接判失败走下一模型，杜绝卡死
                 // ★ v1.262 非流式收紧到 25s：模型挂起时快速切换，避免用户等 100+ 秒看到空白/超时
-                val attemptTimeoutMs = if (stream) 320_000L else 25_000L
+                // ★ v1.318.1 【对齐 APP 版行为】綦桐：「APP 上游卡了或未回复会保持通话、不断话，
+                //   现在出错就直接断开」。25 秒对「思考型模型 + 长上下文」明显不够（日志里 deepseek-flash
+                //   经常在 25s 处被掐断再换下一家，用户看到的就是"出错断开"）。
+                //   改为：非流式 120s。宁可多等，也不要在上游还在思考时把它判死。
+                val attemptTimeoutMs = if (stream) 320_000L else 120_000L
                 val success = kotlinx.coroutines.withTimeoutOrNull(attemptTimeoutMs) {
                     forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need)
                 } ?: run {
@@ -1345,44 +1349,67 @@ val targetModel = usedList[idx]
                             val buf = ByteArray(8192)
                             var n: Int
                             val sb = StringBuilder()   // ★ v1.108 流式 token 统计：捕获 SSE 文本提取 usage
-                            // ★ v1.160 流式空闲超时：上游 60s 无数据视为挂起，断开触发故障转移（原来 120s 太久，卡顿/断连根因之一）
-                            source.timeout().timeout(60, TimeUnit.SECONDS)
-                            while (true) {
-                                n = runCatching { source.read(buf) }.getOrNull() ?: -1
-                                if (n < 0) break
-                                if (n > 0) {
-                                    runCatching { writeFully(buf, 0, n); flush() }
-                                    downloadBytes += n
-                                    // 提取 SSE 数据行中的 usage（OpenAI 流式结尾会带 usage）
-                                    val chunk = String(buf, 0, n, Charsets.UTF_8)
-                                    if (!sawToolDelta && (chunk.contains("\"tool_calls\"") || chunk.contains("\"function\""))) sawToolDelta = true
-                                    sb.append(chunk)
-                                    val s = sb.toString()
-                                    val uIdx = s.lastIndexOf("\"usage\"")
-                                    if (uIdx >= 0) {
-                                        val brace = s.indexOf('{', uIdx)
-                                        if (brace >= 0) {
-                                            var depth = 0
-                                            var end = -1
-                                            for (j in brace until s.length) {
-                                                when (s[j]) {
-                                                    '{' -> depth++
-                                                    '}' -> { depth--; if (depth == 0) { end = j; break } }
+                            // ★ v1.160 流式空闲超时：上游无数据视为挂起
+                            // ★ v1.318.1 对齐 APP 版「保持通话」：60s 太短，思考型模型首 token 就可能超 60s，
+                            //   一断就变成用户看到的「出错断开」。放宽到 180s，并配合下方心跳保活。
+                            source.timeout().timeout(180, TimeUnit.SECONDS)
+                            // v1.318.1 SSE 心跳（协程版）：上游思考期间没有字节可转发，也要每 15s 给客户端发一行注释，
+                            //   否则 Nginx/客户端读超时会把连接掐断 —— 这就是「保持通话不断话」。
+                            //   writeFully/flush 是挂起函数，必须在本协程内调用，不能用 java.util.Timer。
+                            val lastWriteAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+                            val beatJob = kotlinx.coroutines.GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                while (true) {
+                                    kotlinx.coroutines.delay(15_000L)
+                                    if (System.currentTimeMillis() - lastWriteAt.get() < 15_000L) continue
+                                    val sent = runCatching {
+                                        writeFully(": keep-alive\n\n".toByteArray(Charsets.UTF_8)); flush(); true
+                                    }.getOrDefault(false)
+                                    if (!sent) break
+                                    lastWriteAt.set(System.currentTimeMillis())
+                                }
+                            }
+                            try {
+                                while (true) {
+                                    n = runCatching { source.read(buf) }.getOrNull() ?: -1
+                                    if (n < 0) break
+                                    if (n > 0) {
+                                        runCatching { writeFully(buf, 0, n); flush() }
+                                        lastWriteAt.set(System.currentTimeMillis())
+                                        downloadBytes += n
+                                        // 提取 SSE 数据行中的 usage（OpenAI 流式结尾会带 usage）
+                                        val chunk = String(buf, 0, n, Charsets.UTF_8)
+                                        if (!sawToolDelta && (chunk.contains("tool_calls") || chunk.contains("function"))) sawToolDelta = true
+                                        sb.append(chunk)
+                                        val s = sb.toString()
+                                        val uIdx = s.lastIndexOf("usage")
+                                        if (uIdx >= 0) {
+                                            val brace = s.indexOf('{', uIdx)
+                                            if (brace >= 0) {
+                                                var depth = 0
+                                                var end = -1
+                                                for (j in brace until s.length) {
+                                                    when (s[j]) {
+                                                        '{' -> depth++
+                                                        '}' -> { depth--; if (depth == 0) { end = j; break } }
+                                                    }
                                                 }
-                                            }
-                                            if (end > brace) {
-                                                runCatching {
-                                                    val uo = org.json.JSONObject(s.substring(brace, end + 1))
-                                                    val pt = uo.optInt("prompt_tokens", 0)
-                                                    val ct = uo.optInt("completion_tokens", 0)
-                                                    if (pt > 0 || ct > 0) { promptTokens = pt; completionTokens = ct; totalTokens = pt + ct }
+                                                if (end > brace) {
+                                                    runCatching {
+                                                        val uo = org.json.JSONObject(s.substring(brace, end + 1))
+                                                        val pt = uo.optInt("prompt_tokens", 0)
+                                                        val ct = uo.optInt("completion_tokens", 0)
+                                                        if (pt > 0 || ct > 0) { promptTokens = pt; completionTokens = ct; totalTokens = pt + ct }
+                                                    }
+                                                    sb.setLength(0)
                                                 }
-                                                sb.setLength(0)
                                             }
                                         }
+                                        if (sb.length > 4096) sb.setLength(0)
                                     }
-                                    if (sb.length > 4096) sb.setLength(0)  // 防内存增长
                                 }
+                            } finally {
+                                // v1.318.1 心跳定时器必须停，否则线程泄漏
+                                runCatching { beatJob.cancel() }
                             }
                         }
                     }

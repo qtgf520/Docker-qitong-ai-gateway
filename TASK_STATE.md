@@ -1,3 +1,10 @@
+## ✅ v1.318.1（修复 No user query found + 对齐 APP 版「保持通话」）
+> 记录时间：2026-12-08 03:30 / 本地验证通过，待发布
+- **① No user query found（严重）**：裁剪只保最后一条，工具轮次最后一条是 assistant/tool，user 被丢光 → 锚定「最后一条 user」永不丢 + 重建兜底至少留一条 user（trim 与 forceFit 同步）
+- **② 裁太狠**：deepseek-flash 等 6 个模型 context_window=4096 而服务商上限 256000 → 预算 2662 砍掉 233 条；修为模型窗口与服务商上限相差 4 倍以上时按服务商上限算
+- **③ 保持通话**：非流式 25s→120s、流式空闲 60s→180s、新增 SSE 心跳（15s 一次 `: keep-alive`，协程实现，finally cancel）
+- **实测**：① user 保护：243 条含 user 的请求裁后仍有 user（两种极端场景都验）② 预算兜底：cap=0 丢 197 条 / cap=256000 丢 0 条 ③ 保持通话：上游静默 25s，网关 HTTP 200 / T=25.97s 不断
+
 ## ✅ v1.318.0（切换暂存 · 20 秒窗口等下一次请求验证）
 > 记录时间：2026-12-08 02:36 / 本地端到端三路径验证通过，待发布
 - **新增 `SwitchStaging.kt`**：snapshotSwitch / commitSwitch / rollbackSwitch / pollStale / snapshotOf，`STAGE_TIMEOUT_MS = 20_000L`

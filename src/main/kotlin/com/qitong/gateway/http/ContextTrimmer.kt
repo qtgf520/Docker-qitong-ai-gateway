@@ -71,9 +71,20 @@ object ContextTrimmer {
         maxOutputTokens: Int = 0,
     ): Result {
         // 模型上下文优先；模型没填才用服务商上限（v1.316 起服务商只保留一个字段）
+        // ★ v1.318.1 【重要修正】模型窗口明显小于服务商上限时，取服务商上限。
+        //   真实事故：deepseek-flash 的 context_window 被配成 4096，而它所在服务商上限是 256000，
+        //   于是裁剪按 4096 算预算（2662），把 8.5 万 token 的历史砍掉 233 条 —— 等于把用户的对话记忆全丢了。
+        //   这不是"配置该改"就能解决的：全库有大量模型沿用默认 4096，逐个改不现实，
+        //   所以在这里做兜底：只要服务商声明了更大的窗口，就按服务商的来（宁可少裁，也不要瞎裁）。
+        val declared = model.contextWindow.toLong()
+        val upper = if (providerCtxCap > 0) providerCtxCap else 0L
         val window = when {
-            model.contextWindow > 0 -> model.contextWindow.toLong()
-            providerCtxCap > 0 -> providerCtxCap
+            declared > 0 && upper > declared * 4 -> {
+                println("[ContextTrim] ${model.modelId} 模型窗口($declared)远小于服务商上限($upper)，按服务商上限计算预算")
+                upper
+            }
+            declared > 0 -> declared
+            upper > 0 -> upper
             else -> 0L
         }
         val estBefore = estTokens(bodyStr)
@@ -107,17 +118,25 @@ object ContextTrimmer {
         var dropped = 0
         val lastIdx = items.size - 1
 
-        // 从最旧的非 system、非最后一条开始丢
+        // ★ v1.318.1 【关键修复】"No user query found in messages."
+        //   上一版只保「最后一条消息」，但如果最后一条是 assistant/tool（工具调用轮次很常见），
+        //   而前面的 user 全被当"中间历史"丢光，上游就会 400「消息里找不到用户提问」。
+        //   修法：显式锚定「最后一条 user」永不丢弃，并保证最终至少留一条 user。
+        fun roleOf(i: Int): String = runCatching {
+            items[i].jsonObject["role"]?.jsonPrimitive?.contentOrNull ?: ""
+        }.getOrDefault("")
+        val lastUserIdx = (items.size - 1 downTo 0).firstOrNull { roleOf(it) == "user" } ?: -1
+        val protectedIdx = setOf(lastIdx, lastUserIdx).filter { it >= 0 }.toSet()
+
+        // 从最旧的非 system、非受保护消息开始丢
         var cursor = 0
         while (total > budget && cursor < items.size) {
-            if (cursor != lastIdx && !hasSystem(cursor) && keep[cursor]) {
+            if (!protectedIdx.contains(cursor) && !hasSystem(cursor) && keep[cursor]) {
                 keep[cursor] = false
                 total -= sizeOf(cursor)
                 dropped++
-                // 丢过头可能把整段历史清空，保留这里的所有权判断由后续循环继续
             }
             cursor++
-            // 全部中间都丢完仍不够 → 跳出，走文本截断兜底
             if (cursor >= items.size) break
         }
 
@@ -147,7 +166,15 @@ object ContextTrimmer {
             }
         }
 
-        val keptList = items.filterIndexed { i, _ -> keep[i] }
+        val keptList0 = items.filterIndexed { i, _ -> keep[i] }
+        // ★ v1.318.1 兜底：如果丢完之后一条 user 都不剩（最后一条是 assistant/tool 且 user 被丢光），
+        //   就把「最后一条 user」补回去。上游（DeepSeek/OpenAI）没有 user 会 400「No user query found in messages」。
+        val keptList = if (keptList0.any { runCatching { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "user" }.getOrDefault(false) }) {
+            keptList0
+        } else if (lastUserIdx >= 0) {
+            // 插到最前面（system 之后的位置由上游自行处理），保证顺序上 user 在 assistant 之前
+            listOf(items[lastUserIdx]) + keptList0
+        } else keptList0
         val rebuilt = runCatching {
             val m = root.toMutableMap()
             if (keptList.isEmpty()) {
@@ -192,10 +219,16 @@ object ContextTrimmer {
 
         val keep = BooleanArray(items.size) { true }
         var total = items.indices.sumOf { sizeOf(it) }
+        // ★ v1.318.1 同 trim：锚定「最后一一条 user」与「最后一条」，都不许丢
+        fun roleAt(i: Int) = runCatching {
+            items[i].jsonObject["role"]?.jsonPrimitive?.contentOrNull ?: ""
+        }.getOrDefault("")
+        val lastUserAt = (items.size - 1 downTo 0).firstOrNull { roleAt(it) == "user" } ?: -1
+        val protect = setOf(lastIdx, lastUserAt).filter { it >= 0 }.toSet()
         // 先按最旧优先丢掉中间历史
         for (i in items.indices) {
             if (total <= budget) break
-            if (i != lastIdx && !isSystem(i)) {
+            if (!protect.contains(i) && !isSystem(i)) {
                 keep[i] = false
                 total -= sizeOf(i)
             }
@@ -216,11 +249,14 @@ object ContextTrimmer {
         }
         // system 一条都不剩时补回第一条 system，否则人格会丢
         val kept = items.filterIndexed { i, _ -> keep[i] }
-        val finalList = if (kept.isEmpty()) listOf(items[lastIdx]) else {
-            val hasSys = kept.any { runCatching { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "system" }.getOrDefault(false) }
-            if (hasSys) kept else {
+        // ★ v1.318.1 兜底：强裁后也必须留一条 user，否则上游报「找不到用户提问」
+        val keptWithUser = if (kept.any { runCatching { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "user" }.getOrDefault(false) }) kept
+            else if (lastUserAt >= 0) listOf(items[lastUserAt]) + kept else kept
+        val finalList = if (keptWithUser.isEmpty()) listOf(items[lastIdx]) else {
+            val hasSys = keptWithUser.any { runCatching { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "system" }.getOrDefault(false) }
+            if (hasSys) keptWithUser else {
                 val firstSys = items.firstOrNull { runCatching { it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "system" }.getOrDefault(false) }
-                if (firstSys != null) listOf(firstSys) + kept else kept
+                if (firstSys != null) listOf(firstSys) + keptWithUser else keptWithUser
             }
         }
         val m = root.toMutableMap()
