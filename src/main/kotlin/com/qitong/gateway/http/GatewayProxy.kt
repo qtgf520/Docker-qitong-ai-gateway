@@ -714,7 +714,15 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
                 val decided: String? = runCatching {
                     kotlinx.coroutines.withTimeoutOrNull(14_000) {
                         // ★ v1.313.8 把「能力需求 + 真实调用成功率」一起交给大脑，并做输出校验
-                        SmartDispatcher.decide(database, ownerId, candidates, need, lastServedKey)
+                        SmartDispatcher.decide(
+                            database = database,
+                            userId = ownerId,
+                            candidates = candidates,
+                            need = need,
+                            currentKey = lastServedKey,
+                            poolKeys = forcedPoolKeysOf(ownerId, isQtaiSj),
+                            userIntent = userMsg,
+                        )
                     }
                 }.getOrNull()
                 if (!decided.isNullOrBlank()) {
@@ -1605,13 +1613,24 @@ val targetModel = usedList[idx]
             }
         }
 
-        /** 取某用户视角的最近命中 key（userId<=0 → 全局） */
-        fun servedKeyOf(userId: Long): String =
-            if (userId <= 0L) lastServedKey else (lastServedByUser[userId] ?: "")
+        /**
+         * 取某用户视角的最近命中 key。
+         * ★ v1.317 修正：本地/无 Key 请求（ownerId=0）只写全局，若用户级为空则回退全局，
+         *   否则管理员在后台自己测试时的命中会“看不见”（灯不亮）。
+         *   但只要该用户自己命中过，就以用户级为准，不会串号。
+         */
+        fun servedKeyOf(userId: Long): String {
+            if (userId <= 0L) return lastServedKey
+            val u = lastServedByUser[userId]
+            return if (u.isNullOrBlank()) lastServedKey else u
+        }
 
-        /** 取某用户视角的最近命中时间戳 */
-        fun servedAtOf(userId: Long): Long =
-            if (userId <= 0L) lastServedAt else (lastServedAtByUser[userId] ?: 0L)
+        /** 取某用户视角的最近命中时间戳（同上：用户级空则回退全局） */
+        fun servedAtOf(userId: Long): Long {
+            if (userId <= 0L) return lastServedAt
+            val at = lastServedAtByUser[userId]
+            return if (at == null || at <= 0L) lastServedAt else at
+        }
 
         /** 自动测速协程句柄 */
         @Volatile

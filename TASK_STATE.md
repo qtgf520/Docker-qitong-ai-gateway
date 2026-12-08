@@ -1,3 +1,36 @@
+## ✅ v1.317.0（绿灯三态对齐 APP 版 + qtai-sj 大脑真正懂事 · 已构建/已验证/本地全绿）
+> 记录时间：2026-12-08 01:45 / 本地端到端三态验证通过，待发布
+- **① 绿灯三态**：`.pool-dot.calling`（青色脉冲=此刻在跑）/ `.pool-dot.on`（实心绿=30 秒内命中）/ `.pool-dot.lit`（空心绿边=点灯待命）；优先级 inflight > 30s 命中 > 点灯
+- **② 30 秒活跃窗口**：对齐 APP 版 `isActive = idleSeconds>=0 && idleSeconds<30`；`/api/status` 与 `/api/gateway/forced-pool/status` 新增 `runtimeServedActive`/`runtimeServedAgeMs`/`inflightKeys`/`inflightActiveCount`
+- **③ 大脑扩参**：`SmartDispatcher.decide()` 增 `poolKeys`/`userIntent`，metrics 每候选增 `poolRank`/`inPool`，userPrompt 四段式，sysPrompt 加 7/8/9 三条硬规则（看懂用户的话 / 尊重池序 / 不瞎折腾）
+- **④ servedKeyOf 回退**：用户级为空回退全局，解决 ownerId=0 请求「看不见」
+- **验证**：调用中 `inflight=[9001::mock-model]`；刚结束 `active=true ageMs=600`；等 32 秒 `active=false ageMs=38986`；真实页面 JS `node --check rc=0`
+- **PITFALLS**：新增 A38（绿灯无时效窗口）/A39（三态混用一个灯）/A40（大脑不看池序意图）/A41（用户级不回退全局）
+
+## ✅ v1.316.1（后台白屏紧急修复 · 已构建/已推送/已 Release/✅ 已部署上线）
+> 记录时间：2026-12-08 09:05 / 线上 version=1.316.1 healthy
+- **现象**：后台服务商弹窗打开即 `Uncaught SyntaxError: Invalid or unexpected token (at admin:1753:5)` 整页白屏
+- **根因**：v1.316.0 删重字段时把 AdminJs1.kt raw string 里的 JS 静默截断（`'+...+'` 少收尾引号）+ 多出一行只剩 ` '` 的空片段，且该行位于 `window._pvGpInit=(...,'')` 数组字面量内部
+- **修法**：从备份取原完整行（269 字符）仅做 `pvMaxCtxLen`→`pvCtxLen` 等长替换（266 字符），补回 `'</div>'+` 闭合行
+- **流程升级**：发布前必须校验「拼接后的真实页面 JS」：`curl / | 提取 <script> | node --check`，rc=0 才算过（PITFALLS A36）
+- **台账**：commit 3885c45 / Release 473097113 / jar 40,482,269（sha256 b1ac9985…）
+
+## ✅ v1.316.0（20 万 token 超限根治 + 服务商上下文合并 · 已构建/已推送/已 Release/✅ 已部署上线）
+> 记录时间：2026-12-08 08:50 / 线上 version=1.316.0 healthy
+- **根因**：`CapabilityRouter.contextFits` 只参与排序（把装不下的剔出候选），请求体从未被裁剪；`maxContextLen` 仅收缩输出 max_tokens，与输入无关
+- **修法**：新增 `ContextTrimmer.kt` —— `trim()` 按 `window×0.90 − 预留输出` 算预算，保 system + 保最后一条，从最旧丢中间，仍超则截断最后一条；`forceFit()` 供上游 400/413 命中 `context length`/`maximum context`/`input tokens` 时按 ×0.6 再 ×0.5 强裁后重试
+- **字段合并**：`contextLen` 与 `maxContextLen` 合一（界面只留 `pvCtxLen`，保存双写，读取 maxContextLen 优先回落 contextLen）
+- **顺带修**：重试成功后 `isSuccess` 未重算导致「重试成功却判失败（日志『上游失败 code=200』）」
+- **台账**：commit d5e6557 / Release 473087660 / jar 40,482,339（sha256 33182487…）
+
+## ✅ v1.315.0（显式选模型脱离强制池 + 首页实时「正在调用」+ 命中按用户隔离 · 已构建/已推送/已 Release）
+> 记录时间：2026-12-08 01:45
+- **核心 bug ①**：`buildAttemptModels` 具体模型分支末尾有无条件 `if (forcedModels.isNotEmpty())` 把强制池插到候选最前，未区分 qtai-sj → 显式选模型被强制池接管
+- **核心 bug ②**：请求循环 `poolExtended` 无条件追加 12 个测速排行模型 → 一次失败就换人
+- **核心 bug ③**：`lastServedKey` 是 companion 全局单值 → 普通用户首页看到别人的模型
+- **修法**：显式分支加 `model_failover_threshold`（默认 20）未达阈值直接 `return listOf(primary)`；循环加 `strictSingleModel` 短路；新建 `InFlightTracker`（ConcurrentHashMap + 剔 10 分钟僵尸）；`/api/status` 增 `inflight`/`inflightCount`/`modelFailoverThreshold`；companion 增 `lastServedByUser`/`servedKeyOf`；前端加 `inflightCard` + 1s 轮询
+- **台账**：commit 2a8dc6b / Release 472719185 / jar 40,464,667
+
 ## ✅ v1.289（紧急安全修复：关闭开放注册 + 收紧管理接口权限 · 已构建/已推送/已 Release/✅ 已部署上线）
 > 记录时间：2026-12-03 01:50 / 部署完成：线上 <香港服务器> 双端口 version=1.289（health 18889 / api/status 18080 均 ok，models_count=40）
 - **攻击背景**：2026-12-03 00:31-01:01 攻击者 183.226.141.72 批量注册 probe\* 账号后经 `/api/linux/exec` 开 proot shell，还留下 `proot -R /data/qitong/linux/alpine /bin/sh -c head` 进程。

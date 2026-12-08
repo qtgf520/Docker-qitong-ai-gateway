@@ -104,6 +104,8 @@ object SmartDispatcher {
         candidates: List<String>,
         need: CapabilityRouter.Need = CapabilityRouter.Need(),
         currentKey: String = "",   // ★ v1.314 当前正在服务的模型（让大脑知道"现在是谁在干活"）
+        poolKeys: List<String> = emptyList(),   // ★ v1.317 池序（让大脑知道用户排的优先级，不要无故违背）
+        userIntent: String = "",                // ★ v1.317 用户本轮说的话（让大脑真正"读懂需求"）
     ): String? {
         if (candidates.isEmpty()) return null
         if (!isEnabled(database, userId)) return null
@@ -163,6 +165,9 @@ object SmartDispatcher {
                     put("truncated", stat?.truncated ?: 0)
                     put("toolMiss", stat?.toolMiss ?: 0)
                     put("current", key == currentKey)
+                    // ★ v1.317 池序位置（0=池首 = 用户最优先），-1=不在池内
+                    put("poolRank", poolKeys.indexOf(key))
+                    put("inPool", poolKeys.contains(key))
                 })
             }
         }
@@ -176,9 +181,21 @@ object SmartDispatcher {
             "5) 分档战绩压过声明：toolCalls≥3 且 toolRate<0.5 的模型，工具请求一律不选（这是真被调用时掉链子的证据）；toolMiss 多的模型同理。\n" +
             "6) 参考历史不要重复踩坑：emptyReply/truncated 明显多的模型，只作为最后备选。\n" +
             "排序偏好：先满足硬规则，再看 realRate/toolRate 的真实战绩，再看 failStreak，最后才看 ttft/TPS。realRate=-1 表示还没被真实调用过，按中性看待，不要因为“没数据”就优先它。\n" +
+            "7) 看懂用户本轮的话：明确要求某类能力（写代码/长文/看图/工具/闲聊）就优先选能干这事的模型；轻松寲聊不要拿重型推理模型烧。\n" +
+            "8) 尊重用户排的池序：poolRank 更小且也能干时就别跳过它去选靠后的（排序是用户意图，不是建议）。\n" +
+            "9) 不要瞎折腾：current=true 且无问题就继续用它；每次都换一个只会让用户觉得不稳。\n" +
             "只能从给定候选中选择。key 必须**原样照抄**候选数组里的 \"key\" 字段（形如 \"7::gpt-4o\"），不要只写模型名、不要加引号外的内容。\n" +
             "严格只输出 JSON：{\"key\":\"providerId::modelId\",\"why\":\"不超过12字的中文理由\"}，不要输出任何解释。"
-        val userPrompt = "本次请求需求：$needStr\n候选实时数据（JSON数组）：\n$metrics"
+        // ★ v1.317 把「用户原话 + 池序 + 当前在干活的人」一起交给大脑，它才能真"理解"而不是按分数机械排序
+        val intentBrief = userIntent.trim().take(400).ifBlank { "（本轮无文本预言）" }
+        val poolBrief = if (poolKeys.isEmpty()) "（未配池）"
+            else poolKeys.take(15).mapIndexed { i, k -> "#${i + 1} $k${if (k == currentKey) " <-当前在用" else ""}" }.joinToString("；")
+        val currentBrief = currentKey.ifBlank { "（还没有人在干活）" }
+        val userPrompt = "【用户本轮说的话】\n" + intentBrief +
+            "\n\n【用户排的池序（越前越优先，无故不要违背）】\n" + poolBrief +
+            "\n\n【当前在干活的模型】\n" + currentBrief +
+            "\n\n【本次请求需求】\n$needStr" +
+            "\n\n【候选实时数据（JSON 数组）】\n$metrics"
 
         val payload = buildJsonObject {
             put("model", brainModel.modelId)

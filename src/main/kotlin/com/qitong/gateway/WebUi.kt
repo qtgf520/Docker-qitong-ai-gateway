@@ -550,7 +550,11 @@ th .sort-ind{color:var(--primary);font-size:10px;margin-left:3px}
 .badge.amber{background:rgba(217,154,61,.14);color:var(--amber)}
 .pool-dot{width:10px;height:10px;border-radius:50%;background:var(--surface2);border:1.5px solid var(--border);display:inline-block;cursor:pointer;transition:.15s;vertical-align:middle}
 .pool-dot.on{background:var(--green);border-color:var(--green)}
-.pool-dot.pooled{background:var(--amber);border-color:var(--amber)}
+.pool-dot.pooled{background:transparent;border-color:var(--amber);box-shadow:none}
+/* ★ v1.317 三态灯：lit=池首待命(空心绿边) / on=实锁绿(30秒内命中) / calling=脉冲(正在调用) */
+.pool-dot.lit{border-color:var(--green);box-shadow:0 0 0 2px rgba(63,178,127,.18) inset}
+.pool-dot.calling{background:var(--cyan);border-color:var(--cyan);animation:dotCalling 1s ease-in-out infinite}
+@keyframes dotCalling{0%,100%{box-shadow:0 0 0 0 rgba(6,182,212,.55);transform:scale(1)}50%{box-shadow:0 0 0 5px rgba(6,182,212,0);transform:scale(1.15)}}
 /* ★ v1.310 乐观点灯：点击后 0.8 秒内呼吸闪烁，表示「正在确认」，服务端返回后落到 .on 或回滚 */
 .pool-dot.pending{animation:dotPending .8s ease-in-out infinite}
 @keyframes dotPending{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}

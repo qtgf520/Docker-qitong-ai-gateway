@@ -5712,6 +5712,21 @@ fun Application.moduleWeb(database: Database) {
                     "isAdmin" to isAdmin,
                     "runtimeServedKey" to com.qitong.gateway.http.GatewayProxy.servedKeyOf(u.id),
                     "runtimeServedAt" to com.qitong.gateway.http.GatewayProxy.servedAtOf(u.id),
+                    // ★ v1.317 三态灯需要的判定：是否还在活跃窗口（对齐 APP 版 30 秒内有流量才算 active）
+                    "runtimeServedActive" to run {
+                        val at = com.qitong.gateway.http.GatewayProxy.servedAtOf(u.id)
+                        at > 0 && (System.currentTimeMillis() - at) < 30_000L
+                    },
+                    "runtimeServedAgeMs" to run {
+                        val at = com.qitong.gateway.http.GatewayProxy.servedAtOf(u.id)
+                        if (at > 0) System.currentTimeMillis() - at else -1L
+                    },
+                    // ★ v1.317 在途请求（正在调用中）对应的模型 key，用于「调用中」脉冲灯
+                    "inflightKeys" to com.qitong.gateway.http.InFlightTracker
+                        .snapshot(userId = if (isAdmin) 0L else u.id)
+                        .map { it["key"] as? String ?: "" }
+                        .filter { it.isNotBlank() },
+                    "inflightActiveCount" to com.qitong.gateway.http.InFlightTracker.count(if (isAdmin) 0L else u.id),
                     "brainEnabled" to com.qitong.gateway.http.SmartDispatcher.isEnabled(database, u.id),
                 ),
                 "ok",

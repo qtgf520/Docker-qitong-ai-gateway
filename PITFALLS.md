@@ -389,3 +389,50 @@
   2. 必须新增长行时，拆成多段短字符串用 `+` 连接，每段控制在 200 字符内。
   3. 写完后**立刻回读该行长度并打印全文**核对，不要凭直觉认为写进去了。
 - **必查**：改完先 `len(line)` 打印原长 vs 新长，再跑语法校验。
+
+## A38 · 绿灯只认「最近命中」，没有时效窗口 → 几小时前的命中仍然常亮
+
+- **症状**：后台某个模型亮着绿点，用户以为「它正在干活」，其实那是几小时前的一次命中，当前根本没流量。
+- **根因**：灯的状态取自 `lastServedKey`（最后一次成功命中的模型 key），这是**无时效的历史值**，不区分「刚刚」和「很久以前」。
+- **修法**：引入活跃窗口（对齐 APP 版 `isActive = idleSeconds >= 0 && idleSeconds < 30`）：
+  ```kotlin
+  val ageMs = now - lastServedAt
+  val active = ageMs >= 0 && ageMs < 30_000   // 30 秒内有流量才算活跃
+  ```
+  `/api/status` 同时暴露 `runtimeServedActive` / `runtimeServedAgeMs`，前端按 `runtimeServedAgeMs` 显示「刚刚命中 Ns 前」。
+- **必查**：用 mock 上游打通一次请求后，`active=true / ageMs≈600`；空等 32 秒再查必须变成 `active=false / ageMs≈39000`。两项都过才算对。
+
+## A39 · 点灯态与命中态混用同一个灯 → 用户点灯后就以为在跑
+
+- **症状**：用户点灯选了模型 A，页面显示绿点，但实际请求可能正跑在模型 B 上；反过来 B 在跑时 A 也亮着。
+- **根因**：一个 `.pool-dot` 承担了三种语义（点灯选中 / 正在调用 / 刚刚命中），视觉上无法区分，用户必然误判。
+- **修法**：拆成三态，语义互斥：
+  | 态 | class | 视觉 | 含义 |
+  |---|---|---|---|
+  | 调用中 | `.pool-dot.calling` | 青色实心 + 脉冲 | 此刻请求打在这个模型上 |
+  | 刚刚命中 | `.pool-dot.on` | 绿色实心 | 30 秒内成功服务过 |
+  | 点灯待命 | `.pool-dot.lit` | 绿色空心描边 | 被点为当前生效，本次还没轮到它 |
+  判定优先级：`inflightOf(key)` → `runtimeServedActive` → 点灯态。同时 `activeBadge` 文案同步为「⏳ 调用中 / ✅ 刚刚命中 Ns前 / 🎯 点灯待命」。
+- **必查**：三态必须分别构造出真实证据（发请求时看 calling、结束后看 on、只点灯不发请求看 lit），不能只验一态就收工。
+
+## A40 · 大脑不看「用户池序」也不看「用户本轮说的话」→ 白白瞎折腾
+
+- **症状**：用户明确排好了池序、或者在对话里说了「我要用 X」，大脑（SmartDispatcher）仍然选一个池外/池尾的模型，判定结果频繁作废。
+- **根因**：`decide()` 只收到候选模型的能力指标（速度/成功率/工具支持），既没有池序信息，也没有用户意图文本，等于闭着眼睛做决策。
+- **修法**：
+  1. 签名扩参：`decide(database, userId, candidates, need, currentKey, poolKeys: List<String> = emptyList(), userIntent: String = "")`。
+  2. 每个候选的 metrics 补 `poolRank`（`poolKeys.indexOf(key)`，0=池首，-1=不在池）与 `inPool`。
+  3. userPrompt 改四段式：【用户本轮说的话】【用户排的池序】【当前在干活的模型】【本次请求需求】+ 候选 JSON。
+  4. sysPrompt 加硬规则：「7) 看懂用户本轮说的话 8) 尊重用户排的池序 9) 不要瞎折腾」。
+- **必查**：造一个「池首 vs 池尾指标接近」的场景，看大脑是否按池序优先；再造一句用户意图文本，看 choice 是否跟随。日志里 `作废次数` 必须为 0。
+
+## A41 · 用户级「最近命中」为空时不回退全局 → 无 Key 的本地请求页面一片空白
+
+- **症状**：用本地直连（`Authorization` 头带 key 之外的方式，或 ownerId=0）打一次请求，请求明明成功了，用户在首页却看不到「正在调用/刚刚命中」。
+- **根因**：`servedKeyOf(userId)` 只查 `lastServedByUser[userId]`，而 ownerId=0 的请求写进了全局槽；查用户级拿到 null 就直接返回 null，不回退——「看不见」。
+- **修法**：先查用户级，为空再回退全局（既防串号又防看不见）：
+  ```kotlin
+  fun servedKeyOf(userId: Long): String? =
+      lastServedByUser[userId] ?: lastServedKey   // 用户级优先，兜底全局
+  ```
+- **必查**：分别用「带用户 key」和「无 key 本地直连」各打一次，两种身份都要能在自己的视角看到本轮的模型；两个用户同时发请求时不得互相看见对方的模型（隔离验证）。

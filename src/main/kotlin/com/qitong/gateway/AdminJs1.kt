@@ -439,6 +439,11 @@ api('/api/status').then(function(r){
   var active = st.forcedActive || st.activeModel || ''; // 当前强制活跃
   var runtimeKey = st.runtimeActiveKey || '';           // 最近一次实际成功命中的模型 key
   var runtimeMid = st.runtimeActive || '';
+  // ★ v1.317 三态灯基础数据（对齐 APP 版语义）
+  var runtimeActiveNow = !!st.runtimeServedActive;        // 最近 30 秒内真的在干活
+  var runtimeAgeMs = (typeof st.runtimeServedAgeMs === 'number') ? st.runtimeServedAgeMs : -1;
+  var inflightKeys = st.inflightKeys || [];               // 正在调用中的 key（请求还没结束）
+  function inflightOf(k){ return inflightKeys.indexOf(k) >= 0; }
   (st.pipelineSorted || []).forEach(function(key, i){
    var parts = key.split('::');
    var mid = parts.length > 1 ? parts[1] : key;
@@ -446,17 +451,25 @@ api('/api/status').then(function(r){
    var h = (st.healthCache || []).find(function(x){ return x.key === key; });
    var ok = h ? h.isHealthy : false;
    var inPool = pool.indexOf(key) >= 0;
-   var isServed = runtimeKey && runtimeKey === key;       // 本次实际走了这个模型
-   var isActive = isServed || (!runtimeKey && ((mid === active) || (inPool && pool[0] === key)));
+   // ★ v1.317 三态灯（对齐 APP 版绿灯语义）：
+   //   calling  = 此刻请求正在这个模型上跑（脉冲灯，最强）
+   //   live     = 30 秒内真的命中过（实心绿灯，= APP 的 active）
+   //   idle-pool= 池首/点灯选中但没在干活（空心绿边，表示“轮到它就会用”）
+   //   之前的 bug：只要 runtimeKey === key 就永远常亮，几小时前的一次命中也能点亮，看着像还在用。
+   var isCalling = inflightOf(key);
+   var isLive = (runtimeKey === key) && runtimeActiveNow;
+   var isPoolHead = inPool && pool[0] === key;
+   var isLit = (mid === active) || isPoolHead;   // 点灯/池首选中的那个"应当用它"
+   var isServed = isLive;                        // 兼容下方旧变量
    var lat = (h && h.isHealthy && h.totalMs > 0) ? h.totalMs + 'ms' : '—';
    var ttft = (h && h.isHealthy && h.ttftMs > 0) ? h.ttftMs + 'ms' : '—';
    var tps = (h && h.isHealthy && h.tps > 0) ? h.tps.toFixed(2) + ' tok/s' : '—';
-   // 池灯：点击=强制切换到此模型（点灯）；亮=正在实际服务
-   var dotCls = isActive ? 'on' : (inPool ? 'pooled' : '');
-   var dotTitle = isServed ? '当前实际命中，点击强制切到本模型' : (isActive ? '当前强制活跃，点击移出' : '点击强制切换到此模型');
+   // 池灯三态：calling=正在调用(脉冲) > live=30秒内命中(实心) > lit=池首待命(空心绿边)
+   var dotCls = isCalling ? 'on calling' : (isLive ? 'on' : (isLit ? 'pooled lit' : (inPool ? 'pooled' : '')));
+   var dotTitle = isCalling ? '此刻正在调用这个模型' : (isLive ? ('刚刚用过（' + Math.round(runtimeAgeMs/1000) + '秒前命中）') : (isLit ? '池首/点灯待命：轮到它就会用' : (inPool ? '在故障池里（非池首）' : '点击切到这个模型（置池首+点灯）')));
    var poolDot = '<span class="pool-dot ' + dotCls + '" data-key="' + key.replace(/'/g, '') + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + key.replace(/'/g, '') + '\')" style="cursor:pointer"></span>';
    var poolBtn = '<button class="btn-ghost ' + (inPool ? 'danger' : '') + '" style="padding:2px 8px;font-size:12px" onclick="toggleForcedModel(\'' + key.replace(/'/g, '') + '\')">' + (inPool ? '移出池' : '加入池') + '</button>';
-   var activeBadge = isServed ? ' <span class="badge cyan">实际服务中</span>' : (isActive && !runtimeKey ? ' <span class="badge green">强制</span>' : '');
+   var activeBadge = isCalling ? ' <span class="badge cyan">⏳ 调用中</span>' : (isLive ? (' <span class="badge green">✅ 刚刚命中 ' + Math.round(runtimeAgeMs/1000) + 's前</span>') : (isLit ? ' <span class="badge">🎯 点灯待命</span>' : ''));
     rankRows += '<tr><td>' + poolDot + '</td><td>' + (i+1) + '</td><td>' + esc(mid) + activeBadge + '</td><td>P' + esc(pid) + '</td><td>' + ttft + '</td><td>' + tps + '</td><td>' + lat + '</td><td>' + statusBadge(h) + '</td><td>' + chTags(h) + '</td><td>' + poolBtn + '</td></tr>';
   });
   // 强制故障池（★ v1.166 表格化展示对齐测速排行榜：序号/模型/服务商/状态/操作列，每个模型独立一行，▲▼/灯/移出按钮分开独立）
@@ -473,8 +486,11 @@ api('/api/status').then(function(r){
     var cls = isRt ? 'cyan' : (isTop ? 'green' : 'purple');
     var upBtn = idx > 0 ? '<button class="pool-move" title="上移（提高切换优先）" onclick="movePoolItem(\'' + k.replace(/'/g, '') + '\',\'up\',event)">▲</button>' : '<button class="pool-move dim" disabled>▲</button>';
     var downBtn = idx < pool.length-1 ? '<button class="pool-move" title="下移（降低切换优先）" onclick="movePoolItem(\'' + k.replace(/'/g, '') + '\',\'down\',event)">▼</button>' : '<button class="pool-move dim" disabled>▼</button>';
-    var dotCls = isRt ? 'on' : (isTop ? 'on' : '');
-    var dotTitle = isRt ? '当前实际命中，点击强制切到本模型' : (isTop ? '当前池首，点击强制切到本模型' : '点击强制切换到此模型');
+    // ★ v1.317 与排行榜同一套三态语义
+    var isCalling2 = inflightOf(k);
+    var isLive2 = (runtimeKey === k) && runtimeActiveNow;
+    var dotCls = isCalling2 ? 'on calling' : (isLive2 ? 'on' : (isTop ? 'pooled lit' : 'pooled'));
+    var dotTitle = isCalling2 ? '此刻正在调用这个模型' : (isLive2 ? ('刚刚命中（' + Math.round(runtimeAgeMs/1000) + '秒前）') : (isTop ? '池首待命：qtai-sj 优先用它' : '点击切到这个模型（置池首+点灯）'));
     var poolDot = '<span class="pool-dot ' + dotCls + '" data-key="' + k.replace(/'/g, '') + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + k.replace(/'/g, '') + '\')" style="cursor:pointer;display:inline-block"></span>';
     return '<tr><td>' + (idx+1) + '</td><td>' + poolDot + ' <b style="color:var(--text)">' + esc(mid) + '</b>' + (isRt ? ' <span class="badge cyan">实际</span>' : '') + (isTop ? ' <span class="badge green">池首</span>' : '') + '</td><td>P' + esc(pid) + '</td><td>' + statusBadge(h) + '</td><td style="white-space:nowrap">' + upBtn + downBtn + ' <button class="btn-ghost danger" style="padding:1px 8px;font-size:11px" onclick="if(confirm(\'移出该模型？\'))toggleForcedModel(\'' + k.replace(/'/g, '') + '\')">移出</button></td></tr>';
    }).join('');
