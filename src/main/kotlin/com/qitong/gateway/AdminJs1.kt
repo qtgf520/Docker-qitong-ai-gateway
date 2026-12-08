@@ -1159,8 +1159,7 @@ window.editProvider = function(id){
    // ★ v1.299 1. 上下文设置
    '<div class="card" style="background:var(--inset);margin-top:10px;padding:12px"><h3 style="margin:0 0 8px;font-size:14px">① 上下文设置</h3>'+
     '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">上下文长度：建议设为您日常使用的最大值。最大上下文长度：建议设为模型 API 支持的最大值。上下文达到阈值时由客户端自动压缩，防止超限。上下文并非越大越好。</div>'+
-    '<div class="form-row"><label>最大上下文长度（k tokens）</label><input id="pvCtxLen" class="input" type="number" value="'+(((((p.maxContextLen||0)||(p.contextLen||0)))>0)?Math.round((((p.maxContextLen||0)||(p.contextLen||0)))/1000):128)+'"><small style="color:var(--muted)">该服务商模型支持的最大上下文（k tokens），默认 128。超出的历史会被自动裁剪（丢最旧、保 system 与本次提问）</small></div>'+
-    '
+    '<div class="form-row"><label>最大上下文长度（k tokens）</label><input id="pvCtxLen" class="input" type="number" value="'+((p.maxContextLen||0)>0?Math.round((p.maxContextLen)/1000):128)+'"><small style="color:var(--muted)">模型 API 支持的最大上下文（k tokens），默认 128</small></div>'+
    '</div>'+
    // ★ v1.299 2. 模型参数设置
    '<div class="card" style="background:var(--inset);margin-top:10px;padding:12px"><h3 style="margin:0 0 8px;font-size:14px">② 模型参数设置</h3>'+

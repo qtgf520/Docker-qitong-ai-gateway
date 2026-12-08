@@ -363,3 +363,29 @@
 - **根因**：`contextLen` 与 `maxContextLen` 并存，代码里只有 `maxContextLen` 参与 `max_tokens` 收缩，`contextLen` 几乎没被用 —— 填了等于没填。
 - **修法（v1.316.0）**：界面只保留「最大上下文长度」（绑 `pvCtxLen`），保存时 `contextLen` 与 `maxContextLen` 同步写同值；`AdminApi` 读取时优先 `maxContextLen`，为空则回落旧的 `contextLen`，历史数据无缝迁移。
 - **必查**：同一语义出现两个字段名，八成是历史遗留没收敛，先查「哪个真的被读」，只留那个。
+
+## A36 · 只校验 AdminJs*.kt 的 raw string 不够，必须校验「拼接后的真实页面 JS」
+
+- **症状**：后台某弹窗打开就 `Uncaught SyntaxError: Invalid or unexpected token`，整页白屏；但 `node --check` 单独扫所有 `AdminJs*.kt` 的 `"""..."""` 块却 **rc=0 通过**。
+- **根因**：AdminJs 里的 JS 是「一个个 Kotlin 字符串片段拼起来的数组字面量」，单块 raw string 各自合法，但**拼接边界**（少一个 `+`、少一对引号、多一行空片段）只有合并后才是真语法。本次 v1.316.0 删重复字段时把 `'+...+'` 的收尾引号截断，单独看每块像没事，拼起来就炸。
+- **修法**：验证分两级，第二级才作数：
+  ```bash
+  # ① 粗查（只管 raw string 内部）
+  python3 -c "..." > /tmp/alljs.js && node --check /tmp/alljs.js
+  # ② 真正可靠：起服务、抓页面 HTML、提取 <script> 合并后校验
+  curl -s http://127.0.0.1:18080/     | python3 -c "import sys,re; h=sys.stdin.read(); print('
+;
+'.join(re.findall(r'<script[^>]*>(.*?)</script>', h, re.S)))" > /tmp/page.js
+  node --check /tmp/page.js      # ★ 这一步 rc=0 才算真的不白屏
+  ```
+- **必查**：线上发布后也要跑一次（`ssh 服务器 'curl -s 127.0.0.1:18080/ ...'`），因为 jar 里的页面才是用户看到的。
+
+## A37 · 用 edit/写文件工具改长 Kotlin raw string，末尾会被截断（反复踩）
+
+- **症状**：写入的长行总是「刚好在某个字符处断掉」，导致引号/括号不配对；单看文件觉得写对了，编译或运行才炸。
+- **根因**：写文件通道对超长单行有截断，且**不报错**（静默截断），比报错更危险。
+- **修法**：
+  1. **不要重写长行**：优先「从备份里取完整原行 → 只做等长替换」（如把 `pvMaxCtxLen` 换成 `pvCtxLen`，长度变化最小）。
+  2. 必须新增长行时，拆成多段短字符串用 `+` 连接，每段控制在 200 字符内。
+  3. 写完后**立刻回读该行长度并打印全文**核对，不要凭直觉认为写进去了。
+- **必查**：改完先 `len(line)` 打印原长 vs 新长，再跑语法校验。
