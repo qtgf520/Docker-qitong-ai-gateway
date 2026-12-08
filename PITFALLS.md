@@ -498,3 +498,32 @@
 `，防 Nginx/客户端读超时掐连接。
 - **坑**：心跳**不能用 `java.util.Timer`** —— `writeFully/flush` 是挂起函数，Timer 线程里调用会编译失败（`Suspension functions can only be called within coroutine body`）。必须用 `launch { delay(15s); writeFully(...) }` 协程，并在 `finally` 里 `cancel()` 防线程泄漏。
 - **必查**：mock 上游静默 25s 后吐字，网关应全程保持连接、HTTP 200，且客户端在静默期能收到 `: keep-alive`。
+
+## A49 · 点灯「没用」：setActive 要求「模型必须在池内」，点池外模型直接失败但仍提示成功
+
+- **症状**：点灯后收到「已切到 xxx」，实际流量还在跑别的模型；池首位也没变。
+- **根因**：`ActiveModelWriter.setActive` 先跑 `normalizeKey`（只在现有池里找），找不到就 `return Result(ok=false, reason="模型不在强制池内...")`。用户点的模型往往不在池里 → 直接失败。
+- **APP 版基准**：`GatewayViewModel.forceModel` 是 `pool.remove(modelKey)` + `pool.add(0, modelKey)`，**没有「必须在池内」的校验**，池空就新建成员。
+- **修法**：`normalizeKey` 命中就复用、未命中就用原样 key；然后把该 key 提到池首位并落库，再写 active。
+- **必查**：点一个池外模型，池应从 `a,b` 变成 `新模型,a,b`。
+
+## A50 · 点灯后流量还是跑别的模型：没有「点灯保护期」
+
+- **症状**：点了灯，日志显示点灯置首了，但跑起来很快又换了别的模型。
+- **根因**：点灯只是把模型排到候选首位，一旦它失败/慢，故障转移立刻换走 —— 用户视角就是「点灯没用」。APP 版点灯是直接生效、不会因为一次失败就换。
+- **修法**：加 `lit_lock_seconds`（默认 300s）。手动点灯后这段时间内，qtai-sj 只试点灯模型，`poolExtended = attemptModels`（不扩兜底池）。失败如实报错，让用户知道模型挂了。
+- **必查**：点灯后发 qtai-sj 请求，日志必须出现「点灯保护期…只试 xxx」且「首选=1 兜底池=1」。
+
+## A51 · 「跑一半停了」：切换暂存无条件回滚，两个都挂的模型来回踢
+
+- **症状**：执行到一半突然中断，日志里反复出现 `暂存切换 A→B` / `暂存超窗回滚 B→A`。
+- **根因**：`pollStale` 超窗后**无条件**回滚到 fromKey，但 fromKey 当时也可能在 429 冷却 —— 回滚等于把请求从一个死模型换到另一个死模型。
+- **修法**：`pollStale` 增加 `healthOf` 回调，回滚前校验 fromKey 的健康度与冷却状态；它自己也不健康就放弃回滚。
+- **必查**：两个模型都在冷却时，日志应出现「放弃回滚：xxx 当前也不健康」，且不再出现来回切换。
+
+## A52 · 前端把内部版本号拼进用户提示（显示「已切到 xxx v46」）
+
+- **症状**：点灯成功提示是「已切到 deepseek-flash v46」，用户看不懂 v46 是什么。
+- **根因**：`AdminJs1` 里 `var ver = ' v' + d.activeVersion` 直接拼到 toast。`activeVersion` 是乐观锁用的内部计数（点灯次数），不是给用户看的版本。
+- **修法**：提示里去掉版本号，只显示模型名与作用域。
+- **必查**：页面 HTML 里 `activeVersion` 出现次数应为 0。

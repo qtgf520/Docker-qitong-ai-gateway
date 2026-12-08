@@ -348,6 +348,18 @@ class GatewayProxy(private val database: Database) {
                 if (need.needsCapability) {
                     println("[Gateway] qtai-sj 池能力分层：能干=${poolCapOk.size} 未知=${poolCapUnknown.size} 需求=${need.describe()}")
                 }
+                // ★ v1.318.2 【对齐 APP 版「点灯直接切过去」】
+                //   APP 的 forceModel 是直接把该模型置顶并生效，不会因为一次失败就跑到别人那里。
+                //   綦桐明确：「点灯没有用，不是直接强制切换过去…APP 的切换直接切过去了」。
+                //   所以：用户手动点灯的 5 分钟内，qtai-sj 只试点灯模型（严格单模），
+                //   失败就如实报错让他知道这个模型挂了，而不是偷偷换一个让他以为点灯没生效。
+                val manualAt = runCatching { com.qitong.gateway.http.ActiveModelWriter.manualAt(database, userId) }.getOrDefault(0L)
+                val litLockMs = runCatching { database.getConfig("lit_lock_seconds", "300").trim().toLong() }.getOrDefault(300L) * 1000L
+                val litLocked = manualAt > 0 && (System.currentTimeMillis() - manualAt) < litLockMs
+                if (litLocked && litModel != null) {
+                    println("[Gateway] 点灯保护期（${(System.currentTimeMillis() - manualAt) / 1000}s / ${litLockMs / 1000}s）：只试 ${litModel.modelId}，不自动切换")
+                    return listOf(litModel)
+                }
                 println("[Gateway] qtai-sj 走强制池 ${poolFinal.size} 个（上限10）+ 测速排行兜底 ${fallback.size} 个 · $litDesc")
                 return combined
             }
@@ -576,7 +588,17 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         //   为什么放这里而不是定时器：定时器会在用户盯着页面时偷偷把灯改回去，观感是灯自己乱跳；
         //   放在请求入口，回滚永远发生在有真实流量要进来的时刻，语义就是
         //   「上一次切换在 20 秒内没有被下一轮流量验证，就撤销它」。
-        val probedRollbackKey = runCatching { SwitchStaging.pollStale(ownerId) }.getOrNull()
+        val probedRollbackKey = runCatching {
+            SwitchStaging.pollStale(ownerId) { fromKey ->
+                // ★ v1.318.2 回滚前校验原模型健康度：两个都挂着时不要来回踢
+                val parts = fromKey.split("::")
+                val pid = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                val mid = parts.getOrNull(1) ?: ""
+                val h = GatewayScheduler.healthOf(pid, mid)
+                val cooling = GatewayScheduler.isCoolingDown(mid, pid)
+                h == null || (h.isHealthy && !cooling)
+            }
+        }.getOrNull()
         if (!probedRollbackKey.isNullOrBlank()) {
             rememberServed(ownerId, probedRollbackKey)
             runCatching {
@@ -846,10 +868,17 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         if (strictSingleModel) {
             println("[Gateway] 显式模型严格模式：只试 ${attemptModels[0].modelId}（连续失败 $explicitStreak/$explicitThreshold），不扩兜底池")
         }
+        // ★ v1.318.2 点灯保护期同样禁止扩兜底池：用户点名要用这个模型，就只试它，
+        //   失败如实报错，不要偷偷换一个（那样用户会以为点灯没生效）。
+        val litSingle = isQtaiSj && attemptModels.size == 1 && runCatching {
+            val mAt = com.qitong.gateway.http.ActiveModelWriter.manualAt(database, ownerId)
+            val lockMs = database.getConfig("lit_lock_seconds", "300").trim().toLong() * 1000L
+            mAt > 0 && (System.currentTimeMillis() - mAt) < lockMs && attemptModels[0].modelId == modelId
+        }.getOrDefault(false)
 
         // ★ v1.262 关键修复「qtai-sj 返回200空白/全失败」根因：强制池内模型全挂（429配额打光/参数错）时，
         //   自动扩到全量已启用模型按测速排行兜底，绝不让 3 个死模型拖死整个 qtai-sj。
-        val poolExtended = if (strictSingleModel) attemptModels else run {
+        val poolExtended = if (strictSingleModel || litSingle) attemptModels else run {
             val poolKeys = attemptModels.map { it.providerId to it.modelId }.toSet()
             // ★ v1.265 兜底池：排除首选已含的 + 排除冷却中的（避免反复撞 429/故障模型），只取测速排行前 12
             // ★ v1.313.8 兜底池也必须过能力关：要工具的请求，兜底时同样优先「实测/声明有工具」的模型，
@@ -924,7 +953,14 @@ val targetModel = usedList[idx]
                     //   · 本次命中的模型 == 请求发起时在用的模型 → 说明这次切换被下一轮流量验证了，确认它。
                     runCatching {
                         val nowKey = "${targetModel.providerId}::${targetModel.modelId}"
-                        if (keyAtRequestStart.isNotBlank() && keyAtRequestStart != nowKey) {
+                        // ★ v1.318.2 点灯优先：如果用户刚刚手动点灯（20 秒内），本次自动切换不参与暂存/回滚，
+                        //   否则用户点了 A，流量却跑到 B，20 秒后又"回滚"成 B → 用户看到的就是"点灯没用"。
+                        val manualAt = com.qitong.gateway.http.ActiveModelWriter.manualAt(database, ownerId)
+                        val manualRecent = manualAt > 0 && (System.currentTimeMillis() - manualAt) < 60_000L
+                        if (manualRecent) {
+                            println("[SwitchStage] 用户刚手动点过灯（${(System.currentTimeMillis() - manualAt) / 1000}s 前），本次不暂存切换")
+                            com.qitong.gateway.http.SwitchStaging.clear(ownerId)
+                        } else if (keyAtRequestStart.isNotBlank() && keyAtRequestStart != nowKey) {
                             SwitchStaging.snapshotSwitch(ownerId, keyAtRequestStart, nowKey, "failover")
                         } else if (keyAtRequestStart == nowKey) {
                             SwitchStaging.commitSwitch(ownerId)

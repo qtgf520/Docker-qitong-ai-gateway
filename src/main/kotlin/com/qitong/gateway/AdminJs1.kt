@@ -927,9 +927,9 @@ window.forceSwitchModel = function(key){
   if(r.code === 0){
    var d = r.data || {};
    var shown = d.activeModel || d.activeKey || key;
-   var ver = (d.activeVersion != null) ? (' v' + d.activeVersion) : '';
    var scope = d.scope === 'GLOBAL' ? '（全站）' : (d.scope === 'USER' ? '（仅你自己）' : '');
-   toast('已切到 ' + String(shown).split('::').pop() + scope + ver, true);
+   // ★ v1.318.2 不再把内部版本号拼进提示（之前显示成「已切到 xxx v46」，用户一脸问号）
+   toast('✅ 已切到 ' + String(shown).split('::').pop() + scope, true);
    // ③ 用服务端真实返回值校正一次，保证灯位置绝对准
    renderPoolLightsFromServer();
   } else {

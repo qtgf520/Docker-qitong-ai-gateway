@@ -1,3 +1,13 @@
+## ✅ v1.318.2（点灯直接切过去 · 对齐 APP 版 · 修「跑一半停」）
+> 记录时间：2026-12-08 03:55 / 本地端到端验证通过，待发布
+- **① 点灯没用**：setActive 有「必须在池内」校验，点池外模型直接失败。改为 APP 版 forceModel 语义：无条件提到池首 + 池空新建。实测点池外 good-b → ok=true，池 `good-a,dead-x` → `good-b,good-a,dead-x`
+- **② 点灯后跑别的模型**：新增 lit_lock_seconds（默认 300s）点灯保护期，期间 qtai-sj 只试点灯模型，不扩兜底池。实测日志「点灯保护期（11s / 300s）：只试 good-b」+「首选=1 兜底池=1」
+- **③ 跑一半停**：pollStale 超窗无条件回滚，两边都 429 时来回踢。改为回滚前校验 fromKey 健康+冷却，不健康则放弃回滚
+- **④ 去掉 v46**：前端不再把 active_version 拼进 toast（页面 activeVersion 残留 0）
+- **⑤ 点灯 60s 内不参与切换暂存**，避免把刚点的灯改回去
+- **页面 JS**：html 542,140 / js 490,898 / node --check rc=0
+- **PITFALLS**：新增 A49/A50/A51/A52
+
 ## ✅ v1.318.1（修复 No user query found + 对齐 APP 版「保持通话」）
 > 记录时间：2026-12-08 03:30 / 本地验证通过，待发布
 - **① No user query found（严重）**：裁剪只保最后一条，工具轮次最后一条是 assistant/tool，user 被丢光 → 锚定「最后一条 user」永不丢 + 重建兜底至少留一条 user（trim 与 forceFit 同步）

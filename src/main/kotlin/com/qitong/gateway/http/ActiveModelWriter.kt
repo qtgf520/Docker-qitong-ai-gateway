@@ -133,12 +133,25 @@ object ActiveModelWriter {
      * setConfig 失败一律返回 ok=false，绝不静默成功。
      */
     fun setActive(db: Database, userId: Long, modelInput: String, isAdmin: Boolean): Result {
-        val key = normalizeKey(db, userId, modelInput)
-            ?: return Result(
-                ok = false,
-                reason = "模型不在强制池内：$modelInput。" +
-                    "池内现有：" + pool(db, userId).joinToString(",").ifBlank { "（空）" },
-            )
+        // ★ v1.318.2 【对齐 APP 版 forceModel】点灯不是"从池里挑一个"，而是"把这个模型放到池首位并立即生效"。
+        //   APP 原逻辑（GatewayViewModel.forceModel）：pool.remove(modelKey) + pool.add(0, modelKey) + 写 activeNode，
+        //   没有"必须在池内"的前置校验 —— 池空就新建一个成员。
+        //   本版加重校验是 bug：用户点一个不在池里的模型 → normalizeKey 返回 null → 直接失败，
+        //   前端只看到"已切到 xxx v46"但实际什么都没变，于是"点灯没用"。
+        val want = modelInput.trim()
+        if (want.isEmpty()) return Result(ok = false, reason = "目标模型为空")
+        // 1) 解析成池内完整 key（命中就复用，未命中就用原样 key：允许点池外模型）
+        val resolved = normalizeKey(db, userId, want) ?: want
+        // 2) 把这个模型提到池首位（APP 语义），并落库
+        runCatching {
+            val cur = pool(db, userId).toMutableList()
+            cur.remove(resolved)
+            cur.removeAll { it.substringAfter("::", it) == resolved.substringAfter("::", resolved) && it != resolved }
+            cur.add(0, resolved)
+            val joined = cur.joinToString(",")
+            if (userId > 0L) db.setUserConfig(userId, K_POOL, joined) else db.setConfig(K_POOL, joined)
+        }
+        val key = resolved
 
         return runCatching {
             if (isAdmin) {

@@ -98,13 +98,27 @@ object SwitchStaging {
     /**
      * 在下一次请求发起时调用：若暂存已超窗（>20s）说明这次切换没被验证，返回要回滚的 fromKey；
      * 未超窗则返回 null（等这一轮请求来验证）。
+     *
+     * ★ v1.318.2 回滚前必须验健康：之前无条件回滚，导致 21::MiniCPM 和 2::deepseek-flash 两个都在 429 时
+     *   来回踢皮球（日志：切换→回滚→再切换→再回滚），用户看到的就是「跑一半停了」。
+     *   现在：只有当 fromKey 那个模型当前是健康的、才回滚；它自己也挂着就放弃回滚（回滚过去也是死）。
+     *
+     * @param healthOf 传入 fromKey，返回该模型现在是否健康；为 null 表示不校验（保持旧行为）
      */
     @Synchronized
-    fun pollStale(userId: Long, now: Long = System.currentTimeMillis()): String? {
+    fun pollStale(userId: Long, now: Long = System.currentTimeMillis(), healthOf: ((String) -> Boolean)? = null): String? {
         val sc = scopeOf(userId)
         val st = stages[sc] ?: return null
         if (now - st.stagedAt <= STAGE_TIMEOUT_MS) return null
         stages.remove(sc)
+        // 回滚目标自己不健康 → 不回滚（否则只是把请求从一个死模型换到另一个死模型）
+        if (healthOf != null) {
+            val ok = runCatching { healthOf(st.fromKey) }.getOrDefault(false)
+            if (!ok) {
+                println("[SwitchStage] 放弃回滚：${st.fromKey} 当前也不健康（避免两个死模型来回踢）")
+                return null
+            }
+        }
         println("[SwitchStage] 暂存超窗回滚 ${st.toKey} → ${st.fromKey}（等了 ${now - st.stagedAt}ms，期间没有下一次请求）")
         return st.fromKey
     }
