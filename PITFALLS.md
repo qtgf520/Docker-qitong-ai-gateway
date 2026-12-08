@@ -545,3 +545,43 @@
   3. 流结束后：无产出 → `return false` 走故障转移重试；有产出但没收尾 → 记录降级（不能重试，客户端已收到半截）。
 - **坑**：断流判定必须放在 `respondBytesWriter` 的 lambda **外部**（lambda 内不能 `return false`）。
 - **必查**：模拟上游发一条就断连，日志必须出现「上游流未正常收尾」；正常流不应误判。
+
+## A55 · 首次请求直接返回空白（200 + [DONE] 但一个 content 都不给）
+
+- **症状**：用户第一次请求某个模型，上游正常返回 200 + `data: [DONE]`，但客户端收到的是空白，没有任何正文。
+- **根因**：旧 `hasContent` 只判断「上游有没有字节」，空壳流（只有 `role` 首块 + `finish_reason` + `[DONE]`）有字节 → 判成功 → 用户看到空白。
+- **修法**：
+  1. 新增 `chunkHasBody()`：判断 SSE 块里是否含「真正的正文」——`delta.content` 非空字符串 或 `tool_calls` 非空；排除只有 `role` 的空壳首块、排除 `"content":null`。
+  2. **预读门控**：在提交响应头之前，先把上游字节读进 `preBuf`，确认有正文才真正开始转发。读到 EOF 仍无正文 → 一个字节都没发出去，干净 `return false` 走故障转移。
+  3. 预读窗口 12 秒 / 32KB：秒回空壳在窗口内被抓出来换模型；真慢热模型超窗放行，由心跳保活。
+  4. 预读期间响应头未提交、心跳还没开始，客户端会干等，所以必须有窗口。
+- **坑**：
+  - 不能「边转边判」：一旦写了响应头/推了字节，客户端就开始收，后面再判失败换模型，客户端会因为已收到 `data: [DONE]` 而停读，第二段内容看不到 → 还是空白。
+  - `bufferedSrc.request(1)` 探测已消费首块，预读拿到的是同一批字节，无副作用。
+- **必查**：模拟空壳流（role + finish + DONE，无 content）→ 日志必须出现「上游空响应」且返回的是友好提示而非空白；正常流（含 role 首块 + 正文 + usage + DONE）一个字节不丢。
+
+## A56 · 预测式预热只认强制池首 → 显式选模型时白预热
+
+- **症状**：用户显式选了非 qtai-sj 的模型，预热管理器仍然在预热「qtai-sj 池首」，跟本次请求毫无关系。
+- **根因**：`PredictivePrewarm.notifyThinkingStarted` 在 `buildAttemptModels` 之前就被调用（旧位置 773 行），`predict()` 只读强制池/测速榜，不吃显式模型的候选列表。
+- **修法**：
+  1. `RequestContext` 新增 `candidates: List<String>` 字段；`notifyThinkingStarted` 新增同名参数。
+  2. 调用点后移到 `poolExtended` 构建完成之后，传入 `poolExtended.map { routeKey(it.providerId, it.modelId) }`。
+  3. `predict()` 新增第 ⓪ 优先级：在「本次请求自己的候选序」里找当前模型的下一个，跳过当前模型；候选为空才回落强制池/测速榜/最优。
+  4. 单模严格模式（`strictSingleModel`）下 `poolExtended=attemptModels` 只有 1 个 → 显式补测速榜前 3 个作为预热方向。
+  5. `notifySwitchCompleted` 只在「真的发生了模型切换」（命中 key != 请求发起时在用 key）时调用，否则每轮成功都清空预热态，永远等不到命中。
+- **坑**：旧实现每次请求成功都调一次 `notifySwitchCompleted` → 预热好的「下一个」立刻被清掉，等于每轮都要重新预热。
+- **必查**：日志出现 `[Prewarm] 900::normal-test → 预热下一个 …（候选 4 个）`；`/api/status` 的 `prewarm.candidatesCount` > 1。
+
+## A57 · 预读门控期间客户端无心跳会超时
+
+- **症状**：把空壳流判失败后，慢热模型（思考型、长上下文）首 token 要 30 秒以上时，客户端读超时断开。
+- **根因**：预读期间响应头未提交、心跳协程还没启动，客户端干等。
+- **修法**：预读窗口上限 12 秒 / 32KB，超窗即放行进正常转发，由已有的 15 秒心跳保活。
+- **必查**：慢热模型请求全程不超时，心跳日志正常输出。
+
+## A58 · 预热状态不可观测 → 排障只能看日志
+
+- **症状**：想确认预热到底有没有按真实候选序在跑，只能 `grep` 日志。
+- **修法**：`PredictivePrewarm.snapshot()` 新增 `candidatesCount` / `contextModel`；`Main.kt` 的 `/api/status` 的 `prewarm` 对象同步输出。
+- **必查**：`/api/status` 返回 `prewarm.candidatesCount` 与 `prewarm.contextModel`。

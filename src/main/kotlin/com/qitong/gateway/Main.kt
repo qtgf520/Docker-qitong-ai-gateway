@@ -5522,6 +5522,9 @@ fun Application.moduleWeb(database: Database) {
                         put("prewarmedKey", JsonPrimitive(pw["prewarmedKey"] as? String ?: ""))
                         put("prewarmCount", JsonPrimitive(pw["prewarmCount"] as? Int ?: 0))
                         put("prewarmHitCount", JsonPrimitive(pw["prewarmHitCount"] as? Int ?: 0))
+                        // ★ v1.318.4 观测：确认预判用的是「本次请求真实候选序」（candidatesCount>1）而不是池首
+                        put("candidatesCount", JsonPrimitive(pw["candidatesCount"] as? Int ?: 0))
+                        put("contextModel", JsonPrimitive(pw["contextModel"] as? String ?: ""))
                     })
                     // 自动测速：管理员=全局；用户=自己的
                     val autoSpeedStr = if (isAdmin) {

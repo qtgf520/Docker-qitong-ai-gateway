@@ -36,7 +36,8 @@ object PredictivePrewarm {
         val providerId: Long = 0L,
         val requestType: String = "text",   // text/vision/audio/video（当前仅记录，预测按模型走）
         val userId: Long = 0L,              // 用户池隔离：>0 用户池，<=0 全局池
-        val at: Long = System.currentTimeMillis()
+        val candidates: List<String> = emptyList(),  // ★ v1.318.4 本次请求实际候选（显式模型用它预测下一个）
+        val at: Long = System.currentTimeMillis(),
     )
 
     @Volatile
@@ -65,9 +66,10 @@ object PredictivePrewarm {
         modelId: String,
         providerId: Long = 0L,
         requestType: String = "text",
-        userId: Long = 0L
+        userId: Long = 0L,
+        candidates: List<String> = emptyList(),
     ) {
-        lastContext = RequestContext(modelId, providerId, requestType, userId)
+        lastContext = RequestContext(modelId, providerId, requestType, userId, candidates)
         // 后台异步预热，绝不阻塞主请求
         GlobalScope.launch(Dispatchers.IO) {
             runCatching { prewarm(database) }
@@ -96,6 +98,9 @@ object PredictivePrewarm {
         "prewarmedAt" to prewarmedAt,
         "prewarmCount" to prewarmCount,
         "prewarmHitCount" to prewarmHitCount,
+        // ★ v1.318.4 观测：本次请求的候选规模 + 当前模型，确认预判走的是真实候选序而非池首
+        "candidatesCount" to (lastContext?.candidates?.size ?: 0),
+        "contextModel" to (lastContext?.modelId ?: ""),
         "active" to (prewarmedKey != null)
     )
 
@@ -111,6 +116,9 @@ object PredictivePrewarm {
         if (prewarmedKey == key && System.currentTimeMillis() - prewarmedAt < PREWARM_TTL) return
         val provider = database.getProviderById(target.providerId) ?: return
         if (!provider.isEnabled) return
+        // ★ v1.318.4 预热可观测：把「当前模型 → 预热目标」和候选规模打出来，
+        //   排障时能一眼确认它是按本次请求真实候选序在预测，而不是在猜强制池首。
+        println("[Prewarm] ${ctx.providerId}::${ctx.modelId} → 预热下一个 ${key}（候选 ${ctx.candidates.size} 个）")
         prewarmConnection(provider, target)
         prewarmedKey = key
         prewarmedAt = System.currentTimeMillis()
@@ -118,7 +126,17 @@ object PredictivePrewarm {
     }
 
     /**
-     * 三级预测策略（对齐原APP：①强制池下一个 → ②测速榜下一个 → ③健康最优）
+     * 预测策略（★ v1.318.4 学习 APP 版：请求前就预热「本次请求真正的下一个候选」）
+     *
+     * 优先级：
+     *   ⓪ 【新增·最优先】本次请求自己的故障转移候选序（attemptModels）里，当前模型的下一个
+     *      —— 这是唯一能保证「真的发生切换时，目标连接已就绪」的来源。
+     *      显式选模型（不走 qtai-sj）时旧版只会看强制池/测速榜，池首还是 qtai-sj 的，
+     *      于是预热的根本不是这个请求会切过去的目标，等于白预热（綦桐要求对齐 APP）。
+     *   ① 强制故障池中当前命中模型的下一个（池序=切换优先）
+     *   ② 测速排行榜中当前模型的下一个健康模型（按延迟升序）
+     *   ③ 兜底：全局最优模型（getBestModel），再兜底排序首个
+     *
      * 均要求目标模型 启用 + 健康（避免预热一个挂了/禁用的模型白费）
      */
     private fun predict(database: Database, ctx: RequestContext): AiModel? {
@@ -127,21 +145,40 @@ object PredictivePrewarm {
         val sorted = GatewayScheduler.getSortedModels(models)
             .filter { GatewayScheduler.healthCache[GatewayScheduler.routeKey(it.providerId, it.modelId)]?.isHealthy != false }
 
+        val curKey = "${ctx.providerId}::${ctx.modelId}"
+        fun findByKey(k: String): AiModel? {
+            val parts = k.split("::")
+            return if (parts.size == 2) {
+                sorted.firstOrNull { it.providerId.toString() == parts[0] && it.modelId == parts[1] }
+            } else sorted.firstOrNull { it.modelId == k }
+        }
+
+        // ⓪ 【v1.318.4 核心】本次请求真实候选序里的下一个（跳过当前正在用的）
+        val candidateNext = runCatching {
+            val cands = ctx.candidates.filter { it.isNotBlank() }
+            if (cands.isEmpty()) return@runCatching null
+            // 当前模型在候选里的位置：优先精确 key，其次按 modelId 后缀匹配
+            var curIdx = cands.indexOfFirst { it == curKey || it.endsWith("::${ctx.modelId}") }
+            if (curIdx < 0) curIdx = -1
+            // 从当前位置往后找第一个 != 当前模型的健康候选
+            for (i in (curIdx + 1) until cands.size) {
+                val k = cands[i]
+                if (k == curKey || k.endsWith("::${ctx.modelId}")) continue
+                findByKey(k)?.let { return@runCatching it }
+            }
+            // 当前模型不在候选里（例如大脑决策换过模型）：取候选首个
+            cands.firstOrNull { k -> k != curKey && !k.endsWith("::${ctx.modelId}") }?.let { findByKey(it) }
+        }.getOrNull()
+
         // ① 强制故障池下一个（用户池优先，其次全局池；池序=切换优先）
         val poolNext = runCatching {
             val poolRaw = if (ctx.userId > 0) database.getUserConfig(ctx.userId, "forced_pool_keys", "")
                 else database.getConfig("forced_pool_keys", "")
             val pool = poolRaw.split(",").map { it.trim() }.filter { it.isNotBlank() }
             if (pool.isNotEmpty()) {
-                val curKey = "${ctx.providerId}::${ctx.modelId}"
                 val curIdx = pool.indexOfFirst { it == curKey || it.endsWith("::${ctx.modelId}") }
                 val nextKey = if (curIdx in 0 until pool.size - 1) pool[curIdx + 1] else null
-                if (nextKey != null) {
-                    val parts = nextKey.split("::")
-                    sorted.firstOrNull {
-                        (parts.size == 2 && it.providerId.toString() == parts[0]) && it.modelId == parts.getOrNull(1)
-                    } ?: sorted.firstOrNull { it.modelId == nextKey }
-                } else null
+                if (nextKey != null) findByKey(nextKey) else null
             } else null
         }.getOrNull()
 
@@ -149,25 +186,16 @@ object PredictivePrewarm {
         val rankNext = runCatching {
             val keys = GatewayScheduler.pipelineSortedModelKeys
             if (keys.isNotEmpty()) {
-                val curKey = "${ctx.providerId}::${ctx.modelId}"
                 val curIdx = keys.indexOfFirst { it == curKey || it.endsWith("::${ctx.modelId}") }
                 val nextKey = if (curIdx in 0 until keys.size - 1) keys[curIdx + 1] else keys.first()
-                val parts = nextKey.split("::")
-                sorted.firstOrNull {
-                    (parts.size == 2 && it.providerId.toString() == parts[0]) && it.modelId == parts.getOrNull(1)
-                } ?: sorted.firstOrNull { it.modelId == nextKey }
+                findByKey(nextKey)
             } else null
         }.getOrNull()
 
         // ③ 兜底：全局最优模型 → 排序首个
-        val best = GatewayScheduler.getBestModel()?.let { bestKey ->
-            val parts = bestKey.split("::")
-            sorted.firstOrNull {
-                (parts.size == 2 && it.providerId.toString() == parts[0]) && it.modelId == parts.getOrNull(1)
-            } ?: sorted.firstOrNull { it.modelId == bestKey }
-        }
+        val best = GatewayScheduler.getBestModel()?.let { findByKey(it) }
 
-        return poolNext ?: rankNext ?: best ?: sorted.firstOrNull()
+        return candidateNext ?: poolNext ?: rankNext ?: best ?: sorted.firstOrNull()
     }
 
     /** 对预测目标发轻量 HEAD 请求：完成 TCP+TLS 握手，连接进共享池（5s 超时，失败静默） */

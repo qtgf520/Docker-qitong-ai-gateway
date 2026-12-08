@@ -770,15 +770,6 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             }
         }
 
-        // ★ v1.172 预测式预热：请求发出前记录当前模型上下文（大脑思考阶段），后台三级预测并预建"下一个故障转移目标"连接
-        //   对齐原APP v3.18.24：qtai-sj 思考时提前介入，故障转移时切换毫秒级完成（纯后台异步，不阻塞主请求）
-        runCatching {
-            val curModel = models.firstOrNull { it.modelId == modelId }
-            com.qitong.gateway.http.PredictivePrewarm.notifyThinkingStarted(
-                database, modelId, curModel?.providerId ?: 0L, modality, ownerId
-            )
-        }
-
         // 构建尝试列表（用户级池优先；映射命中则用映射目标列表；分组命中则只在该组内选）
         var attemptModels = if (mappingTargets != null) {
             // 映射 targets 转 AiModel 列表（按序，缺失跳过）
@@ -809,6 +800,13 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             respondJson(call, openAIError(404, "No available model", "not_found"), 404)
             return
         }
+
+        // ★ v1.318.4 【学习 APP 版预热切换】把「这次请求真实的故障转移候选序」交给预热管理器。
+        //   为什么必须放这里（原来在 773 行，早于 attemptModels 构建）：
+        //   旧版 predict() 只会看强制池/测速榜，而池首是 qtai-sj 的，所以「用户显式选了别的模型」时
+        //   预热的根本不是这个请求要用的下一个候选 —— 等于白预热。
+        //   现在把 attemptModels 的顺序（= 真出故障时会依次切过去的顺序）作为 candidates 传下去，
+        //   predict() 就能在「本次请求」的候选里挑下一个，真正做到切换前连接已就绪（零感知）。
 
         // ★ v1.314 切换护栏（Sticky）：当前正在用的模型只要还健康、能满足本次能力、近期没失败，
         //   就不允许仅仅因为「另一个模型快几十毫秒」被换掉 —— 上来就切=每次都重新踩坑。
@@ -898,6 +896,38 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         var lastStatusCode = 502
         val attemptedModels = mutableListOf<String>()
 
+        // ★ v1.318.4 【学习 APP 版预热切换】把「本次请求真实的故障转移顺序」交给预热管理器。
+        //   APP 版做法（GatewayForegroundService.PredictivePrewarmManager）：每次请求发出前就预测
+        //   「下一个会切过去的模型」并把连接预热好，真发生切换时目标连接已就绪 → 切换零感知。
+        //
+        //   旧 Docker 版 predict() 只读强制池/测速榜，而池首是 qtai-sj 的 —— 用户显式选了别的模型时，
+        //   预热的根本不是这个请求会切过去的目标，等于白做。
+        //   现在把 poolExtended 的完整顺序（= 真的会依次切过去的顺序，含兜底池）作为 candidates 传下去。
+        //   注意：即使 strictSingleModel/litSingle 只有单模（poolExtended=attemptModels），
+        //   这里也显式补上「兜底池前几个」作为预热参考 —— 因为它就是失败后真正会去的方向。
+        runCatching {
+            val curModel = models.firstOrNull { it.modelId == modelId && (targetProviderOverride == null || it.providerId == targetProviderOverride) }
+                ?: models.firstOrNull { it.modelId == modelId }
+            val prewarmCandidates = if (poolExtended.size > attemptModels.size) {
+                poolExtended
+            } else {
+                // 单模严格模式：拿不到"本次会切到谁"，就用测速榜/健康排序的头几个作为预热方向，
+                // 保证真到失败需要切换（或用户下一轮换模型）时连接已热。
+                val extra = GatewayScheduler.getSortedModels(models.filter { it.isEnabled })
+                    .filter { GatewayScheduler.healthCache[GatewayScheduler.routeKey(it.providerId, it.modelId)]?.isHealthy != false }
+                    .take(3)
+                (attemptModels + extra).distinctBy { it.providerId to it.modelId }
+            }
+            com.qitong.gateway.http.PredictivePrewarm.notifyThinkingStarted(
+                database = database,
+                modelId = modelId,
+                providerId = curModel?.providerId ?: 0L,
+                requestType = modality,
+                userId = ownerId,
+                candidates = prewarmCandidates.map { GatewayScheduler.routeKey(it.providerId, it.modelId) },
+            )
+        }
+
         // ★ v1.262 关键修复：先试首选池（强制池/请求模型），首选全挂则自动扩到全量兜底池，
         //   彻底解决「qtai-sj 返回 200 但空白/全失败」（原池只有 3 个死模型，460+ 可用模型一个不试）
         println("[Gateway] 故障转移开始 model=$modelId 首选=${attemptModels.size} 兜底池=${poolExtended.size}")
@@ -967,8 +997,16 @@ val targetModel = usedList[idx]
                             SwitchStaging.commitSwitch(ownerId)
                         }
                     }
-                    // ★ v1.172 预测式预热：实际命中模型切换完成，登记（统计预热命中 + 清空预热态，为下一轮思考预热腾位）
-                    runCatching { com.qitong.gateway.http.PredictivePrewarm.notifySwitchCompleted(lastServedKey) }
+                    // ★ v1.172 预测式预热：切换完成登记。
+                    // ★ v1.318.4 语义修正（对齐 APP 版 onSwitchCompleted）：只有「真的发生了模型切换」才清空预热态。
+                    //   旧实现在每次请求成功都调一次 → 预热好的「下一个」立刻被清掉，永远等不到命中，
+                    //   等于每轮都要重新预热。现在：本轮命中模型与请求发起时在用的模型不同才算一次切换。
+                    runCatching {
+                        val nowKey2 = "${targetModel.providerId}::${targetModel.modelId}"
+                        if (keyAtRequestStart.isNotBlank() && keyAtRequestStart != nowKey2) {
+                            com.qitong.gateway.http.PredictivePrewarm.notifySwitchCompleted(nowKey2)
+                        }
+                    }
                     // ★ v1.160 系统动态持久化：记录模型切换（去重：与上一条相同不重复记）
                     val newKey = lastServedKey
                     val lastLog = database.getGatewayLogs(1).firstOrNull()
@@ -1381,6 +1419,85 @@ val targetModel = usedList[idx]
                     GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
                     return false
                 }
+                // ★ v1.318.4 【首次空白修复 · 核心】预读门控 —— 必须在提交响应头之前判定。
+                //   有的上游会正常返回 200 + `data: [DONE]`，但一个 content 都不给（额度耗尽/风控拦截/空模型），
+                //   以前 `hasContent` 只判断「有没有字节」，于是空壳流被判成功 → 綦桐看到的「第一次请求直接空白」。
+                //
+                //   为什么要预读而不是边转边判：一旦写了响应头/推了字节，客户端就开始收，
+                //   后面再判失败换模型，客户端会因为已收到 `data: [DONE]` 而停读，第二段内容看不到 → 还是空白。
+                //   所以在提交响应头之前，先把上游字节读进 preBuf，确认「有正文」才真正开始转发；
+                //   若读到 EOF 仍无正文 → 一个字节都没发出去，可以干净 return false 换模型重试。
+                //
+                // 判断一块 SSE 字节里是否含「真正的正文/工具调用」（排除只有 role 的空壳首块）
+                fun chunkHasBody(s: String): Boolean {
+                    if (!s.contains("\"content\"") && !s.contains("\"tool_calls\"")) return false
+                    val deltaPart = s.substringAfter("\"delta\":", "")
+                    if (deltaPart.contains("\"tool_calls\"")) return true
+                    val cIdx = deltaPart.indexOf("\"content\":")
+                    if (cIdx < 0) return false
+                    val rest = deltaPart.substring(cIdx + "\"content\":".length)
+                    // "content":null 不算正文
+                    if (rest.startsWith("null")) return false
+                    // 取出引号内字符串，非空才算正文
+                    val q = rest.indexOf('"')
+                    if (q < 0) return false
+                    var i = q + 1
+                    val sb2 = StringBuilder()
+                    while (i < rest.length) {
+                        val ch = rest[i]
+                        if (ch == '\\' && i + 1 < rest.length) { sb2.append(rest[i + 1]); i += 2; continue }
+                        if (ch == '"') break
+                        sb2.append(ch); i++
+                    }
+                    return sb2.isNotEmpty()
+                }
+                val preBuf = java.io.ByteArrayOutputStream()
+                var hadContent = false
+                var preEof = false
+                var preBroken = false
+                // ★ v1.318.4 预读窗口：最多等 12 秒或 32KB。
+                //   为什么要窗口：预读期间响应头未提交、心跳还没开始，客户端会干等。
+                //   秒回空壳（绝大多数「首次空白」就是这种，上游 200+DONE 却一个 content 都不给）
+                //   会在窗口内立刻被抓出来干净换模型；真慢热模型超窗就放行进正常转发，由心跳保活。
+                val preDeadline = System.currentTimeMillis() + 12_000L
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val src = bufferedSrc
+                        if (src != null) {
+                            src.timeout().timeout(180, TimeUnit.SECONDS)
+                            val pb = ByteArray(8192)
+                            while (true) {
+                                if (System.currentTimeMillis() > preDeadline) break
+                                val pr = runCatching { src.read(pb) }
+                                if (pr.isFailure) { preEof = true; preBroken = true; break }
+                                val pn = pr.getOrDefault(-1)
+                                if (pn < 0) { preEof = true; break }
+                                if (pn > 0) {
+                                    preBuf.write(pb, 0, pn)
+                                    if (chunkHasBody(String(pb, 0, pn, Charsets.UTF_8))) { hadContent = true; break }
+                                    if (preBuf.size() >= 32768) break
+                                }
+                                if (!src.request(1)) { preEof = true; break }
+                            }
+                        }
+                    }
+                }
+                val preBytes = preBuf.toByteArray()
+                // ★ v1.318.4 预读阶段就读到异常/EOF 且一个字正文都没有 → 这段流等于啥也没给，
+                //   判失败换模型（此时响应头还没提交，客户端一个字节都没收到，能干净重试）。
+                if (!hadContent && preEof) {
+                    val why = if (preBroken) "流中断" else "正常收尾但无正文"
+                    println("[Gateway] 上游空响应（${preBytes.size}B · $why）：${targetModel.providerId}::${targetModel.modelId}，判失败换模型")
+                    GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
+                    GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                    ModelUsageStats.recordQuality(targetModel.providerId, targetModel.modelId, true, false, false)
+                    response.close()
+                    return false
+                }
+                if (!hadContent && preBuf.size() >= 32768) {
+                    println("[Gateway] 上游流无正文但持续产出（${preBytes.size}B，疑似非标准格式）：${targetModel.providerId}::${targetModel.modelId}，按放行处理")
+                    hadContent = true
+                }
                 // ★ 流式 SSE 透传（字节流直通，最稳；对端断流不抛异常） ★
                 call.response.headers.append("Content-Type", "text/event-stream; charset=utf-8")
                 call.response.headers.append("Cache-Control", "no-cache")
@@ -1393,8 +1510,16 @@ val targetModel = usedList[idx]
                 //   上游半路掐连接时 read 只会返回 -1（EOF，不抛异常），光看异常抓不到断流，
                 //   必须同时检查「有没有见到 [DONE]」。
                 var sawDone = false
+                // ★ v1.318.4 【首次空白修复】正文标志由上面的「预读门控」在提交响应头前判定完毕，
+                //   这里沿用同一个 hadContent（true 表示上游确实吐出过正文/工具调用）。
                 try {
                     call.respondBytesWriter(ContentType.Text.EventStream, HttpStatusCode.OK) {
+                        // ★ v1.318.4 预读门控放行：先把前面扣住验证过的字节原样补发（role 首块 + 已有正文），
+                        //   保证客户端收到的报文与上游一致，不丢首块/不丢 usage。
+                        if (preBytes.isNotEmpty()) {
+                            runCatching { writeFully(preBytes); flush() }
+                            runCatching { InFlightTracker.markStreaming(inflightReqId) }
+                        }
                         val source = bufferedSrc
                         if (source != null) {
                             val buf = ByteArray(8192)
@@ -1433,16 +1558,16 @@ val targetModel = usedList[idx]
                                     n = readRes.getOrDefault(-1)
                                     if (n < 0) break
                                     if (n > 0) {
-                                        runCatching { writeFully(buf, 0, n); flush() }
-                                        lastWriteAt.set(System.currentTimeMillis())
-                                        // ★ v1.318.3 首字节到达 → 首页从「⏳ 等待上游响应」切到「🟢 正在调用」
-                                        runCatching { InFlightTracker.markStreaming(inflightReqId) }
                                         downloadBytes += n
                                         // 提取 SSE 数据行中的 usage（OpenAI 流式结尾会带 usage）
                                         val chunk = String(buf, 0, n, Charsets.UTF_8)
                                         if (chunk.contains("[DONE]")) sawDone = true
                                         if (!sawToolDelta && (chunk.contains("tool_calls") || chunk.contains("function"))) sawToolDelta = true
                                         sb.append(chunk)
+                                        runCatching { writeFully(buf, 0, n); flush() }
+                                        lastWriteAt.set(System.currentTimeMillis())
+                                        // ★ v1.318.3 首字节到达 → 首页从「⏳ 等待上游响应」切到「🟢 正在调用」
+                                        runCatching { InFlightTracker.markStreaming(inflightReqId) }
                                         val s = sb.toString()
                                         val uIdx = s.lastIndexOf("usage")
                                         if (uIdx >= 0) {
@@ -1488,7 +1613,8 @@ val targetModel = usedList[idx]
                 // ★ v1.318.3 【断流判失败】上游读异常 = 流中断（不是正常结束）。
                 //   这里必须 return false，让上层走故障转移/重试；否则用户看到「跑着跑着就断了」，
                 //   系统却当成正常完成，既不重试也不报错。
-                //   判据：异常 OR （有产出但没见到 [DONE]）
+                // ★ v1.318.4 首次空白在「预读门控」阶段已判完（读到 EOF 无正文就换模型），
+                //   走到这里必有正文（或已兜底放行），不再重复判空 —— 只判断流。
                 if ((streamBroken || !sawDone) && downloadBytes > 0L) {
                     println("[Gateway] 上游流未正常收尾（streamBroken=$streamBroken sawDone=$sawDone output=${downloadBytes}B）：${targetModel.providerId}::${targetModel.modelId}")
                     GatewayScheduler.degradeChannel(targetModel.providerId, targetModel.modelId, GatewayScheduler.ChBit.TEXT, "流中途断开")
