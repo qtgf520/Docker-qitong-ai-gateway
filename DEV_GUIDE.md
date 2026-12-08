@@ -19,6 +19,12 @@
 4. **✅ 核状态**：`git status -s` 确认工作区干净或知道自己改到哪
 5. **🔢 升版本号**：**先升版本号，再改代码，再编译部署**（顺序不能反！）
 
+> ⚠️ **v1.318.7 新增两条环境坑（每次编译/推送必看）**
+> - **编译必须分离执行**：`gradle fatJar` 要 2.5~3 分钟，`code_runner` 与 `terminal` 都会超时卡死（terminal 卡死后连 `echo` 都不回）。正确姿势：写脚本用 `setsid nohup` 或 `subprocess.Popen(..., start_new_session=True)` 后台跑 → 日志重定向到 `/tmp/gb<ver>.log` → 末尾追加 `echo "EXIT=$?"` → 轮询日志里的 `EXIT=` 标记。
+> - **本地 Git 服务（纯 git-sshd）必须指定 deploy key**：默认 `~/.ssh/id_ed25519` 对它无效（会 `Permission denied (publickey)`）。推送要用 `GIT_SSH_COMMAND="ssh -i /root/.ssh/qitong_app1_deploy -o StrictHostKeyChecking=no" git push gitea-docker master`。连通自检：`GIT_SSH_COMMAND=... git ls-remote gitea-docker refs/heads/master` 能返回 sha。
+> - **`docker compose up -d` 不会因换 jar 而重启容器**（镜像 tag/compose 未变时判定「无需重建」）。换 jar 后必须 `docker compose restart`，否则 `version` 一直是旧的（本次实测：`up -d` 后仍是 1.318.6，`restart` 后才变 1.318.7）。
+> - **`git archive HEAD | zip -q -X out.zip -` 会压出单条目 `-`**（526 个文件变成 1 个 7MB 的 `-`）。正确姿势：`git archive HEAD | tar -x -C /tmp/arc && cd /tmp/arc && zip -qr <绝对路径>.zip .`，打完用 `zipfile.namelist()` 核文件数。
+
 > 📌 **从原版 DEV_GUIDE_v18 吸收的开发铁律（Docker 版适用部分）**
 > 1. **改前先备份单个文件**（对照备份法）
 > 2. **编译报错先恢复 .bak**，禁止 `git checkout`/`git restore`（会丢本地修改）
