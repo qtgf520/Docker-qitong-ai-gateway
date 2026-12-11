@@ -768,6 +768,34 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             }
         }
 
+        // ★ v1.318.9【通道前缀反查】/v1/models 现在对外 id 是 "{通道标识}-{模型名}"（如 p1-deepseek-flash）。
+        //   客户端拿这个 id 直接请求时，这里剥掉前缀 → 定位真实服务商与模型，后续走精确通道转发
+        //   （而不是靠模型名模糊匹配到别家服务商）。裸 model_id 请求完全不受影响。
+        //   解析放在 ChannelResolver：只有「剥掉前缀后确实是该服务商下的已启用模型」才认，
+        //   避免把 gpt-4o-mini / deepseek-v3-0324 这类天生带连字符的模型名误截断。
+        var channelProviderId: Long? = null
+        if (modelId.isNotBlank() && !modelId.contains("::")) {
+            runCatching {
+                val labelMap = ChannelResolver.buildLabelMap(database.getProviders())
+                val hit = ChannelResolver.resolve(modelId, labelMap) { pid, mid ->
+                    database.getModelByKey(pid, mid)?.isEnabled == true
+                }
+                if (hit != null) {
+                    val visible = ownerId <= 0 || runCatching {
+                        val mo = database.getModelByKey(hit.providerId, hit.modelId)
+                        val owner = database.getUserById(ownerId)
+                        owner?.role == "admin" || mo == null || mo.isPublic ||
+                            mo.ownerId == ownerId || mo.authorizedUsers.contains(ownerId)
+                    }.getOrDefault(false)
+                    if (visible) {
+                        channelProviderId = hit.providerId
+                        println("[Gateway] 通道前缀解析：$modelId → P${hit.providerId} / ${hit.modelId}")
+                        modelId = hit.modelId
+                    }
+                }
+            }
+        }
+
         // 模型列表：管理员=全部；普通用户=公用+自己的+被授权给自己的（★v1.105 定制模型授权）
         val allEnabled = database.getEnabledModels()
         val models = if (ownerId > 0) {
@@ -782,6 +810,10 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         if (rule != null && rule.action == "route") {
             if (rule.providerId != null) targetProviderOverride = rule.providerId
             if (rule.targetModelKey.isNotBlank()) targetModelOverride = rule.targetModelKey
+        }
+        // ★ v1.318.9 通道前缀命中：请求 p1-xxx 时强制锁定该服务商（优先级低于路由规则/映射，高于模糊匹配）
+        if (targetProviderOverride == null && channelProviderId != null) {
+            targetProviderOverride = channelProviderId
         }
 
         // ★ v1.160 模型映射：外部请求名命中映射 → 按映射 targets 有序列表路由（按序故障转移）
@@ -971,7 +1003,25 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
 
         // ★ v1.262 关键修复「qtai-sj 返回200空白/全失败」根因：强制池内模型全挂（429配额打光/参数错）时，
         //   自动扩到全量已启用模型按测速排行兜底，绝不让 3 个死模型拖死整个 qtai-sj。
-        val poolExtended = if (strictSingleModel || litSingle) attemptModels else run {
+        // ★ v1.318.9【修复「选了模型返回空白」真根因】线上取证：用户显式选 deepseek-flash[付费] 时，
+        //   实际解析到 P2（綦桐合作商1rrx，单 key、key_pool_enabled=0），撞
+        //   `429 RateLimitExceeded.EndpointTPMExceeded` 后 180s 模型冷却，而显式单模模式下
+        //   poolExtended == attemptModels（没有任何备选）→ 直接落到「全部失败」→ 用户看到空白。
+        //   但「用户选的是这个模型，不是这一家的这个模型」——同名的 deepseek-flash 挂在别的服务商下
+        //   完全可以顶上（这就是「通道是通道」的语义）。所以严格单模模式也追加「同名模型的其他通道」
+        //   作为备选：模型名不变、用户配置不变、点灯语义不变，只是换条线路继续跑。
+        val sameModelOtherChannels = if (strictSingleModel || litSingle) {
+            val head = attemptModels.firstOrNull()
+            if (head == null) emptyList() else models.filter { m ->
+                m.isEnabled && m.modelId == head.modelId && m.providerId != head.providerId &&
+                    !GatewayScheduler.isCoolingDown(m.modelId, m.providerId) &&
+                    !CapabilityRouter.excluded(m, need, database)
+            }.sortedBy { GatewayScheduler.healthCache[GatewayScheduler.routeKey(it.providerId, it.modelId)]?.latencyMs ?: Long.MAX_VALUE }
+        } else emptyList()
+        if (sameModelOtherChannels.isNotEmpty()) {
+            println("[Gateway] 同名模型其他通道备选 ${sameModelOtherChannels.size} 个：${sameModelOtherChannels.joinToString("、") { "${it.providerId}::${it.modelId}" }}")
+        }
+        val poolExtended = if (strictSingleModel || litSingle) attemptModels + sameModelOtherChannels else run {
             val poolKeys = attemptModels.map { it.providerId to it.modelId }.toSet()
             // ★ v1.265 兜底池：排除首选已含的 + 排除冷却中的（避免反复撞 429/故障模型），只取测速排行前 12
             // ★ v1.313.8 兜底池也必须过能力关：要工具的请求，兜底时同样优先「实测/声明有工具」的模型，
@@ -1059,8 +1109,10 @@ val targetModel = usedList[idx]
             //   开关打开且配置了上限时，超限的这次尝试直接跳过换下一个模型，而不是把 429 甩给用户。
             var providerSlotHeld = false
             if (provider.rateLimitRpm > 0 || provider.maxConcurrency > 0) {
+                // ★ v1.318.9 改为「排队等待」而非直接拒绝：到上限挂起等名额（默认最多 25s），
+                //   既不让用户看到「突然换了个差模型」，也不会因为瞬时并发把请求打回。
                 val deny = runCatching {
-                    com.qitong.gateway.rate.RateLimiter.acquireProvider(
+                    com.qitong.gateway.rate.RateLimiter.acquireProviderAwait(
                         database, provider.id, provider.rateLimitRpm, provider.maxConcurrency
                     )
                 }.getOrNull()
@@ -1089,18 +1141,70 @@ val targetModel = usedList[idx]
                 //   经常在 25s 处被掐断再换下一家，用户看到的就是"出错断开"）。
                 //   改为：非流式 120s。宁可多等，也不要在上游还在思考时把它判死。
                 val attemptTimeoutMs = if (stream) 320_000L else 120_000L
-                val success = kotlinx.coroutines.withTimeoutOrNull(attemptTimeoutMs) {
-                    forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need, inflightReqId)
-                } ?: run {
-                    lastError = "上游响应超时（${targetModel.modelId}）"
-                    lastStatusCode = 504
-                    if (isInferencePath) {
-                        GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
-                        GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
-                        ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
-                            System.currentTimeMillis() - attemptStartMs, 504)
+                // ★ v1.318.9 【对齐用户需求「上游卡了可以自动等待重试」】
+                //   旧实现：超时一次就立刻判这个模型死、换下一个模型（用户看到「中途断开/换模型」）。
+                //   而且显式选模型模式下候选只有 1 个 → 一次超时 = 直接空白 fallback。
+                //   现在：超时/网络抖动时，**同一个模型自动等待 retry_delay 后重试**，
+                //   最多重试 same_model_retry 次（默认 1 次，可在网关设置里调 0~3）；
+                //   仍失败才让外层换模型。这样「上游思考慢」不会变成「断线」。
+                val maxSameModelRetry = runCatching {
+                    database.getConfig("same_model_retry", "1").trim().toInt()
+                }.getOrDefault(1).coerceIn(0, 3)
+                val retryDelayMs = runCatching {
+                    database.getConfig("upstream_retry_delay_ms", "1500").trim().toLong()
+                }.getOrDefault(1500L).coerceIn(200L, 30_000L)
+                // ★ v1.318.9【429 限流也自动等待重试】线上实测：`2::deepseek-flash` 单通道撞
+                //   `429 RateLimitExceeded.EndpointTPMExceeded`（tpm 配额窗口）后，显式选模型模式没有备选
+                //   → 用户看到空白。这恰恰是用户说的「上游卡了自动等待重试」要解决的场景。
+                //   现在：429/402（限流类，等一会儿就可能恢复）也纳入「同模型等待重试」，
+                //   指数退避（delay * 2^round，上限 15s），与超时重试共用同一个重试计数。
+                //   400/404/422 这类参数错不重试（等多久都没用），直接换下一个。
+                val maxRateLimitRetry = runCatching {
+                    database.getConfig("rate_limit_retry", "2").trim().toInt()
+                }.getOrDefault(2).coerceIn(0, 4)
+                var success = false
+                var attemptRound = 0
+                var rlRound = 0
+                while (!success) {
+                    if (attemptRound > 0) {
+                        val wait = (retryDelayMs shl (attemptRound - 1)).coerceAtMost(15_000L)
+                        println("[Gateway] 上游超时 → 等待 ${wait}ms 后重试同一模型 ${targetModel.providerId}::${targetModel.modelId}（第 ${attemptRound}/$maxSameModelRetry 次重试）")
+                        kotlinx.coroutines.delay(wait)
                     }
-                    false
+                    if (rlRound > 0) {
+                        val wait = (retryDelayMs shl (rlRound - 1)).coerceAtMost(15_000L)
+                        println("[Gateway] 上游限流 → 等待 ${wait}ms 后重试同一模型 ${targetModel.providerId}::${targetModel.modelId}（第 ${rlRound}/$maxRateLimitRetry 次限流重试）")
+                        kotlinx.coroutines.delay(wait)
+                    }
+                    val ok = kotlinx.coroutines.withTimeoutOrNull(attemptTimeoutMs) {
+                        forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need, inflightReqId)
+                    }
+                    if (ok == null) {
+                        lastError = "上游响应超时（${targetModel.modelId}）"
+                        lastStatusCode = 504
+                        attemptRound++
+                        if (attemptRound > maxSameModelRetry) {
+                            if (isInferencePath) {
+                                GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
+                                GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                                ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, false,
+                                    System.currentTimeMillis() - attemptStartMs, 504)
+                            }
+                            println("[Gateway] 上游重试 ${maxSameModelRetry} 次仍超时 → 判定 ${targetModel.modelId} 本轮失败")
+                            break
+                        }
+                        continue
+                    }
+                    if (ok) { success = true; break }
+                    // forwardToUpstream 返回 false：看上游真实状态码，限流类就先等等再试同一模型
+                    val code = lastUpstreamCode
+                    lastUpstreamCode = 0
+                    if ((code == 429 || code == 402) && rlRound < maxRateLimitRetry) {
+                        rlRound++
+                        println("[Gateway] 上游限流 code=$code → ${targetModel.providerId}::${targetModel.modelId} 进入自动等待重试")
+                        continue
+                    }
+                    break
                 }
                 if (success) {
                     ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, true,
@@ -1438,11 +1542,70 @@ val targetModel = usedList[idx]
         val client = com.qitong.gateway.network.UpstreamClient.getClient(useProxy = targetModel.useProxy, stream = stream)
         val uploadBytes = finalBody.toByteArray(Charsets.UTF_8).size.toLong()
 
-        // ★ v1.299 上游密钥池轮换：启用 keyPool 且池非空 → 随机选一个 key 轮换（分散 429 配额）
-        val poolKeys = provider.keyPool.split(",", "\n").map { it.trim() }.filter { it.isNotBlank() }
-        val effectiveKey = if (provider.keyPoolEnabled && poolKeys.isNotEmpty())
-            poolKeys[(Math.random() * poolKeys.size).toInt().coerceIn(0, poolKeys.size - 1)]
-        else provider.apiKey
+        // ★ v1.318.9 【多 key 池改造】对齐用户需求「key 线路可以多线路同时连 / 上游卡了自动等待重试」
+        //   旧实现（v1.299）只有「随机挑一个 key」，撞 429 就判模型失败换下一个模型 ——
+        //   用户看到的就是「有时候通有时候不通」「突然空白」（线上实测 deepseek-flash 撞
+        //   tpm exhausted / RateLimitExceeded.EndpointTPMExceeded 后直接 fallback）。
+        //   现在改用 KeyPoolManager：
+        //     · 轮转分配（round-robin）→ 每个 key 均匀用到，不会让某个 key 先耗尽；
+        //     · 失败按状态码冷却（429→60s / 401·403→10min / 402→5min / 5xx→30s / 网络→15s）；
+        //     · 一次请求内可换池内其他 key **重试**，全都失败才判该模型失败。
+        //   池为空/未启用时退化为单 key（行为与旧版一致）。
+        val keyCandidates = runCatching {
+            KeyPoolManager.candidates(provider.id, provider.apiKey, provider.keyPoolEnabled, provider.keyPool)
+        }.getOrDefault(emptyList()).ifEmpty {
+            listOfNotNull(provider.apiKey?.takeIf { it.isNotBlank() })
+        }
+        // 兼容旧变量名（上下文超限重试分支仍在用）
+        val effectiveKey = keyCandidates.firstOrNull()
+
+        // ★ v1.318.9【补齐服务商设置里「只存不生效」的字段：是否支持 system 角色】
+        //   这个开关以前只在后台表单里存着、转发时从未读取 —— 纯摆设（綦桐要求「服务商设置里
+        //   所有功能看是否已对接并可用」）。现在真正生效：
+        //     · 服务商声明「不支持 system 角色」→ 把 messages 里的 system 内容合并进第一条 user，
+        //       避免上游直接 400（部分国产/兼容实现只接受 user/assistant）。
+        //     · 默认不勾 = 支持（保持原有行为，绝不改变现有正常链路）。
+        val finalBodyStr0 = finalBody
+        val bodyForProvider = runCatching {
+            if (provider.supportsSystemRole) return@runCatching finalBodyStr0
+            val root = json.parseToJsonElement(finalBodyStr0).jsonObject
+            val msgs = root["messages"]?.jsonArray ?: return@runCatching finalBodyStr0
+            if (msgs.none { (it as? kotlinx.serialization.json.JsonObject)?.get("role")?.jsonPrimitive?.content == "system" }) {
+                return@runCatching finalBodyStr0
+            }
+            val sysTexts = msgs.mapNotNull { el ->
+                val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                if (o["role"]?.jsonPrimitive?.content != "system") return@mapNotNull null
+                o["content"]?.let { if (it is kotlinx.serialization.json.JsonPrimitive) it.content else it.toString() }
+            }
+            val rest = msgs.filterNot { (it as? kotlinx.serialization.json.JsonObject)?.get("role")?.jsonPrimitive?.content == "system" }
+            val merged = buildJsonArray {
+                val sysPrefix = sysTexts.joinToString("\n").trim()
+                var prepended = false
+                for (el in rest) {
+                    val o = el as? kotlinx.serialization.json.JsonObject
+                    if (!prepended && o != null && o["role"]?.jsonPrimitive?.content == "user") {
+                        val c = o["content"]
+                        val txt = if (c is kotlinx.serialization.json.JsonPrimitive) c.content else c?.toString() ?: ""
+                        add(buildJsonObject {
+                            o.forEach { (k, v) -> if (k != "content") put(k, v) }
+                            put("content", kotlinx.serialization.json.JsonPrimitive("$sysPrefix\n\n$txt"))
+                        })
+                        prepended = true
+                    } else add(el)
+                }
+                if (!prepended && sysPrefix.isNotBlank()) {
+                    add(buildJsonObject {
+                        put("role", kotlinx.serialization.json.JsonPrimitive("user"))
+                        put("content", kotlinx.serialization.json.JsonPrimitive(sysPrefix))
+                    })
+                }
+            }
+            val outMap = root.toMutableMap()
+            outMap["messages"] = merged
+            println("[Gateway] 服务商 ${provider.name} 声明不支持 system 角色 → 已把 system 合并进 user（${sysTexts.size} 条）")
+            kotlinx.serialization.json.JsonObject(outMap).toString()
+        }.getOrElse { finalBodyStr0 }
 
         // ★ v1.316.0 【关键修复】转发前按模型上下文裁剪输入。
         //   之前 body 从不裁剪，20 万 token 的历史原样发给 20 万窗口的上游 → 必然 400：
@@ -1462,16 +1625,16 @@ val targetModel = usedList[idx]
             //   开启就启用限速拦截，不开启不拦截 token，对于超出的 token 排队提交，但不要删除」
             val ctxLimitOn = runCatching { database.getConfig("context_limit_enabled", "false").toBoolean() }.getOrDefault(false)
             if (!ctxLimitOn) {
-                ContextTrimmer.Result(finalBody)
+                ContextTrimmer.Result(bodyForProvider)
             } else {
                 // 延迟队列按「用户 + 模型」隔离：不同用户的对话历史绝不串台
                 val scopeUid = ownerUser?.id ?: 0L
                 ContextTrimmer.trim(
-                    finalBody, targetModel, provider.maxContextLen, genParamsMaxOut,
+                    bodyForProvider, targetModel, provider.maxContextLen, genParamsMaxOut,
                     queueScope = "u${scopeUid}:${targetModel.providerId}::${targetModel.modelId}"
                 )
             }
-        }.getOrElse { ContextTrimmer.Result(finalBody) }
+        }.getOrElse { ContextTrimmer.Result(bodyForProvider) }
         if (trimRes.trimmed) {
             println("[Gateway] 上下文裁剪 ${targetModel.providerId}::${targetModel.modelId} " +
                 "≈${trimRes.estBefore}→${trimRes.estAfter}tok（预算${trimRes.budget}，移出${trimRes.droppedMessages}条" +
@@ -1484,17 +1647,76 @@ val targetModel = usedList[idx]
 
         // ★ v1.299 注入服务商级生成参数 + 上下文长度（仅对启用的参数键生效）
         val finalBodyStr = applyProviderGenParams(provider, bodyAfterTrim, targetModel)
-        val req = okhttp3.Request.Builder()
-            .url("$upstreamUrl$targetPath")
-            .post(finalBodyStr.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
-            .apply {
-                if (!effectiveKey.isNullOrBlank()) header("Authorization", "Bearer $effectiveKey")
-                if (stream) header("Accept", "text/event-stream")
+        // ★ v1.318.9 【多 key 池改造 · 核心】把「一次只用一把 key」改成「多把 key 依次尝试」
+        //   一轮请求内：拿候选 key → 发请求 → 若失败且是 key 层面的错（429/401/402/5xx/网络），
+        //   标记该 key 冷却 + 换下一把 key 立刻重试（不换模型、不让用户看到错误）。
+        //   只有「所有 key 都失败」或「成功但不是 key 问题（如 400 参数错）」才跳出循环。
+        //
+        //   这样用户语义上就是「多线路同时在跑 / 一条不通自动换一条」，
+        //   既不会因为单把 key 的 TPM 用完就断，也不会因为一次抖动就空白。
+        var responseOrNull: okhttp3.Response? = null
+        var usedKey = ""
+        val keyTriedNotes = mutableListOf<String>()
+        for ((keyIdx, tryKey) in keyCandidates.withIndex()) {
+            val req = okhttp3.Request.Builder()
+                .url("$upstreamUrl$targetPath")
+                .post(finalBodyStr.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
+                .apply {
+                    if (tryKey.isNotBlank()) header("Authorization", "Bearer $tryKey")
+                    if (stream) header("Accept", "text/event-stream")
+                }
+                .build()
+            val r = withContext(Dispatchers.IO) { runCatching { client.newCall(req).execute() }.getOrNull() }
+            if (r == null) {
+                // 网络层失败（连不上/超时）：标记该 key 冷却，换下一把
+                KeyPoolManager.markFailure(provider.id, tryKey, 0)
+                keyTriedNotes.add("#${keyIdx + 1}网络失败")
+                if (keyIdx < keyCandidates.size - 1) {
+                    val waitMs = runCatching { database.getConfig("key_retry_delay_ms", "300").trim().toLong() }.getOrDefault(300L)
+                    println("[Gateway] key#${keyIdx + 1} 网络失败 → ${waitMs}ms 后换下一把 key 重试（P${provider.id}::${targetModel.modelId}）")
+                    kotlinx.coroutines.delay(waitMs)
+                }
+                continue
             }
-            .build()
+            if (r.isSuccessful) {
+                KeyPoolManager.markSuccess(provider.id, tryKey)
+                responseOrNull = r
+                usedKey = tryKey
+                if (keyIdx > 0) {
+                    println("[Gateway] key#${keyIdx + 1} 命中成功（前 ${keyIdx} 把失败：${keyTriedNotes.joinToString("、")}）")
+                }
+                break
+            }
+            // 非 2xx：判断是否「key 层面」的错，是则换 key 重试
+            val code = r.code
+            val errBody = runCatching { r.peekBody(300).string() }.getOrNull().orEmpty()
+            val keyLevelError = code == 429 || code == 401 || code == 402 || code == 403 ||
+                code in 500..599 || errBody.contains("tpm", true) || errBody.contains("rpm", true) ||
+                errBody.contains("quota", true) || errBody.contains("rate_limit", true)
+            if (keyLevelError && keyIdx < keyCandidates.size - 1) {
+                val cdSec = KeyPoolManager.markFailure(provider.id, tryKey, code)
+                runCatching { r.close() }
+                keyTriedNotes.add("#${keyIdx + 1}code=$code")
+                val waitMs = runCatching { database.getConfig("key_retry_delay_ms", "300").trim().toLong() }.getOrDefault(300L)
+                println("[Gateway] key#${keyIdx + 1} 失败 code=$code（冷却 ${cdSec}s）→ ${waitMs}ms 后换下一把 key 重试（共 ${keyCandidates.size} 把）")
+                kotlinx.coroutines.delay(waitMs)
+                continue
+            }
+            // 非 key 层面错误 或 已是最后一把：保留该 response 交给外层逻辑（会让模型冷却/换模型）
+            if (code == 429 || code == 401 || code == 402 || code == 403 || code in 500..599) {
+                KeyPoolManager.markFailure(provider.id, tryKey, code)
+            }
+            responseOrNull = r
+            usedKey = tryKey
+            break
+        }
 
-        var response = withContext(Dispatchers.IO) { runCatching { client.newCall(req).execute() }.getOrNull() }
-            ?: return false
+        val resp0 = responseOrNull ?: run {
+            // 所有 key 都网络层失败
+            println("[Gateway] P${provider.id} 全部 ${keyCandidates.size} 把 key 均网络失败（${keyTriedNotes.joinToString("、")}）")
+            return false
+        }
+        var response = resp0
 
         // ★ v1.316.0 isSuccess 必须可重算：上下文超限重试成功后 response 会换成 r2，
         //   若沿用重试前的旧值，会把「重试成功」误判成失败（本轮实测踩过：日志出现「上游失败 code=200」）。
@@ -1522,19 +1744,21 @@ val targetModel = usedList[idx]
                         ?: provider.maxContextLen.takeIf { it > 0 } ?: 0L)
                     val retryBudgetCap = if (shrink > 0) (shrink * 0.6).toLong() else 0L
                     val retryBody = runCatching {
-                        ContextTrimmer.forceFit(finalBody, retryBudgetCap)
+                        ContextTrimmer.forceFit(bodyForProvider, retryBudgetCap)
                     }.getOrNull()
                     if (retryBody != null) {
                         // 重试请求复用同一套参数注入（不再二次裁剪，已经强裁过）
                         val retryFinal = runCatching { applyProviderGenParams(provider, retryBody, targetModel) }.getOrDefault(retryBody)
                         val retryReq = okhttp3.Request.Builder()
-                            .url("$upstreamUrl$targetPath")
-                            .post(retryFinal.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
-                            .apply {
-                                if (!effectiveKey.isNullOrBlank()) header("Authorization", "Bearer $effectiveKey")
-                                if (stream) header("Accept", "text/event-stream")
-                            }
-                            .build()
+                                .url("$upstreamUrl$targetPath")
+                                .post(retryFinal.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
+                                .apply {
+                                    // ★ v1.318.9 用本轮实际成功的那把 key（而不是候选第一把）
+                                    val rk = usedKey.ifBlank { effectiveKey ?: "" }
+                                    if (rk.isNotBlank()) header("Authorization", "Bearer $rk")
+                                    if (stream) header("Accept", "text/event-stream")
+                                }
+                                .build()
                         val r2 = withContext(Dispatchers.IO) { runCatching { client.newCall(retryReq).execute() }.getOrNull() }
                         if (r2 != null && r2.isSuccessful) {
                             // ★ 重试成功：用 r2 覆盖 response 引用，让下方同一套成功处理逻辑接手

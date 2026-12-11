@@ -693,3 +693,31 @@
 - **症状**：点灯瞬间所有灯灭掉，过几秒才恢复。
 - **根因**：`forceSwitchModel` 乐观更新用 `dots.forEach(d => d.classList.remove('on'))` 把所有灯清空。
 - **解法**：只把「点灯态（lit）」迁到目标灯，其他灯的真实运行态（calling/live）不动；成功后整体校正 + 立即 `loaders.dashboard()` 重渲染。
+## A75 · 「选了模型返回空白」被误判为别名失效（其实是单 key 撞 429 + 显式单模无备选）
+- **症状**：用户选 `deepseek-flash[付费]` 有时通有时不通，通了也偶尔空白。
+- **误判**：日志里出现 `model=deepseek-flash[付费] 首选=1`，看起来像别名没解析。
+- **真因**：别名解析正常（`custom_alias` 十六进制严格吻合）。真凶是上游 `P2` 单 key 撞 `429 RateLimitExceeded.EndpointTPMExceeded` → 模型冷却 180s，而 `strictSingleModel` 模式下候选只有 1 个 → 直接 fallback 空白。
+- **教训**：看到 `model=<别名>` 不能直接断定解析失败，要先核对「是否真的转到了正确 providerId」+「上游返回码」。
+- **解法**：严格单模模式追加「同名模型其他通道」备选（排除冷却中），模型名/配置/点灯语义全不变。
+
+## A76 · 服务商「最大并发/RPM」是直接拒绝，用户体感「被换成了差模型」
+- **根因**：`RateLimiter.acquireProvider` 一到上限就返回拒绝原因，调用方直接跳过该模型。
+- **解法**：新增 `acquireProviderAwait`，到上限挂起等待名额（CAS 抢占并发、每 400ms 探一次、默认最多 25s），超时才放弃。
+
+## A77 · `supportsSystemRole` 只存不读（后台字段纯摆设）
+- **症状**：后台勾了/没勾「支持 system 角色」，行为毫无区别。
+- **根因**：字段在 Provider/DB/AdminApi 全都有，唯独 `forwardToUpstream` 从不读。
+- **解法**：不勾选时把 system 内容合并进第一条 user 消息（并保留其他字段），打印日志；后台补上开关 UI。
+- **教训**：核查「功能是否已对接」要按字段逐个 grep 到**真正使用点**，而不是看到能存能读就算完成。
+
+## A78 · 对外模型 id 加通道前缀必须做「反向可验证」再剥离
+- **风险**：直接按第一个 `-` 切开会把 `gpt-4o-mini`、`deepseek-v3-0324`、`qwen-max-latest` 全部截断错。
+- **解法**：`ChannelResolver.resolve` 增加强约束 —— 只有「剥掉前缀后确实是该服务商下的已启用模型」才认前缀，否则原样保留。
+
+## A79 · 改 JS 后必须 node --check 三个文件（AdminJs1/3/5）
+- 本轮新增 `renderChannelRuntime`、详情表单开关、`saveSettings` 多字段，全部通过 `node --check`（rc=0）。
+- 流程固定：提取 Kotlin 原始字符串块 `"""..."""` → 写 /tmp/*.js → `node --check`。
+
+## A80 · 编译必须在「所有改动写完」之后只跑一次
+- 本轮因边编译边改文件，连续 4 次编译都只包含部分改动（前 2 次还因改文件导致重名变量报错）。
+- **教训**：改完 → `node --check` + 全量 grep 自检 → 一次性编译 → 部署。

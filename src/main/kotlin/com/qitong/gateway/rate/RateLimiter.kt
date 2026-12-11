@@ -243,7 +243,66 @@ object RateLimiter {
         return null
     }
 
-    /** 释放服务商并发名额（acquireProvider 放行后必须调用） */
+    /**
+     * ★ v1.318.9 上游调用前的「排队式」闸门（对齐用户需求「自动等待排队，不要直接拒绝」）。
+     *
+     * 旧行为：RPM / 并发一到上限就直接返回拒绝原因 → 调用方跳过该模型换别家，
+     * 用户体感就是「明明这个模型能用，却突然换了个差模型」或「直接报错」。
+     *
+     * 新行为：到上限时**不拒绝，而是挂起等待**（每 400ms 探一次），
+     * 直到有名额（并发下降 / RPM 窗口滑过）或超过 maxWaitMs 才放弃。
+     * 并发名额用 CAS 抢占，避免多个协程同时放行导致超限。
+     *
+     * @return null=已放行（调用方必须在 finally 调 releaseProvider）；
+     *         非 null=等待超时后的拒绝原因（调用方可以据此换下一个模型）
+     */
+    suspend fun acquireProviderAwait(
+        database: Database,
+        providerId: Long,
+        rpmLimit: Int,
+        maxConcurrency: Int,
+        maxWaitMs: Long = 25_000L,
+    ): String? {
+        if (!enforced(database)) return null
+        if (rpmLimit <= 0 && maxConcurrency <= 0) return null
+
+        val deadline = System.currentTimeMillis() + maxWaitMs.coerceAtLeast(0L)
+        var queued = false
+        while (true) {
+            val rpmFull = rpmLimit > 0 && providerRpmCount(providerId) >= rpmLimit
+            if (!rpmFull) {
+                if (maxConcurrency <= 0) {
+                    if (rpmLimit > 0) providerRpmInc(providerId)
+                    if (queued) println("[RateLimiter] P$providerId 排队结束，已放行（RPM 名额空出）")
+                    return null
+                }
+                // 并发名额：CAS 抢占，避免多协程同时放行超限
+                val cur = providerInflight.getOrPut(providerId) { AtomicLong(0) }
+                while (true) {
+                    val now = cur.get()
+                    if (now >= maxConcurrency) break
+                    if (cur.compareAndSet(now, now + 1)) {
+                        if (rpmLimit > 0) providerRpmInc(providerId)
+                        if (queued) println("[RateLimiter] P$providerId 排队结束，已拿到并发名额（当前 ${now + 1}/$maxConcurrency）")
+                        return null
+                    }
+                }
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return if (rpmLimit > 0 && providerRpmCount(providerId) >= rpmLimit)
+                    "服务商每分钟请求数已达上限（$rpmLimit 次），排队 ${maxWaitMs / 1000}s 仍未空出"
+                else
+                    "服务商并发已达上限（$maxConcurrency 个），排队 ${maxWaitMs / 1000}s 仍未空出"
+            }
+            if (!queued) {
+                queued = true
+                println("[RateLimiter] P$providerId 达上限（rpm=$rpmLimit 并发=$maxConcurrency）→ 进入排队等待，最多 ${maxWaitMs / 1000}s")
+            }
+            kotlinx.coroutines.delay(400L)
+        }
+    }
+
+    /** 释放服务商并发名额（acquireProvider / acquireProviderAwait 放行后必须调用） */
     fun releaseProvider(database: Database, providerId: Long, maxConcurrency: Int) {
         if (maxConcurrency <= 0) return
         if (!enforced(database)) return

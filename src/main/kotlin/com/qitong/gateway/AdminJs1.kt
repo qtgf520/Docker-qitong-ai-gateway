@@ -560,7 +560,9 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
       //   APP 做法：LaunchedEffect 每 2 秒读 GatewayForegroundService.activeNodeName 刷新文字。
       //   Docker 版同样每 2 秒拉 /api/gateway/forced-pool/status，按三态渲染：
       //     调用中(青色呼吸) / 刚刚命中(绿色) / 点灯待命(空心绿边) / 强制模型(灰)
-      '<div id="liveModelBox" style="margin-top:10px"></div></div>',
+      '<div id="liveModelBox" style="margin-top:10px"></div>' +
+       // ★ v1.318.9 通道动态（多用户多 key 只读观测，与上面的「主用模型」严格分离）
+       '<div id="channelRuntimeBox"></div></div>',
      '<div class="card" id="autoSpeedCard"><h3>自动测速</h3><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
       '<button class="btn" id="autoSpeedBtn" onclick="toggleAutoSpeed()">' + (st.autoSpeedTest ? '停止自动测速' : '启动自动测速') + '</button>' +
       '<button class="btn-ghost" onclick="runHomeSpeedTest()">立即测速</button>' +
@@ -597,6 +599,8 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
      startInflight();
      // ★ v1.318.8 首页「正在使用模型」实时块（2s 轮询，对齐 APP 版 active_model）
      if(typeof renderLiveModel === 'function') renderLiveModel();
+     // ★ v1.318.9 通道动态（只读）
+     if(typeof renderChannelRuntime === 'function') renderChannelRuntime();
      // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）
      startSysFeed();
   // 加载公告填充公告卡片
@@ -1004,9 +1008,10 @@ window.renderPoolLightsFromServer = function(){
   if(!box || !box.classList.contains('active')) return;
   if(document.getElementById('stewardCard') || document.querySelector('.pool-dot')) renderPoolLightsFromServer();
   renderLiveModel();
+  renderChannelRuntime();
  }, 2000);
  document.addEventListener('visibilitychange', function(){
-  if(!document.hidden){ renderPoolLightsFromServer(); renderLiveModel(); }
+  if(!document.hidden){ renderPoolLightsFromServer(); renderLiveModel(); renderChannelRuntime(); }
  });
 })();
 
@@ -1063,7 +1068,7 @@ window.renderLiveModel = function(){
     box.innerHTML =
       '<div style="display:flex;align-items:center;gap:8px;padding:6px 0">' +
        '<span class="live-dot lit"></span>' +
-       '<span style="font-size:12px;color:var(--muted)">正在使用</span>' +
+       '<span style="font-size:12px;color:var(--muted)">主用模型</span>' +
        '<b style="font-size:13.5px;color:var(--text)">' + esc(effMid) + '</b>' +
        '<span style="font-size:11.5px;color:var(--muted)">🎯 点灯待命（下一轮就用它）</span>' +
       '</div>';
@@ -1071,6 +1076,47 @@ window.renderLiveModel = function(){
   }
   // 完全没有点灯/没有流量：显示强制模型兜底（信息不丢）
   box.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:6px 0">强制模型：' + esc(effectived) + '</div>';
+ }).catch(function(){});
+};
+
+// ★ v1.318.9 首页「通道动态」区（多用户多 key 实时观测，只读，绝不切换主用模型）
+//   綦桐明确：「通道是通道，强制切换是强制切换」——
+//   这里只画每个服务商当前在跑什么、key 池几把可用，绝不写 active_model_key。
+window.renderChannelRuntime = function(){
+ var box = document.getElementById('channelRuntimeBox');
+ if(!box) return;
+ api('/api/gateway/forced-pool/status').then(function(r){
+  if(r.code !== 0 || !r.data){ box.innerHTML = ''; return; }
+  var chs = r.data.channels || [];
+  // 只展示「有动静」或有 key 池的通道，避免几十个服务商刷屏
+  var shown = chs.filter(function(c){
+   return (c.inflightCount||0) > 0 || c.keyPoolEnabled || (c.keyPoolCooling||0) > 0;
+  }).slice(0, 8);
+  if(!shown.length){ box.innerHTML = ''; return; }
+  var rows = shown.map(function(c){
+   var busy = (c.inflightCount||0) > 0;
+   var dotCls = busy ? 'calling' : 'pooled';
+   var models = (c.activeModels||[]).join('、');
+   var total = c.keyPoolTotal||1, cool = c.keyPoolCooling||0, avail = c.keyPoolAvailable||1;
+   var poolTxt = c.keyPoolEnabled
+     ? ('密钥池 ' + avail + '/' + total + (cool ? ('（' + cool + ' 把冷却）') : ''))
+     : '单 key';
+   var poolColor = (cool > 0) ? 'var(--orange,#e8a33d)' : ((c.keyPoolEnabled) ? 'var(--green)' : 'var(--muted)');
+   var label = (c.providerLabel || ('P' + c.providerId));
+   return '<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px solid var(--border)">' +
+     '<span class="live-dot ' + dotCls + '"></span>' +
+     '<b style="font-size:12.5px;min-width:44px">' + esc(label) + '</b>' +
+     '<span style="font-size:12px;color:' + (busy ? 'var(--cyan)' : 'var(--muted)') + ';flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
+       (busy ? ('⏳ ' + (c.inflightCount||0) + ' 路在跑 · ' + esc(models || '—'))
+             : (esc(models || '空闲'))) + '</span>' +
+     '<span style="font-size:11px;color:' + poolColor + ';white-space:nowrap">' + esc(poolTxt) + '</span>' +
+   '</div>';
+  }).join('');
+  box.innerHTML =
+    '<div style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)">' +
+      '<div style="font-size:11.5px;color:var(--muted);margin-bottom:2px">🔀 通道动态（只观测，不改主用模型）</div>' +
+      rows +
+    '</div>';
  }).catch(function(){});
 };
 // ★ v1.166 调整强制池顺序（序号=切换优先）：up=上移提高优先 / down=下移降低优先
@@ -1301,6 +1347,8 @@ window.editProvider = function(id){
   '<div class="form-row"><label>端口（可选）</label><input id="pvPort" class="input" value="'+esc(p.port||'')+'"></div>',
   '<div class="form-row"><label>API Key'+(canEditKey?'':'（无权限查看，留空保持不变）')+'</label><input id="pvKey" class="input" value="'+keyVal+'"'+(canEditKey?'':' placeholder="**** 已隐藏 ****"')+'></div>',
   '<div class="form-row"><label>聊天路径</label><input id="pvPath" class="input" value="'+esc(p.chatPath||'')+'" placeholder="/v1/chat/completions"></div>',
+  // ★ v1.318.9 补齐两个「后端有字段、界面没入口」的开关（綦桐要求服务商设置全部功能可用）
+  '<div class="form-row"><label><input type="checkbox" id="pvSysRole"'+(p.supportsSystemRole!==false?' checked':'')+'>支持 system 角色</label><small style="color:var(--muted);display:block;margin-top:4px">不勾选时，网关会把 system 提示词合并进第一条 user 消息再转发（适配只接受 user/assistant 的上游）</small></div>',
   '<div class="form-row"><label>自定义服务商ID（pID）</label><input id="pvCid" class="input" value="'+esc(p.customId||'')+'"></div>',
 '<div class="form-row"><label><input type="checkbox" id="pvEnabled"'+(p.isEnabled!==false?' checked':'')+'>启用</label> <label style="margin-left:14px"><input type="checkbox" id="pvPublic"'+(p.isPublic?' checked':'')+'>公用（所有人可见可用）</label></div>',
    (window._pvGpInit = (function(){ try{ return JSON.parse(p.genParams||'{}'); }catch(e){ return {}; } })(), ''),
@@ -1325,7 +1373,7 @@ window.editProvider = function(id){
     '<div class="form-row"><label>每分钟请求次数（RPM）</label><input id="pvRpm" class="input" type="number" value="'+(p.rateLimitRpm||0)+'"></div>'+
     '<div class="form-row"><label>最大并发请求数</label><input id="pvConcurrency" class="input" type="number" value="'+(p.maxConcurrency||0)+'"></div>'+
     '<div class="form-row"><label><input type="checkbox" id="pvKeyPoolEn"'+(p.keyPoolEnabled?' checked':'')+'>使用 API 密钥池（自动轮换）</label></div>'+
-    '<div class="form-row"><label>上游密钥池（每行一个密钥）</label><textarea id="pvKeyPool" class="input" rows="4" placeholder="每行一个上游 API Key，系统自动轮换">'+esc(p.keyPool||'')+'</textarea><small style="color:var(--muted)">启用后每次请求随机选池内一个 Key，分散上游 429 配额。</small></div>'+
+    '<div class="form-row"><label>上游密钥池（每行一个密钥，也支持逗号/分号分隔）</label><textarea id="pvKeyPool" class="input" rows="4" placeholder="每行一个上游 API Key，系统自动轮换">'+esc(p.keyPool||'')+'</textarea><small style="color:var(--muted)">启用后多把 key 轮转使用：某把撞 429/网络失败自动标记冷却并换下一把重试，全部失败才判该模型失败。</small></div>'+
    '</details>'
   ].join('');
 openModal(id ? '编辑服务商' : '添加服务商', html, function(){
@@ -1341,7 +1389,7 @@ openModal(id ? '编辑服务商' : '添加服务商', html, function(){
    gpAdd('frequency_penalty','pvFreqPen','pvFreqPenEn');
    gpAdd('presence_penalty','pvPresPen','pvPresPenEn');
    gpAdd('repetition_penalty','pvRepPen','pvRepPenEn');
-   var body = { id: id||0, name:$('pvName').value.trim(), type:$('pvType').value, baseUrl:$('pvUrl').value.trim(), port:$('pvPort').value.trim(), apiKey:$('pvKey').value.trim(), chatPath:$('pvPath').value.trim(), customId:$('pvCid').value.trim(), isEnabled:$('pvEnabled').checked, isPublic:$('pvPublic').checked,
+   var body = { id: id||0, name:$('pvName').value.trim(), type:$('pvType').value, baseUrl:$('pvUrl').value.trim(), port:$('pvPort').value.trim(), apiKey:$('pvKey').value.trim(), chatPath:$('pvPath').value.trim(), customId:$('pvCid').value.trim(), isEnabled:$('pvEnabled').checked, isPublic:$('pvPublic').checked, supportsSystemRole: $('pvSysRole')?$('pvSysRole').checked:true,
     // ★ v1.316.0 合并为一个字段：contextLen 与 maxContextLen 语义重复且常配不一致，
             //   现在只保留 maxContextLen（真正用于转发/裁剪的那个），contextLen 同步写同值兼容旧逻辑。
             contextLen: (parseInt($('pvCtxLen').value)||0)*1000, maxContextLen: (parseInt($('pvCtxLen').value)||0)*1000,

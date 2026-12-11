@@ -340,13 +340,25 @@ fun Application.moduleGateway(database: Database) {
                     else "P${m.providerId}"
                 val pName = provider?.name ?: ""
                 val health = com.qitong.gateway.http.GatewayScheduler.healthOf(m.providerId, m.modelId)
+                // ★ v1.318.9【对外命名规则】对齐需求「默认显示 p1-模型名，自定义名不加前缀」
+                //   · 有 customAlias（模型自身的对外别名）→ id / display_name 都用别名，绝不加通道前缀；
+                //   · 否则 → id / display_name 统一用 "{通道标识}-{模型名}"（如 p1-deepseek-flash）。
+                //   请求侧 GatewayProxy 会剥掉前缀反查真实模型，裸 model_id 仍完全兼容（向后兼容）。
+                val hasAlias = m.customAlias.isNotBlank()
+                val chLabel = pLabel.lowercase()
+                val rawName = if (m.displayName.isNotBlank()) m.displayName else m.modelId
+                val extId = if (hasAlias) m.customAlias else "$chLabel-${m.modelId}"
+                val extName = if (hasAlias) m.customAlias else "$chLabel-$rawName"
                 buildJsonObject {
-                    put("id", JsonPrimitive(m.modelId))
+                    put("id", JsonPrimitive(extId))
                     put("object", JsonPrimitive("model"))
                     put("owned_by", JsonPrimitive("custom"))
-                    put("model_id", JsonPrimitive(m.modelId))
-                    // 显示名带上 P 标识（如 P1 · gpt-4o 或 自定义别名）
-                    put("display_name", JsonPrimitive("$pLabel · ${if (m.customAlias.isNotBlank()) m.customAlias else m.displayName}"))
+                    put("model_id", JsonPrimitive(m.modelId))         // 真实模型名（对接方可直接用它调用）
+                    put("raw_model_id", JsonPrimitive(m.modelId))     // 同上，语义更明确
+                    put("channel_model_id", JsonPrimitive(extId))     // 带通道前缀的对外 id
+                    put("is_alias", JsonPrimitive(hasAlias))
+                    // 显示名（统一 p1-模型名 / 自定义别名）
+                    put("display_name", JsonPrimitive(extName))
                     put("provider_id", JsonPrimitive(m.providerId))
                     put("provider_label", JsonPrimitive(pLabel))   // ★ v1.106 P几标识
                     put("provider_name", JsonPrimitive(pName))     // ★ v1.106 服务商名
@@ -388,7 +400,10 @@ fun Application.moduleGateway(database: Database) {
             }
             // ★ v1.172 模型配置的 customAlias（单独模型的别名）也直接作为对外别名生效——与 model_mappings 同样逻辑，
             //   唯一区别是 customAlias 是挂在模型自身上的，改配置实时生效（findModelByAlias 实时查库）
-            val customAliasEntries = sortedModels.filter { it.customAlias.isNotBlank() }.map { m ->
+            // ★ v1.318.9 去重：上面主列表里带 customAlias 的模型，对外 id 已经就是别名本身
+            //   （extId = customAlias），这里不再重复输出一份同 id 条目，避免客户端拉列表出现重复模型。
+            val emittedIds = modelList.mapNotNull { it["id"]?.jsonPrimitive?.content }.toSet()
+            val customAliasEntries = sortedModels.filter { it.customAlias.isNotBlank() && !emittedIds.contains(it.customAlias) }.map { m ->
                 val tHealth = com.qitong.gateway.http.GatewayScheduler.healthOf(m.providerId, m.modelId)?.isHealthy
                 buildJsonObject {
                     put("id", JsonPrimitive(m.customAlias))
@@ -5764,6 +5779,15 @@ fun Application.moduleWeb(database: Database) {
                     // ★ v1.318.0 切换暂存（20 秒窗口）：前端据此显示「切换暂存中，N 秒内没有下一次请求就回滚」
                     "switchStage" to com.qitong.gateway.http.SwitchStaging.snapshotOf(if (isAdmin) 0L else u.id),
                     "switchStageWindowMs" to com.qitong.gateway.http.SwitchStaging.STAGE_TIMEOUT_MS,
+                    // ★ v1.318.9【多用户多 key 动态通道】首页要能看到「每个通道各自在跑什么」，
+                    //   但**绝不能因为展示就把主用模型切掉** —— 这是纯只读观测数据：
+                    //   key=providerId::modelId（在途）或最近命中，channels 列出每个通道的
+                    //   在途数 / 最近命中模型 / 密钥池健康（总/冷却/可用），前端只渲染不写配置。
+                    "channels" to com.qitong.gateway.http.ChannelRuntime.snapshot(
+                        database,
+                        userId = if (isAdmin) 0L else u.id,
+                        scopeAll = isAdmin,
+                    ),
                 ),
                 "ok",
             )

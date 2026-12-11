@@ -281,6 +281,9 @@ private fun providerToMap(p: Provider) = mapOf(
             keyPool = body["keyPool"]?.jsonPrimitive?.content ?: (existing?.keyPool ?: "")
         )
         return if (id > 0) {
+            // ★ v1.318.9 池内容/开关变了 → 清掉该服务商的 key 运行态缓存（冷却记录作废），
+            //   否则刚换上的新 key 可能被旧的冷却状态影响，用户会以为「改了没生效」。
+            runCatching { com.qitong.gateway.http.KeyPoolManager.reset(id) }
             database.updateProvider(p); id
         } else {
             database.addProvider(p)

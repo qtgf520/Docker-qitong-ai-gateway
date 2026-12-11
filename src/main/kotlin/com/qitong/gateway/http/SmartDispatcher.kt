@@ -211,10 +211,11 @@ object SmartDispatcher {
         val base = provider.resolvedBaseUrl.trimEnd('/')
         val path = provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"
         val url = "$base$path"
-        val apiKeyPool = provider.keyPool.split(",", "\n").map { it.trim() }.filter { it.isNotBlank() }
-        val apiKey = if (provider.keyPoolEnabled && apiKeyPool.isNotEmpty())
-            apiKeyPool[(Math.random() * apiKeyPool.size).toInt().coerceIn(0, apiKeyPool.size - 1)]
-        else provider.apiKey
+        // ★ v1.318.9 统一走 KeyPoolManager：轮转 + 冷却感知（旧版随机挑 key，可能连撞同一把限流中的 key，
+        //   表现为「调度大脑时不时不工作 → qtai-sj 决策失败回退」）。池空/未启用自动退化为主 key。
+        val apiKey = runCatching {
+            KeyPoolManager.candidates(provider.id, provider.apiKey, provider.keyPoolEnabled, provider.keyPool).firstOrNull()
+        }.getOrNull() ?: provider.apiKey
 
         return withContext(Dispatchers.IO) {
             try {
