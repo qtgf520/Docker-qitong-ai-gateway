@@ -9,6 +9,7 @@
 # 用法：
 #   bash tools/backup_release.sh              # 用当前 HEAD 的版本号
 #   bash tools/backup_release.sh 1.318.9      # 显式指定版本号
+#   ALLBRANCHES=1 bash tools/backup_release.sh  # bundle 打包全部分支（约 99MB，默认只打 master+tag 约 35MB）
 #
 # 产出目录：/storage/emulated/0/Download/Docker-QiTongGateway/
 #   DockerQiTongGateway-v<VER>-src.zip     开源源码（零敏感：无 jks/token/密码）
@@ -92,8 +93,15 @@ cp -f "$JAR" "$TMP/build.jar"
 rm -f "$TMP/build.jar"
 echo "✅ 产物包：$(stat -c%s "$TMP/build.jar.zip") B"
 
-# ---------- 6. Git bundle（完整历史，可还原） ----------
-git bundle create "$TMP/hist.bundle" --all >/dev/null 2>&1 || { echo "❌ git bundle 失败"; exit 1; }
+# ---------- 6. Git bundle（主干 + 本版 tag；体积只有 --all 的 1/3） ----------
+# 旧写法 --all 会把所有远端分支（含 gitea/gitcode 镜像）一并打包 → 99MB。
+# 实际还原只需 master + tag，35MB 足矣。需要全部分支时用 ALLBRANCHES=1。
+if [ "${ALLBRANCHES:-0}" = "1" ]; then
+  git bundle create "$TMP/hist.bundle" --all >/dev/null 2>&1
+else
+  git bundle create "$TMP/hist.bundle" master "v$VER" >/dev/null 2>&1     || git bundle create "$TMP/hist.bundle" master >/dev/null 2>&1
+fi
+[ -s "$TMP/hist.bundle" ] || { echo "❌ git bundle 失败"; exit 1; }
 ( cd "$TMP" && zip -q hist.bundle.zip hist.bundle )
 rm -f "$TMP/hist.bundle"
 echo "✅ 历史包：$(stat -c%s "$TMP/hist.bundle.zip") B"
