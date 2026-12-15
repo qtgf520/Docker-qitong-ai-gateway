@@ -407,12 +407,47 @@ cd 工作区 && bash push_to_gitea.sh     # 一键推本地 Gitea（master+inter
 - [ ] /health 版本号正确 + 容器 healthy
 - [ ] 前端静态 HTML grep 验证（新增类>0 / 删除类=0 / 菜单入口=1）
 - [ ] 服务器备份 tgz 已生成
+- [ ] **手机下载目录备份已生成（★ v1.318.9 新增，见 §13.1，必须做）**
 - [ ] Git 提交 + push 成功（无敏感文件）
 - [ ] Git tag + GitHub Release 已建（发布规范：commit/tag/push 后必须建 Release，不积压）
 - [ ] 测试脚本/备份已清理（7天旧备份自动清）
 - [ ] 记忆已存档（extended_memory_tools:create_memory）
-> 文档版本：v1.230（2026-09-29 建立，v1.230 更新）
+> 文档版本：v1.318.9（2026-09-29 建立，v1.318.9 更新）
 > 更新规则：每次踩新坑、改流程，第一时间补进本文件并 git 提交。
+
+### 13.1 手机下载目录备份（★ 强制，每次开发完必做）
+
+**目录**：`/storage/emulated/0/Download/Docker-QiTongGateway/`（= `/sdcard/Download/Docker-QiTongGateway/`，同一挂载）
+
+**触发时机**：每次版本开发完成、编译通过、部署上线、Git 发布闭环**之后**，交付前必须执行。
+
+**一条命令搞定**（脚本内已含自动清理，保留最近 3 个版本）：
+```bash
+cd /data/user/0/com.ai.assistance.operit/files/workspace/docker-qitong-111
+bash tools/backup_release.sh            # 版本号自动从 Models.kt 读
+bash tools/backup_release.sh 1.318.9    # 或显式指定
+```
+
+**产出（每个版本 4 个文件）**：
+| 文件 | 内容 | 用途 |
+|:--|:--|:--|
+| `DockerQiTongGateway-v<VER>-src.zip` | 开源源码（git archive，零敏感） | 归档 / 交接给工程师 |
+| `DockerQiTongGateway-v<VER>-jar.zip` | 编译产物 fatJar | 可直接解压部署，无需重编译 |
+| `DockerQiTongGateway-v<VER>-bundle.zip` | 完整 Git 历史 bundle（`--all`） | `git clone bundle` 可完整还原仓库 |
+| `DockerQiTongGateway-v<VER>.sha256` | 三者校验值 | 传输/归档后校验完整性 |
+
+**保留策略（脚本自动执行）**：
+- 按版本号归组，**只保留最新 3 个版本**的全部产物，第 4 个及更早的自动删除；
+- 排序用 `sort -V -r`（版本号自然序，`1.318.10` 排在 `1.318.9` 之后，不会被误判）；
+- 手动清理命令（万一要清空重来）：`rm -f /storage/emulated/0/Download/Docker-QiTongGateway/DockerQiTongGateway-v*-*`
+
+**脚本内置的三道防线（防把半成品/密钥备份出去）**：
+1. **工作区必须干净**：`git status` 有改动时交互询问；非交互环境（定时/后台）直接中止；
+2. **jar 必须比源码新**：`find src -newer $JAR` 命中即拒绝备份，避免备份到「改了没编译」的版本；
+3. **源码包敏感扫描**：`storePassword|keyPassword|ghp_*|github_pat_*` 命中即中止，绝不把密钥备份出去。
+
+> ⚠️ 与旧目录的区别：`/sdcard/Download/QiTongGateway/` 是 **Android APP 版**的备份目录（`QiTongGateway-*.apk`、`src-v3.18.x.zip`），
+> Docker 服务器版**一律用 `Docker-QiTongGateway/`**，两边不要混放。
 
 ## 14. v1.230 变更记录（2026-11-20）
 - 六问题大修：模型试用 20s 超时兜底 / 终端文件管理器 listFiles=null 不再假空 / QQ+微信每次问答关键词查记忆注入【相关回忆】（Database 新增 searchQqBrainMemories/searchWxBrainMemories public 方法） / 模型单价 -1=永久免费（GatewayProxy 4 处） / 测速排行页「失败自动停用」「可用自动启用」两开关（speedTestOneModel 加 autoClose/autoEnable） / Key 默认隐藏 sk-****末尾4位
