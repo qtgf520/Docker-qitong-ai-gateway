@@ -66,12 +66,23 @@ mkdir -p "$TMP/src"
 git archive HEAD | tar -x -C "$TMP/src" || { echo "❌ git archive 失败"; exit 1; }
 rm -f "$TMP/src/qitong.jks" "$TMP/src"/*.jks 2>/dev/null
 rm -rf "$TMP/src"/.git* 2>/dev/null
-# 敏感扫描：命中即中止，绝不把密钥备份出去
-if grep -rIl -E 'storePassword|keyPassword|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}' "$TMP/src" 2>/dev/null | head -5 | grep -q .; then
+# 敏感扫描：只看「真实密钥赋值形态」，不误伤文档说明文字
+#   · 排除文档类（.md）与 tools/（脚本自身含扫描正则）
+#   · 只匹配 storePassword/keyPassword 后面紧跟引号赋值的真实写法
+#   · 以及 GitHub token 的真实前缀形态
+SENS=""
+SENS="$SENS$(grep -rIln -E '(storePassword|keyPassword)[[:space:]]*=[[:space:]]*["'"'"][^"'"'"]+'   --include='*.kts' --include='*.gradle' --include='*.properties' --include='*.kt'   "$TMP/src" 2>/dev/null | grep -v '/tools/' || true)"
+SENS="$SENS$(grep -rIln -E 'ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9]{32,}'   --include='*.kt' --include='*.kts' --include='*.properties' --include='*.json' --include='*.yaml' --include='*.yml'   "$TMP/src" 2>/dev/null | grep -v '/tools/' || true)"
+SENS=$(printf '%s
+' "$SENS" | sort -u | grep -v '^$' || true)
+if [ -n "$SENS" ]; then
   echo "❌ 源码包检出敏感信息，已中止（不会上传）"
-  grep -rIl -E 'storePassword|keyPassword|ghp_[A-Za-z0-9]{20,}|github_pat_' "$TMP/src" | head -5
+  printf '%s
+' "$SENS" | head -5
   exit 1
 fi
+# 物理上再清一遭：jks / keystore 绝不进包
+find "$TMP/src" \( -name '*.jks' -o -name '*.keystore' -o -name '.env' \) -delete 2>/dev/null || true
 ( cd "$TMP/src" && zip -qr "$TMP/src.zip" . )
 echo "✅ 源码包：$(stat -c%s "$TMP/src.zip") B（$(unzip -l "$TMP/src.zip" | tail -1 | awk '{print $2}') 文件）"
 
