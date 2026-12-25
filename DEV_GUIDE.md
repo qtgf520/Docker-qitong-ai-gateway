@@ -865,3 +865,150 @@ loaders.subagent = function(){ _av2Tab = 'subagent'; switchView('agentv2'); };
   ⚠️ 不要用「重启后 3 分钟的低水位」当稳态，会得出 43% 的假数据（本轮已踩）。
   注意 `1024m` 只是「刚好不倒」而非合规值（实测 852MiB = 83%），`768m` 更不可再用。
 - 服务器端临时校验脚本勿留在 `/tmp`，本轮已产生的 `live.html` / `live.js` / `chat.json` 需清理。
+
+---
+
+## 21. v1.318.11 变更记录（2026-12-25）：群管功能五处缺陷修复
+
+### 21.1 需求背景
+用户下发世界书条目「群管 / 测试中」+ 单字指令「修」，未指明具体故障。
+取证结论：「群管」二字在代码中 0 命中，该称呼对应 Docker 版的 **QQ机器人 → 群配置**
+（`qq_groups` 表 + `QqBotManager` 群管命令 + `AdminJs5.kt` 群配置弹窗）。
+
+**关键证据**：线上 `qq_logs` 表 50 条记录 **全部为 `bot_status` 类型**，
+零条群管命令执行记录 —— 说明群管命令从未真正跑通过一次。
+
+### 21.2 五处缺陷与根因
+
+| # | 缺陷 | 严重度 | 根因 |
+|---|---|---|---|
+| 1 | `adminManage`（允许管理操作）只存不校验 | 高 | 字段存在数据库与 UI，但执行链路从不读它 |
+| 2 | 群未登记时整条权限校验被跳过 | 高 | `if (gc != null && flag != true) return deny` —— `gc==null` 时条件为假，直接放行 |
+| 3 | 卡片模式永远改不了 | 中 | API 忽略 `cardMode`、`/api/qq/groups` 白名单漏字段、UI 不传 |
+| 4 | 中文连写命令（踢xxx）必然失败 | 高 | `matchBuiltin` 与执行处均要求空格分隔 |
+| 5 | 群管无独立日志 type | 中 | 4 处日志全写 `command`，无法区分是否真执行 |
+
+### 21.3 修复方案
+
+**（1）新增统一闸门 `groupAdminDeny(groupOpenid, needFlag)`**
+位于 `QqBotManager.kt` 的 `permLabel` 之前，三层判定全部 fail-closed：
+```kotlin
+// 群未在后台登记 -> 默认关闭（不再放行）
+if (gc == null) return "本群未在后台登记，群管功能默认关闭"
+// 总开关未开
+if (gc.adminManage != true) return "已关闭『允许管理操作』总开关"
+// 分项开关
+if (needFlag == "mute" && gc.adminMute != true) return "已关闭『全员禁言』权限"
+if (needFlag == "kick" && gc.adminKick != true) return "已关闭『踢人』权限"
+return null // 放行
+```
+四个调用点（`mute_on` / `mute_off` / `members` / `kick`）统一改为：
+```kotlin
+groupAdminDeny(groupOpenid, "mute")?.let { send(it); return }
+```
+
+**（2）命令解析兼容中文连写**
+`matchBuiltin` 中踢人分支依次尝试：空格分隔 → 中文冒号 → 英文冒号 → 直接跟在「踢/踢出」后。
+执行处用 `split(Regex("[\\s@,，、]+")).firstOrNull { it.length >= 8 }` 剥离昵称干扰。
+
+**（3）cardMode 全链路补齐**
+`Main.kt` 的 `/api/qq/groups/update` 取值 + `/api/qq/groups` 白名单各补 `cardMode`；
+`AdminJs5.kt` 群配置弹窗新增「💬 回复模式」区块（`ggCard` 复选框）并在提交 body 回传。
+
+**（4）日志可分性**
+4 处群管日志 type 由 `command` 改为 `group_admin`，便于线上直接 SQL 取证。
+
+### 21.4 本轮改动文件
+| 文件 | 改动 |
+|---|---|
+| `src/main/kotlin/com/qitong/gateway/qq/QqBotManager.kt` | +66/-13：新增 `groupAdminDeny`、4 处调用替换、命令解析兼容、日志 type |
+| `src/main/kotlin/com/qitong/gateway/Main.kt` | +4/-2：`/api/qq/groups/update` 与白名单补 `cardMode` |
+| `src/main/kotlin/com/qitong/gateway/AdminJs5.kt` | +4/-2：新增回复模式区块与复选框 |
+| `src/main/kotlin/com/qitong/gateway/model/Models.kt` | 版本号 → `1.318.11` |
+| `build.gradle.kts` | `version` → `1.318.11` |
+
+### 21.5 验证记录（每项均为真实终端输出）
+
+**JS 语法（防白屏必做）**：9 个 AdminJs*.kt 提取后 `node --check` 全部 OK，AdminJs5 66586 chars。
+
+**编译**：
+```
+BUILD SUCCESSFUL in 4m 23s
+EXIT=0
+```
+jar 41.0MB / `size=40573113` / `md5=8525d3fc5984fc346a054c654aecd2b9`
+/ `sha256=24a087d6c001ab0f...`
+
+**部署**（写前快照 `qitong-gateway.jar.bak-v131810-pre131811-20261225_080215`）：
+```
+docker compose up -d --no-build --force-recreate
+-> Up 36 seconds (healthy)
+```
+服务器端 `size=40573113 / md5=8525d3fc...` 双吻合。
+
+**线上验收**：
+```
+/api/status  -> 200, version=1.318.11, healthy
+Application started in 0.842 seconds
+err_count=0
+/api/qq/groups 未登录 -> 401（预期行为）
+```
+
+**产物确认**（避免“改了没编进去”的假象）：
+```bash
+javap -p -cp qitong-gateway.jar com.qitong.gateway.qq.QqBotManager \
+  | grep groupAdminDeny
+-> private final java.lang.String groupAdminDeny(java.lang.String, java.lang.String);
+```
+
+### 21.6 本轮踩坑（后续必看）
+
+1. **JAVA_HOME 路径**：`/root/jdk-21.0.13+11` **不存在**，真实路径为
+   `/usr/lib/jvm/java-21-openjdk`（`java -version` 报 openjdk 21.0.13.1 alpine）。
+   首次编译失败即因此，改后重编成功。
+
+2. **`edit_file` 逐行删除陷阱**：编辑 `members` 块日志行时误删尾部
+   `return` + `}` + `"kick" -> {` 三行。
+   **教训：整块替换要带上下文尾部锚，改完立刻读文件复查结构。**
+
+3. **sdcard 仓库写对象限制（老问题，复现）**：
+   - `git add`/`commit` 直接写 loose object 失败（`unable to write .git/objects/xx/...`）
+   - **可行解法**：
+     ```bash
+     export GIT_OBJECT_DIRECTORY=/tmp/objXXX
+     export GIT_ALTERNATE_OBJECT_DIRECTORIES="$REPO/.git/objects"
+     git add -A && git commit ...   # 对象写到 /tmp
+     unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES   # 必须 unset，不能 export ""
+     cp -r /tmp/objXXX/. "$REPO/.git/objects/"
+     ```
+   - ⚠️ `export GIT_OBJECT_DIRECTORY=""` 空值会让 git 认为 `.git` 无效，
+     报 `not a git repository`。**必须用 `unset`**。
+   - ⚠️ `/tmp` 与 sdcard 间 `cp` 会出现 `.l2s.tmp*` 符号链接循环告警（可忽略），
+     事后 `find .git/objects -name '.l2s.tmp*' -delete` 清理。
+   - 手机端无法写 **annotated tag**（`error: unable to write tag file`），
+     只能用 lightweight tag：`git tag v1.318.11 <sha>`。
+
+4. **手机直连 GitHub TLS 不通**（`OpenSSL SSL_read: unexpected eof`）：
+   必须走服务器中转。服务器 `/root/.git-credentials` 完好（3 条 github 记录）。
+
+5. **浅克隆方案最省时**（full clone 在大仓库会超时）：
+   ```bash
+   git init && git remote add origin <url>
+   git fetch --depth=1 origin master    # 实测 ~40s
+   git reset --hard FETCH_HEAD
+   git am --3way /tmp/p131811.patch     # patch 15826 B, sha256 b904b22c...
+   ```
+   实测 `Tree` 两端一致（`04fbb1374b1fa9ff6c7f2c4e8a3869939a1ae47b`），
+   内容等价，SHA 不同仅因 committer 时间（既定已知行为）。
+
+### 21.7 发布记录
+- GitHub master：`dc3a844` → `03b4f80`
+- tag：`v1.318.11`（annotated，`f46f21ab`）
+- Release：https://github.com/qtgf520/Docker-qitong-ai-gateway/releases/tag/v1.318.11
+- 手机端：HEAD `bf8291a1`、TREE `04fbb137`、dirty=0、lightweight tag 已建
+
+### 21.8 遗留待办（本轮未处理，非回归）
+- 6 个模型 `context_window` 仍为 4096，偏小
+- 旧备份目录 v1.314.0~v1.316.1 未清理
+- `.git.bak_20261207_131539_ff`（186M）未删
+- 线上 `deepseek-flash` 仅一个启用通道，持续 429 `resource pool tpm exhausted`
