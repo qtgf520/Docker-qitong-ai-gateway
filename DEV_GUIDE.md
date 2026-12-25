@@ -850,6 +850,10 @@ loaders.subagent = function(){ _av2Tab = 'subagent'; switchView('agentv2'); };
   今后任何环境迁移后，第一件事必须核验 `/root/.ssh/hk_server_key` 是否存在，缺失立即向用户索取，
   不要先去做其他事。
 - **compose.yaml 原先缺 `mem_limit`**（只有 Dockerfile 的 `-Xmx512m`，容器层无硬限制）。
-  本轮已补 `mem_limit: 768m`（实测生效：805306368 B，占用 385.9MiB/768MiB）。
-  今后 `docker inspect <container> --format '{{.HostConfig.Memory}}'` 必须非 0 才算合规。
+  本轮已补 `mem_limit`，但**先设 768m 实测不合格**：JVM `-Xmx512m` 之外的堆外内存
+  （Metaspace / CodeCache / 线程栈 / 直接缓冲）合计需 ~730MB，768m 下 5 分钟内
+  冲到 764.8MiB/768MiB = **99.59%，濒临 OOM**。
+  **最终定值 `mem_limit: 1024m`**（实测稳定在 602MiB/1GiB = 58.79%，CPU 4%，healthy）。
+  今后 `docker inspect <container> --format '{{.HostConfig.Memory}}'` 必须非 0 才算合规，
+  且必须观察 2 分钟确认稳定占用低于 70%；768m 这个历史值不可再用。
 - 服务器端临时校验脚本勿留在 `/tmp`，本轮已产生的 `live.html` / `live.js` / `chat.json` 需清理。
