@@ -1,3 +1,39 @@
+## ✅ v1.318.11（群管功能五处缺陷修复）
+> 记录时间：2026-12-25 16:20 / 线上已验证 healthy
+
+需求来源：世界书条目「群管 / 测试中」+ 单字「修」，未指明故障，自行取证判定「群管」= QQ机器人→群配置。
+
+关键证据：线上 `qq_logs` 50 条**全部是 `bot_status`**，零条群管执行记录 → 命令从未跑通一次。
+
+### 五处缺陷
+1. **`adminManage` 只存不校验（高）**：字段在库与 UI 里，执行链路从不读 → 开关形同虚设
+2. **群未登记时校验被跳过（高）**：`if (gc != null && flag != true) return deny` → `gc==null` 时条件为假直接放行，陌生群也能用群管
+3. **中文连写命令失败（高）**：要求空格分隔，「踢xxx」永远匹配不上
+4. **`cardMode` 全链路断开（中）**：API 忽略 + 白名单漏 + UI 不传，卡片模式永远改不了
+5. **群管无独立日志（中）**：4 处 type 全写 `command`，线上无法取证
+
+### 修复
+- 新增 `groupAdminDeny(groupOpenid, needFlag)` 统一闸门（`permLabel` 之前），三层 fail-closed：群未登记→总开关→分项
+- 4 处调用点统一 `groupAdminDeny(...)?.let { send(it); return }`
+- `matchBuiltin` 踢人分支：空格→中文冒号→英文冒号→直接连写；执行处 `split(Regex("[\\s@,，、]+")).firstOrNull { it.length >= 8 }` 剥离昵称
+- 4 处日志 type → `group_admin`；`Main.kt` 补 `cardMode`；`AdminJs5.kt` 新增「💬 回复模式」区块
+
+### 验证（真实输出）
+- 9 个 AdminJs `node --check` 全 OK；`BUILD SUCCESSFUL in 4m 23s` EXIT=0
+- jar 40,573,113B / md5 `8525d3fc5984fc346a054c654aecd2b9` / sha256 `24a087d6c001ab0f...`
+- 服务器 size+md5 双吻合；`Up 36 seconds (healthy)`；`version=1.318.11`；`Application started in 0.842 seconds`
+- `javap -p` 确认 `private final java.lang.String groupAdminDeny(java.lang.String, java.lang.String);` 已进 jar
+- GitHub master `f65c1da` / tag `v1.318.11` / Release 已发；TREE 三端一致
+
+### 踩坑
+- `JAVA_HOME=/root/jdk-21.0.13+11` **不存在**，实际 `/usr/lib/jvm/java-21-openjdk`
+- `edit_file` 整块替换误删尾部 `return` + `}` + `"kick" -> {` 三行（已即时补回并 `sed` 复查）
+- sdcard 仓库：`GIT_OBJECT_DIRECTORY=/tmp/obj` 提交后须 **`unset`**（`export ""` 会报 not a git repository），再 `cp` 回；手机端只能 lightweight tag
+- 手机直连 GitHub TLS 不通，走服务器浅克隆（`fetch --depth=1` ~40s）+ `git am --3way` 中转
+
+### 遗留（非回归）
+6 个模型 `context_window` 仍 4096；旧备份 v1.314.0~v1.316.1 未清；`.git.bak_20261207_131539_ff` 未删；`deepseek-flash` 单通道持续 429 tpm exhausted。
+
 ## ✅ v1.318.8（点灯真正生效 + 灯跟随 + 首页实时模型呼吸灯）
 > 记录时间：2026-12-09 00:10 / 本地端到端验证通过（mock 上游计数法）
 - **① 点灯不生效真根因：brain 抢模型解析权**：resolveModelId 把 qtai_brain 排在①位，点灯值排②，配过大脑绑定就永远覆盖点灯。对照 APP GatewayService.kt 7 处 `if(modelId=="qtai-sj") modelId=activeNodeName` 确认 brain 完全不参与解析（仅机器人硬指令/群聊分支用），属移植错误。改为 `用户active→用户池首→全局active→全局池首→brain(仅无点灯兜底)→智能路由`
