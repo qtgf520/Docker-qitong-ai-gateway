@@ -840,3 +840,16 @@ loaders.subagent = function(){ _av2Tab = 'subagent'; switchView('agentv2'); };
 - **编译必须分离执行**：`setsid nohup ... > /tmp/gbN.log 2>&1 &`，再轮询 `grep EXIT= /tmp/gbN.log`，不要前台等。
 - **文件工具路径**：`write_file/edit_file` 用**相对路径**（如 `src/...`）会落到真实工作区；
   传 `/storage/emulated/0/...` 绝对路径会被映射到插件数据隔离目录，改动不会进入真实工程。
+
+### 20.7 部署记录与凭据（2026-12-25 v1.318.10 上线）
+- 香港服务器：`103.23.149.120`（hostname `jiliwu`，x86_64）
+- SSH 私钥位置：`/root/.ssh/hk_server_key`（ED25519，注释 `root@jiliwu`，已安装 chmod 600）
+- 部署目录：`/opt/qitong-gateway`，容器 `qitong-ai-gateway`
+- 端口：Web `18080`、网关 `18889`
+- **本轮踩坑：环境迁移后 `/root/.ssh/` 被清空，私钥全丢，导致部署卡住数小时。**
+  今后任何环境迁移后，第一件事必须核验 `/root/.ssh/hk_server_key` 是否存在，缺失立即向用户索取，
+  不要先去做其他事。
+- **compose.yaml 原先缺 `mem_limit`**（只有 Dockerfile 的 `-Xmx512m`，容器层无硬限制）。
+  本轮已补 `mem_limit: 768m`（实测生效：805306368 B，占用 385.9MiB/768MiB）。
+  今后 `docker inspect <container> --format '{{.HostConfig.Memory}}'` 必须非 0 才算合规。
+- 服务器端临时校验脚本勿留在 `/tmp`，本轮已产生的 `live.html` / `live.js` / `chat.json` 需清理。
