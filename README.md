@@ -224,6 +224,28 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.318.11（群管功能五处缺陷修复）
+- **① 「允许管理操作」开关形同虚设（高）**
+  - `adminManage` 字段一直存在数据库与后台弹窗里，但执行链路从不读取 —— 关掉开关照样能禁言、踢人。
+  - 新增统一闸门 `groupAdminDeny(groupOpenid, needFlag)`，三层判定：群是否登记 → 总开关 → 分项开关（禁言/踢人）。
+- **② 群未登记时整条权限校验被跳过（高）**
+  - 旧写法 `if (gc != null && flag != true) return deny` —— `gc == null`（群不在后台登记）时条件为假，**直接放行**，等于任何陌生群都能用群管命令。
+  - 改为 **fail-closed**：群未登记一律返回「本群未在后台登记，群管功能默认关闭」。
+- **③ 中文连写命令必然失败（高）**
+  - 旧实现要求空格分隔，群内发「踢xxx」永远匹配不上。
+  - 现在 `matchBuiltin` 依次尝试：空格 → 中文冒号 → 英文冒号 → 直接跟在「踢/踢出」后；执行处再用 `split(Regex("[\\s@,，、]+"))` 剥离昵称干扰。
+- **④ 卡片模式永远改不了（中）**
+  - `/api/qq/groups/update` 忽略 `cardMode`、`/api/qq/groups` 白名单漏该字段、前端也不传 → 全链路断开。
+  - 三处全部补齐，群配置弹窗新增「💬 回复模式」区块。
+- **⑤ 群管无独立日志（中）**
+  - 4 处群管日志 type 全写 `command`，线上无法区分是否真执行过（`qq_logs` 里零条记录也是这个原因）。
+  - 改为 `group_admin`，可直接 SQL 取证。
+
+### v1.318.10（线上 UI 审计修复）
+- **① 弹窗键盘避让失效**：尾部 `modal-box` 覆盖规则压掉了全局避让，已删；`.topbar/.content/.sidebar` 补 `env(safe-area-inset-top)`。
+- **② 首页轮询风暴**：2s 轮询各自发请求，单屏十余个请求/2s。抽出 `applyPoolStatus/drawLiveModel/drawChannelRuntime`，轮询与首屏各收敛为 1 次。
+- **③ 字号过小**：全局字号下限抬升，11px 仅保留给辅助信息（`.side-foot` / `.copy-tag` / `.cmdk-hint`）。
+- **④ 配色变量修正**：`--orange` 不存在 → 改 `--amber`；补 `.live-dot.pooled/.idle` 呼吸灯状态。
 ### v1.318.9（多 key 多线路真并发 + 选模型不再空白 + 对外 p1-模型名 + 通道/强制切换语义分离）
 - **① 「选了自定义名模型返回空白」真根因修复**
   - 线上取证：别名解析其实是**正常的**（日志 `model=deepseek-flash 首选=1`，custom_alias 十六进制与期望一致）。真因是 `P2`（綦桐合作商1rrx，**单 key 且未启用密钥池**）撞 `429 RateLimitExceeded.EndpointTPMExceeded` 后进入 180 秒模型冷却，而**显式选模型模式下候选只有 1 个**（严格单模，为的是不偷偷换模型）→ 直接落到「全部失败」→ 客户端看到空白。
