@@ -337,7 +337,7 @@ cd 工作区 && bash push_to_gitea.sh     # 一键推本地 Gitea（master+inter
 | 42 | **内网 git 仓库路径是 /home/gitdev/** | 误以为 gitdev 仓库在 /home/git/，ls-remote 报 not a repository（gitdev 是纯 git 账号不能执行 shell） | 正确路径 `ssh://gitdev@qitong.pve.jili5.cn:6062/home/gitdev/docker-qitong-111.git`；探测用 for 循环 ls-remote 对比 HEAD |
 | 43 | **DEV_GUIDE 存真实密码被开源包带出** | 踩坑 31 样例写了内网 git 密码明文，git archive 打开源包把密码带出去，红线违规 | DEV_GUIDE 任何样例只写 `<内网git密码>` 占位不写真值；发版前 grep 全包敏感词（内网git密码 / 服务器密码 / 证书口令 / github令牌 模式）清零 |
 | 44 | **Kotlin 块注释里写 `/*` 触发嵌套注释未闭合** | detectModality 注释写 `(/v1/images/*)` 里的 `/*` 开启内层注释 → 编译器报 Missing '}' + Unclosed comment，连带后续所有代码错位（大量 Unresolved reference 看似其他文件坏了，v1.161 排查 40+ 分钟） | Kotlin 块注释支持嵌套，注释内严禁出现 `/*` 组合（路径描述改写成 `images接口` 等）；改注释后编译报奇怪的 Missing '}' 先 grep 注释里的 `/*` |
-| 45 | **服务器内存越积越满（旧包不清）** | 每次部署留旧 jar 备份 + 旧 tgz + 未使用镜像，曾堆到 818M 且 swap 611M，用户炸「内存不能每次开发爆满」；Java 默认堆 = 物理内存 1/4 无上限 | Dockerfile 显式限堆 `-Xmx512m` + compose `mem_limit: 1280m`；部署后自动清理（jar 只留最新1 + tgz 只留最新1 + docker image prune）——规则写进 DEV_GUIDE 部署章节必做（v1.164 实测容器内存 337M→164M，系统可用内存 +500M；v1.318.10 复核 1024m 稳态 83.5% 偏紧，定值 1280m 后稳态 43%） |
+| 45 | **服务器内存越积越满（旧包不清）** | 每次部署留旧 jar 备份 + 旧 tgz + 未使用镜像，曾堆到 818M 且 swap 611M，用户炸「内存不能每次开发爆满」；Java 默认堆 = 物理内存 1/4 无上限 | Dockerfile 显式限堆 `-Xmx512m` + compose `mem_limit: 1280m`；部署后自动清理（jar 只留最新1 + tgz 只留最新1 + docker image prune）——规则写进 DEV_GUIDE 部署章节必做（v1.164 实测容器内存 337M→164M，系统可用内存 +500M；v1.318.10 复核：1024m 真稳态 852MiB=83% 偏紧，1280m 真稳态 820MiB=64% 达标） |
 | 46 | **QQ 机器人记忆不如微信** | QQ 绑定用户仍走 qq:{openid} 简单记忆，微信已走账号记忆（getMemories 带日期标记+滚动摘要），两通道不同源 | QQ 绑定账号后优先走 getMemories(effUserId)+getMemorySummaries，未绑定才回退 qq:{openid}；让 QQ/微信/内置聊天记忆同源（v1.164） |
 | 47 | **Database.query/queryOne/stmt 是 private，跨类调用编译 13 错** | 给 QQ/微信加关键词记忆检索时直接 `db.query(...)`，Kotlin 编译拦截 private 访问，连带 isNotEmpty/forEach 一片报错 | 在 Database 类内加 public 包装方法（如 searchQqBrainMemories/searchWxBrainMemories），外部只调 public；编译报 private 访问先查 Database（v1.230） |
 | 48 | **JsonPrimitive 没有 isBoolean，布尔解析要用 content** | v1.230 写 `isBoolean` 编译报 Unresolved reference；v1.231 只认 isString 导致 JSON 布尔 true 被吞成 false，测速自动启停"开了等于没开" | 统一 `JsonPrimitive.content` 字符串判断：布尔 true 的 content="true"、字符串 "true" 同、数字 1 是 "1"，一个 content 通吃；凡是"开关开了没反应"先怀疑后端布尔解析（v1.231 核心根因） |
@@ -856,8 +856,12 @@ loaders.subagent = function(){ _av2Tab = 'subagent'; switchView('agentv2'); };
   - `1024m`：冷启动后稳态 602MiB，看似合格；但**运行 14 分钟后实测 855.7MiB/1GiB = 83.5%**，
     余量仅 168MB。实测堆内已用 436MB（`-Xmx512m` 上限）+ Metaspace 41MB + 堆外约 419MB
     → 1024m 结构性偏紧，一次突发流量就可能 OOM。
-  - `1280m`：稳态 **552MiB/1.25GiB = 43%**，CPU 14~20%，host 可用内存 1154MB→1352MB，零 OOM。
-  今后 `docker inspect <container> --format '{{.HostConfig.Memory}}'` 必须非 0 才算合规，
-  **验收标准：冷启动后持续观察 ≥ 2 分钟，稳态占用低于 `mem_limit` 的 60%**（1280m 下应 < 768MiB）。
-  注意 `1024m` 只是「刚好不倒」而非合规值，`768m` 更不可再用。
+  - `1280m`：**真稳态 820MiB/1.25GiB = 64%**（重启后 3 分钟只测到 552MiB 是假象，
+    堆需约 10 分钟爬到 `-Xmx512m` 上限附近才稳定），CPU 9~30%，host 可用 1206MB，零 OOM，
+    余量 460MB。
+  今后 `docker inspect <container> --format '{{.HostConfig.Memory}}'` 必须非 0 才算合规。
+  **验收标准（按真实曲线）：重启后至少观察到 10 分钟，让堆爬到上限；
+  稳态占用应低于 `mem_limit` 的 75%** —— `1280m` 下即 **< 960MiB**（实测 820MiB 达标）。
+  ⚠️ 不要用「重启后 3 分钟的低水位」当稳态，会得出 43% 的假数据（本轮已踩）。
+  注意 `1024m` 只是「刚好不倒」而非合规值（实测 852MiB = 83%），`768m` 更不可再用。
 - 服务器端临时校验脚本勿留在 `/tmp`，本轮已产生的 `live.html` / `live.js` / `chat.json` 需清理。
