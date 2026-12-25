@@ -777,3 +777,66 @@ loaders.subagent = function(){ _av2Tab = 'subagent'; switchView('agentv2'); };
 
 `api()` 默认 `timeout:15000`。Agent 试跑（含 LLM 规划 + 工具调用 + 沙盒执行）正常就要 30~60 秒，用默认值必然被 AbortController 中断并显示「网络错误」，看起来像功能坏了。
 调用必须显式传：`api(url, {method:'POST', body:..., timeout:180000})`。
+
+---
+
+## 20. v1.318.10 变更记录（2026-12-25）：线上 UI 审计修复 —— 弹窗键盘避让失效 / 首页轮询风暴 / 字号过小
+
+### 20.1 审计方式（本轮如何定位「听说还有 UI 问题」）
+用户只说「听说 UI 有问题」，未给具体页面。按以下顺序自主取证，**不凭猜测改 CSS**：
+
+1. `curl` 线上完整 HTML（约 62 万字节），抽出唯一 `<script>` 块单独 `node --check`，确认无语法错。
+2. 本地起独立实例（`WEB_PORT=18091 GATEWAY_PORT=18891 DATA_DIR=/tmp/t2/data`）注入 admin 账号，
+   逐页 `switchView()` 遍历 34 个 view，全部 `active` 正常、`window.__errs` 恒空 → 证明不是白屏/崩溃。
+3. 因此转向 **CSS 层叠审计 + 轮询密度实测**：逐条检查同特异性下「后写的规则是否会推翻前面的功能规则」，
+   以及首页同时挂了几条 `setInterval`、每条打哪个接口。
+
+### 20.2 真缺陷 1（功能级）：`.modal-box{max-height:88dvh}` 把键盘避让规则整个覆盖
+- 现象：手机软键盘弹出时，弹窗里的输入框/保存按钮仍被键盘挡住。
+- 根因：`v1.313.7` 在 `@media (max-width:640px)` 内写了
+  `.modal-box{max-height:min(92dvh, var(--vvh, 92dvh))}`（JS 把 `visualViewport.height` 写进 `--vvh`），
+  但在**同一文件的媒体查询之后**又补了一条 `.modal-box{max-height:88dvh}` 兜底。
+  两者特异性相同（单类），后者在源码更靠后 → 直接把 `--vvh` 逻辑覆盖成死代码。
+- 修复：删除尾部那条兜底规则。88vh/88dvh 兜底在 `.modal-box` 基础声明里本来就有，不需要重复。
+- **教训（新增铁律）**：写 CSS 兜底时，只要兜底规则在媒体查询之后、且选择器特异性不高于功能规则，
+  就会静默废掉功能规则。兜底一律并入基础声明，或写在媒体查询内且置于功能规则之前。
+
+### 20.3 真缺陷 2（性能级）：首页 3 条轮询循环打同一个接口
+- 现象：首页卡顿、池灯位闪动。
+- 根因：`AdminJs1.kt` 里 2 秒轮询同时调用
+  `renderPoolLightsFromServer()` / `renderLiveModel()` / `renderChannelRuntime()`，
+  三者各自 `api('/api/gateway/forced-pool/status')` → **每 2 秒并发 3 次相同请求**；
+  叠加首屏初始化处同样重复调用 2 次。
+- 修复（数据单源 + 纯渲染分离）：
+  - 新增 `applyPoolStatus(d)`：唯一消费一次响应，内部依次驱动 `drawLiveModel(d)` / `drawChannelRuntime(d)`。
+  - `drawLiveModel(d)` / `drawChannelRuntime(d)`：**纯渲染，不再发请求**。
+  - `renderLiveModel()` / `renderChannelRuntime()`：保留为「取数 + 转交 draw」的兼容入口。
+  - 2 秒轮询体与首屏初始化统一只调 `renderPoolLightsFromServer()` 一次。
+- 效果：首页 `forced-pool/status` 请求量 **从每 2 秒 3 次降到 1 次**，首屏 3 次 → 1 次。
+- **教训**：多个渲染函数各自 `api()` 是轮询风暴的常见来源。约定：**同一份数据只许一个函数持有取数职责，
+  其余函数只接数据渲染**（`drawXxx(d)` 命名），轮询体只调用一个入口。
+
+### 20.4 真缺陷 3（视觉级）：字号小于产品红线
+- 用户明确红线：侧边栏与整体字号不得过小。
+- 实测最小 9px（`.pool-move` 上下移按钮）、10px（`.side-brand-sub`、`.sort-ind`、`.chat-conv-ops .btn-ghost`、`.sg-caret`、`.msg-time`）。
+- 修复：全部抬到 **≥11.5px**；关键可读项（`th` 表头、`.badge` 徽章、移动端模型选择器）抬到 **12px**。
+  辅助信息（`.side-foot` 版本号、`.copy-tag`、`.cmdk-hint` 等）保持 11px 作为下限，不再往下压。
+
+### 20.5 本轮改动文件
+| 文件 | 改动 |
+|---|---|
+| `src/main/kotlin/com/qitong/gateway/WebUi.kt` | 删尾部 `modal-box` 覆盖规则；`--orange` → `--amber`；补 `.live-dot.pooled/.idle`；`.topbar/.content/.sidebar` 加 `env(safe-area-inset-top)` 避让；9 处字号抬升 |
+| `src/main/kotlin/com/qitong/gateway/AdminJs1.kt` | 抽 `applyPoolStatus/drawLiveModel/drawChannelRuntime`；2s 轮询与首屏初始化各收敛为 1 次请求 |
+| `src/main/kotlin/com/qitong/gateway/model/Models.kt` | 版本号 → `1.318.10` |
+| `build.gradle.kts` | `version` → `1.318.10` |
+
+### 20.6 环境变更提醒（本轮踩到，后续必看）
+- **工作区路径已迁移**：现为
+  `/storage/emulated/0/Operit2工作区/identities/identity-1797355260342-1606b276/docker-qitong-111`
+  （旧 `/data/user/0/com.ai.assistance.operit/files/workspace/docker-qitong-111` 已不存在）。
+- **Gradle 路径已变更**：现为 `/root/gradle-9.1.0/bin/gradle`（旧的 `/root/gradle/gradle-9.1.0/bin/gradle` 不存在）。JDK 21.0.13。
+- **`--offline` 会失败**：迁移后 Gradle 缓存丢失，`org.jetbrains.kotlin.jvm:2.3.10` 的 plugin marker 只有 2.2.20。
+  编译**不要带 `--offline`**，走阿里云/华为镜像（实测 marker 200 可下载）。首次联网编译约 7 分钟。
+- **编译必须分离执行**：`setsid nohup ... > /tmp/gbN.log 2>&1 &`，再轮询 `grep EXIT= /tmp/gbN.log`，不要前台等。
+- **文件工具路径**：`write_file/edit_file` 用**相对路径**（如 `src/...`）会落到真实工作区；
+  传 `/storage/emulated/0/...` 绝对路径会被映射到插件数据隔离目录，改动不会进入真实工程。

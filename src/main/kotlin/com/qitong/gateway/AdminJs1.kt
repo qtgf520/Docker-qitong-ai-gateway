@@ -597,10 +597,10 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
     if(st.isAdmin && typeof renderSteward === 'function') renderSteward();
 // ★ v1.315.0 正在调用卡片（1s 轮询，有在途即显示）
      startInflight();
-     // ★ v1.318.8 首页「正在使用模型」实时块（2s 轮询，对齐 APP 版 active_model）
-     if(typeof renderLiveModel === 'function') renderLiveModel();
-     // ★ v1.318.9 通道动态（只读）
-     if(typeof renderChannelRuntime === 'function') renderChannelRuntime();
+     // ★ v1.318.10 首屏三块（homePoolLights / liveModelBox / channelRuntimeBox）合并为一次请求：
+     //   renderPoolLightsFromServer → applyPoolStatus 内部会同时喂 drawLiveModel 与 drawChannelRuntime。
+     //   旧写法这里连调 2 个函数各发一次 + poolLights 再发一次 = 首屏 3 次重复 /api/gateway/forced-pool/status。
+     if(typeof renderPoolLightsFromServer === 'function') renderPoolLightsFromServer();
      // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）
      startSysFeed();
   // 加载公告填充公告卡片
@@ -977,41 +977,51 @@ window.forceSwitchModel = function(key){
 window.renderPoolLightsFromServer = function(){
  api('/api/gateway/forced-pool/status').then(function(r){
   if(r.code !== 0 || !r.data) return;
-  var eff = r.data.effectiveActive || '';
-  var served = r.data.runtimeServedKey || '';
-  var inflightKeys = r.data.inflightKeys || [];
-  var servedActive = !!r.data.runtimeServedActive;
-  var pool = r.data.pool || [];
+  applyPoolStatus(r.data);
+ }).catch(function(){});
+};
+// ★ v1.318.10 抽离纯渲染逻辑：轮询只发一次请求，三个消费者共用同一份响应，
+//   修掉「每 2 秒并发 3 次 /api/gateway/forced-pool/status」造成的卡顿与灯位闪动。
+function applyPoolStatus(d){
+  if(!d) return;
+  var eff = d.effectiveActive || '';
+  var served = d.runtimeServedKey || '';
+  var inflightKeys = d.inflightKeys || [];
+  var servedActive = !!d.runtimeServedActive;
+  var pool = d.pool || [];
   var poolHead = pool.length ? pool[0] : '';
   function inflightOf(k){ return inflightKeys.indexOf(k) >= 0; }
-  document.querySelectorAll('.pool-dot').forEach(function(d){
-   d.classList.remove('pending');
-   var k = d.getAttribute('data-key') || '';
+  document.querySelectorAll('.pool-dot').forEach(function(el){
+   el.classList.remove('pending');
+   var k = el.getAttribute('data-key') || '';
    if(!k) return;
    // 三态判定（与 renderPool 里完全一致，避免两处算出不同结果）
    var isCalling = inflightOf(k);
    var isLive = servedActive && served && served === k;
    var isLit = (k === eff) || (k === poolHead);
    var inPool = pool.indexOf(k) >= 0;
-   d.classList.toggle('calling', isCalling);
-   d.classList.toggle('on', isLive && !isCalling);
-   d.classList.toggle('lit', isLit && !isCalling && !isLive);
-   d.classList.toggle('pooled', inPool && !isLit && !isLive && !isCalling);
+   el.classList.toggle('calling', isCalling);
+   el.classList.toggle('on', isLive && !isCalling);
+   el.classList.toggle('lit', isLit && !isCalling && !isLive);
+   el.classList.toggle('pooled', inPool && !isLit && !isLive && !isCalling);
   });
- }).catch(function(){});
-};
+  drawLiveModel(d);
+  drawChannelRuntime(d);
+}
 // 每 2 秒轮询校正一次（对齐 APP 版 MainScreen 的 2 秒 activeModel 轮询），页面切回前台也拉一次
 // ★ v1.318.8 同时刷新首页「正在使用模型」实时动态块（liveModelBox）
 (function(){
  var t = setInterval(function(){
   var box = document.getElementById('view-dashboard');
   if(!box || !box.classList.contains('active')) return;
-  if(document.getElementById('stewardCard') || document.querySelector('.pool-dot')) renderPoolLightsFromServer();
-  renderLiveModel();
-  renderChannelRuntime();
+  // ★ v1.318.10 一次请求喂三个块（灯 / 实时模型 / 通道动态），不再各发一次
+  if(document.getElementById('stewardCard') || document.querySelector('.pool-dot')
+     || document.getElementById('liveModelBox') || document.getElementById('channelRuntimeBox')){
+    renderPoolLightsFromServer();
+  }
  }, 2000);
  document.addEventListener('visibilitychange', function(){
-  if(!document.hidden){ renderPoolLightsFromServer(); renderLiveModel(); renderChannelRuntime(); }
+  if(!document.hidden){ renderPoolLightsFromServer(); }
  });
 })();
 
@@ -1023,10 +1033,13 @@ window.renderPoolLightsFromServer = function(){
 //     ④ 无流量 → 灰点 + 「强制模型：xxx」（回落到旧显示，保持信息不丢）
 window.renderLiveModel = function(){
  api('/api/gateway/forced-pool/status').then(function(r){
+  if(r.code !== 0 || !r.data) return;
+  drawLiveModel(r.data);
+ }).catch(function(){});
+};
+function drawLiveModel(d){
   var box = document.getElementById('liveModelBox');
-  if(!box) return;
-  if(r.code !== 0 || !r.data){ box.innerHTML = ''; return; }
-  var d = r.data;
+  if(!box || !d) return;
   var eff = d.effectiveActive || '';
   var effMid = String(eff).split('::').pop() || '';
   var served = d.runtimeServedKey || '';
@@ -1076,8 +1089,7 @@ window.renderLiveModel = function(){
   }
   // 完全没有点灯/没有流量：显示强制模型兜底（信息不丢）
   box.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:6px 0">强制模型：' + esc(effectived) + '</div>';
- }).catch(function(){});
-};
+}
 
 // ★ v1.318.9 首页「通道动态」区（多用户多 key 实时观测，只读，绝不切换主用模型）
 //   綦桐明确：「通道是通道，强制切换是强制切换」——
@@ -1087,7 +1099,13 @@ window.renderChannelRuntime = function(){
  if(!box) return;
  api('/api/gateway/forced-pool/status').then(function(r){
   if(r.code !== 0 || !r.data){ box.innerHTML = ''; return; }
-  var chs = r.data.channels || [];
+  drawChannelRuntime(r.data);
+ }).catch(function(){});
+};
+function drawChannelRuntime(d){
+  var box = document.getElementById('channelRuntimeBox');
+  if(!box || !d) return;
+  var chs = d.channels || [];
   // 只展示「有动静」或有 key 池的通道，避免几十个服务商刷屏
   var shown = chs.filter(function(c){
    return (c.inflightCount||0) > 0 || c.keyPoolEnabled || (c.keyPoolCooling||0) > 0;
@@ -1101,7 +1119,8 @@ window.renderChannelRuntime = function(){
    var poolTxt = c.keyPoolEnabled
      ? ('密钥池 ' + avail + '/' + total + (cool ? ('（' + cool + ' 把冷却）') : ''))
      : '单 key';
-   var poolColor = (cool > 0) ? 'var(--orange,#e8a33d)' : ((c.keyPoolEnabled) ? 'var(--green)' : 'var(--muted)');
+   // ★ v1.318.10 --orange 从未定义（CSS 里没有这个变量），改用已有的 --amber
+   var poolColor = (cool > 0) ? 'var(--amber)' : ((c.keyPoolEnabled) ? 'var(--green)' : 'var(--muted)');
    var label = (c.providerLabel || ('P' + c.providerId));
    return '<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px solid var(--border)">' +
      '<span class="live-dot ' + dotCls + '"></span>' +
@@ -1117,8 +1136,7 @@ window.renderChannelRuntime = function(){
       '<div style="font-size:11.5px;color:var(--muted);margin-bottom:2px">🔀 通道动态（只观测，不改主用模型）</div>' +
       rows +
     '</div>';
- }).catch(function(){});
-};
+}
 // ★ v1.166 调整强制池顺序（序号=切换优先）：up=上移提高优先 / down=下移降低优先
 window.movePoolItem = function(key, dir, ev){
  if(ev){ ev.stopPropagation(); ev.preventDefault(); }

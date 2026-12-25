@@ -462,7 +462,7 @@ html{-webkit-text-size-adjust:100%!important;-moz-text-size-adjust:100%!importan
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);overflow-x:hidden;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%!important;text-size-adjust:100%!important}
 #app{min-height:100vh;display:flex;flex-direction:column}
 /* ===== 顶栏 ===== */
-.topbar{position:fixed;top:10px;left:16px;right:16px;height:52px;background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.18),0 1px 3px rgba(0,0,0,.12);display:flex;align-items:center;padding:0 14px;z-index:1000;max-width:calc(100vw - 32px);overflow:hidden;transition:box-shadow .2s ease}
+.topbar{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);left:16px;right:16px;height:52px;background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.18),0 1px 3px rgba(0,0,0,.12);display:flex;align-items:center;padding:0 14px;z-index:1000;max-width:calc(100vw - 32px);overflow:hidden;transition:box-shadow .2s ease}
 .burger{background:none;border:0;color:var(--muted);cursor:pointer;padding:6px 8px;margin-right:4px}
 .burger svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
 .topbar-title{font-size:14px;font-weight:600;color:var(--text)}
@@ -482,11 +482,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:950}
 .mask.show{display:block}
 /* ===== 侧边栏（默认收起，三道杠展开悬浮最前） ★ v1.313.6 z-index 951→1080：必须高于 topbar/bottom-nav(1000)，低于 modal(1200) ===== */
-.sidebar{position:fixed;top:72px;left:0;bottom:0;width:238px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;z-index:1080;transform:translateX(-100%);transition:transform .24s ease;box-shadow:6px 0 28px rgba(0,0,0,.22);display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
+.sidebar{position:fixed;top:calc(env(safe-area-inset-top,0px) + 62px);left:0;bottom:0;width:238px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;z-index:1080;transform:translateX(-100%);transition:transform .24s ease;box-shadow:6px 0 28px rgba(0,0,0,.22);display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
 .sidebar nav{flex:1;overflow-y:auto;padding-bottom:24px;-webkit-overflow-scrolling:touch}
 .sidebar.open{transform:translateX(0)}
 .side-brand{padding:14px 18px 12px;font-size:14px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border);flex-shrink:0}
-.side-brand-sub{font-size:10px;color:var(--muted);font-weight:400;margin-top:2px;letter-spacing:.3px}
+.side-brand-sub{font-size:11.5px;color:var(--muted);font-weight:400;margin-top:2px;letter-spacing:.3px}
 /* ★ v1.313.7 分组标题升为一级层：14px / 600 / 正文色，带线性图标建立左对齐轴 */
 .nav-group{padding:14px 18px 6px;font-size:14px;color:var(--text);letter-spacing:0;font-weight:600;display:flex;align-items:center;gap:11px;-webkit-text-size-adjust:none;text-size-adjust:none}
 .nav-group svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
@@ -509,7 +509,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .side-foot a{color:var(--muted);text-decoration:none;font-size:11px}
 .side-foot a:hover{color:var(--primary)}
 /* ===== 内容区（全宽，侧边栏悬浮） ===== */
-.content{margin-left:0;padding:78px 24px 24px;flex:1;min-height:100vh;max-width:100vw;transition:padding .22s ease}
+.content{margin-left:0;padding:calc(env(safe-area-inset-top,0px) + 78px) 24px 24px;flex:1;min-height:100vh;max-width:100vw;transition:padding .22s ease}
 .view{display:none}
 .view.active{display:block}
 /* ★ v1.120b DeepSeek式聊天：顶部留出 topbar(62px 含悬浮边距) 不被遮挡，聊天占满下方可视区 */
@@ -533,14 +533,14 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:6px;max-width:100%;width:100%}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--border);white-space:nowrap}
-th{color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.05em;user-select:none}
+th{color:var(--muted);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.05em;user-select:none}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover td{background:var(--surface2)}
-th .sort-ind{color:var(--primary);font-size:10px;margin-left:3px}
+th .sort-ind{color:var(--primary);font-size:11.5px;margin-left:3px}
 .tbl-tools{margin:8px 0;display:flex;gap:8px;align-items:center}
 .tbl-filter{max-width:240px!important;padding:6px 10px!important;font-size:12px!important}
 /* ===== 徽章 ===== */
-.badge{padding:2px 8px;border-radius:4px;font-size:11px;font-weight:500;display:inline-block;background:var(--surface2);color:var(--muted)}
+.badge{padding:2px 8px;border-radius:4px;font-size:12px;font-weight:500;display:inline-block;background:var(--surface2);color:var(--muted)}
 .badge.green{background:rgba(63,178,127,.14);color:var(--green)}
 .badge.red{background:rgba(229,99,106,.14);color:var(--red)}
 .badge.blue{background:rgba(var(--primary-rgb),.14);color:var(--cyan)}
@@ -565,7 +565,11 @@ th .sort-ind{color:var(--primary);font-size:10px;margin-left:3px}
 .live-dot.lit{background:transparent;border-color:var(--green);box-shadow:0 0 0 2px rgba(63,178,127,.18) inset}
 .live-dot.calling{background:var(--cyan);border-color:var(--cyan);animation:liveDotCalling 1.2s ease-in-out infinite}
 @keyframes liveDotCalling{0%,100%{box-shadow:0 0 0 0 rgba(6,182,212,.6);transform:scale(1)}50%{box-shadow:0 0 0 6px rgba(6,182,212,0);transform:scale(1.18)}}
-.pool-move{display:inline-block;font-size:9px;margin:0 2px;color:var(--primary);cursor:pointer;user-select:none;vertical-align:middle;line-height:1}
+/* ★ v1.318.10 补 .live-dot.pooled：通道动态区空闲通道用它（琥珀空心），此前 CSS 缺失导致该类名无任何样式，
+   圆点退化成默认灰底，和「调用中/命中/待命」三态的视觉语言断裂。 */
+.live-dot.pooled{background:transparent;border-color:var(--amber);box-shadow:none}
+.live-dot.idle{background:transparent;border-color:var(--border)}
+.pool-move{display:inline-block;font-size:11.5px;margin:0 3px;padding:0 2px;color:var(--primary);cursor:pointer;user-select:none;vertical-align:middle;line-height:1}
 .pool-move:hover{color:var(--cyan)}
 .pool-move.dim{color:var(--muted);opacity:.4;cursor:default}
 .btn-ghost.danger{color:var(--red)!important;border-color:rgba(229,99,106,.4)!important}
@@ -653,7 +657,7 @@ background:transparent;padding:14px 0 8px;border-top:1px solid var(--border)}
 .chat-conv-title{font-size:13.5px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:18px}
 .chat-conv-time{font-size:11px;color:var(--muted);margin-top:3px}
 .chat-conv-ops{display:none;position:absolute;top:6px;right:6px;gap:2px;background:var(--surface);border-radius:8px;padding:2px}
-.chat-conv-ops .btn-ghost{padding:1px 5px;font-size:10px}
+.chat-conv-ops .btn-ghost{padding:1px 5px;font-size:11px}
 .chat-main{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--surface)}
 .chat-toolbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border);flex-shrink:0;background:var(--surface)}
 .chat-burger{width:38px;height:38px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--text);display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;font-size:18px}
@@ -667,7 +671,7 @@ background:transparent;padding:14px 0 8px;border-top:1px solid var(--border)}
 .msg-row.assistant .bubble{background:var(--surface);border:1px solid var(--border);border-bottom-left-radius:6px;max-width:78%}
 .msg-row.system .bubble{background:transparent;color:var(--muted);text-align:center;max-width:100%;font-size:12px}
 .bubble{padding:10px 14px;border-radius:12px;line-height:1.6;font-size:13.5px;word-break:break-word}
-.msg-time{font-size:10px;opacity:.6;margin-top:5px;text-align:right}
+.msg-time{font-size:11px;opacity:.72;margin-top:5px;text-align:right}
 .chat-input{display:flex;gap:10px;padding:14px 16px;border-top:1px solid var(--border);flex-shrink:0;background:var(--surface)}
 .chat-input .input{flex:1;min-width:0;border-radius:22px;padding:11px 16px;border-color:var(--border)}
 .chat-input .input:focus{border-color:var(--primary)}
@@ -680,7 +684,7 @@ background:transparent;padding:14px 0 8px;border-top:1px solid var(--border)}
 .structured-group{border:1px solid var(--border);background:var(--surface2);font-size:12.5px}
 .sg-row{display:flex;align-items:center;gap:6px;padding:7px 10px;cursor:pointer;user-select:none;transition:.12s}
 .sg-row:hover{background:rgba(var(--primary-rgb),.08)}
-.sg-caret{display:inline-block;transition:transform .18s;color:var(--muted);font-size:10px}
+.sg-caret{display:inline-block;transition:transform .18s;color:var(--muted);font-size:12px}
 .structured-group.open .sg-caret{transform:rotate(90deg)}
 .sg-title{flex:1;font-weight:600;color:var(--text);font-size:12.5px}
 .sg-caret2{font-size:11px;color:var(--muted);opacity:.85}
@@ -773,12 +777,12 @@ h1.md-h{font-size:17px}h2.md-h{font-size:16px}h3.md-h{font-size:15px}h4.md-h,h5.
 @media(max-width:1200px){.grid-3{grid-template-columns:repeat(2,1fr)}.grid-4{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:768px){
   .burger{display:block}
-  .sidebar{transform:translateX(-100%);top:72px}
+  .sidebar{transform:translateX(-100%);top:calc(env(safe-area-inset-top,0px) + 62px)}
   .sidebar.open{transform:translateX(0)}
   /* ★ v1.104 修复：底部导航(约52px)遮挡侧边栏最后一项「关于我们」——底部留出空间 */
   .sidebar{padding-bottom:58px}
   .sidebar nav{padding-bottom:80px}
-  .content{margin-left:0;padding:74px 14px 76px;max-width:100%}
+  .content{margin-left:0;padding:calc(env(safe-area-inset-top,0px) + 74px) 14px 76px;max-width:100%}
   .grid-3,.grid-2,.grid-4{grid-template-columns:1fr}
   .bottom-nav{display:flex;position:fixed;bottom:0;left:0;right:0;background:var(--surface);border-top:1px solid var(--border);z-index:1000;padding-bottom:env(safe-area-inset-bottom,0)}
   .bottom-nav a{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:9px 2px 7px;color:var(--muted);text-decoration:none;font-size:12px;gap:3px;line-height:1.2}
@@ -795,7 +799,7 @@ h1.md-h{font-size:17px}h2.md-h{font-size:16px}h3.md-h{font-size:15px}h4.md-h,h5.
   #view-chat .chat-layout{height:calc(100dvh - 114px);min-height:0;border-radius:0}
   .chat-layout{height:100%;min-height:0}
   .chat-side{width:84vw;max-width:300px}
-  .chat-main .chat-toolbar select{width:130px!important;font-size:11px!important}
+  .chat-main .chat-toolbar select{width:130px!important;font-size:12px!important}
   .chat-toolbar-title{font-size:12px!important}
   .chat-msgs{padding:14px 12px}
   .msg-row .bubble{max-width:82%;font-size:13px}
@@ -874,8 +878,9 @@ background:var(--surface);-webkit-backdrop-filter:none;backdrop-filter:none;box-
 }
 /* 长行不撑宽（自适应最常见的单一原因） */
 pre,.log-line,.code-block{max-width:100%;overflow-x:auto}
-/* 弹窗不顶出手机屏幕（★v1.313.7 改为只做兜底，不再用 85vh 覆盖上面 640px 断点的 dvh 规则） */
-.modal-box{max-height:88dvh}
+/* ★ v1.318.10 删除此处 .modal-box{max-height:88dvh}：它位于 640px 媒体查询之后、特异性相同，
+   会把上面「键盘弹出用 --vvh 压高度」的 min(92dvh,var(--vvh,92dvh)) 规则整个覆盖掉，
+   导致手机软键盘弹出时输入框被键盘挡住。88vh/88dvh 兜底已在上方 .modal-box 基础声明中。
 """.trimIndent()
 
     fun adminJs(): String = "var APP_VER = '" + VER + "';\n" + AdminJs1.js() + AdminJs2.js() + AdminJs3.js() + AdminJs4.js() + AdminJs5.js() + AdminJs6.js() + AdminJs7.js() + AdminJs10.js()
