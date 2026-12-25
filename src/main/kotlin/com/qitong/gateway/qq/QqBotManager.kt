@@ -990,9 +990,8 @@ object QqBotManager {
                 }
                 "mute_on" -> {
                     if (groupOpenid.isBlank()) return
-                    // ★ 群管权限开关：本群禁止全员禁言则拒绝
-                    val gc = db.getQqGroupConfig(groupOpenid)
-                    if (gc != null && (gc["adminMute"] as? Boolean) != true) { send("⛔ 本群已关闭「全员禁言」权限"); return }
+                    // ★ v1.318.11 统一闸门（adminManage 总闸 + adminMute 分项，fail-closed）
+                    groupAdminDeny(groupOpenid, "adminMute")?.let { send(it); return }
                     // 需要管理级权限(3+)
                     val qqU = db.getQqUserByGroup(userOpenid, groupOpenid)
                     val perm = (qqU?.get("permLevel") as? Number)?.toInt() ?: 1
@@ -1000,27 +999,25 @@ object QqBotManager {
                     val at = api.getAccessToken(bot)
                     if (at.isNullOrBlank()) { send("禁言失败（获取凭证失败）"); return }
                     if (api.setGroupMute(bot, at, groupOpenid, true)) send("已开启全员禁言") else send("全员禁言失败（需机器人是群管理员）")
-                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "command", "全员禁言", System.currentTimeMillis() - t0)
+                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "group_admin", "全员禁言", System.currentTimeMillis() - t0)
                     return
                 }
                 "mute_off" -> {
                     if (groupOpenid.isBlank()) return
-                    val gc = db.getQqGroupConfig(groupOpenid)
-                    if (gc != null && (gc["adminMute"] as? Boolean) != true) { send("⛔ 本群已关闭「全员禁言」权限"); return }
+                    groupAdminDeny(groupOpenid, "adminMute")?.let { send(it); return }
                     val qqU = db.getQqUserByGroup(userOpenid, groupOpenid)
                     val perm = (qqU?.get("permLevel") as? Number)?.toInt() ?: 1
                     if (perm < 3) { send("⛔ 解除禁言需要管理级权限(3级)，您当前为 ${permLabel(perm)}"); return }
                     val at = api.getAccessToken(bot)
                     if (at.isNullOrBlank()) { send("解除失败（获取凭证失败）"); return }
                     if (api.setGroupMute(bot, at, groupOpenid, false)) send("已解除全员禁言") else send("解除失败")
-                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "command", "解除全员禁言", System.currentTimeMillis() - t0)
+                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "group_admin", "解除全员禁言", System.currentTimeMillis() - t0)
                     return
                 }
                 "members" -> {
                     // ★ 群成员列表（需管理级3+ + 群管权限 adminKick）
                     if (groupOpenid.isBlank()) return
-                    val gc = db.getQqGroupConfig(groupOpenid)
-                    if (gc != null && (gc["adminKick"] as? Boolean) != true) { send("⛔ 本群已关闭「群员管理」权限"); return }
+                    groupAdminDeny(groupOpenid, "adminKick")?.let { send(it); return }
                     val qqU = db.getQqUserByGroup(userOpenid, groupOpenid)
                     val perm = (qqU?.get("permLevel") as? Number)?.toInt() ?: 1
                     if (perm < 3) { send("⛔ 群成员管理需要管理级权限(3级)"); return }
@@ -1028,22 +1025,23 @@ object QqBotManager {
                     val members = api.getGroupMembers(bot, at, groupOpenid)
                     if (members.isEmpty()) send("📋 群成员列表（空或需机器人是群管理员）")
                     else send("📋 群成员 ${members.size} 人：\n" + members.take(50).joinToString("\n") { "· $it" })
-                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "command", "查群成员 ${members.size}人", System.currentTimeMillis() - t0)
+                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "group_admin", "查群成员 ${members.size}人", System.currentTimeMillis() - t0)
                     return
                 }
                 "kick" -> {
                     // ★ 踢出群成员（需管理级3+ + 群管权限 adminKick）
                     if (groupOpenid.isBlank()) return
-                    val gc = db.getQqGroupConfig(groupOpenid)
-                    if (gc != null && (gc["adminKick"] as? Boolean) != true) { send("⛔ 本群已关闭「群员管理」权限"); return }
+                    groupAdminDeny(groupOpenid, "adminKick")?.let { send(it); return }
                     val qqU = db.getQqUserByGroup(userOpenid, groupOpenid)
                     val perm = (qqU?.get("permLevel") as? Number)?.toInt() ?: 1
                     if (perm < 3) { send("⛔ 踢人需要管理级权限(3级)"); return }
                     val targetOpenid = builtin.second.trim()
-                    if (targetOpenid.isBlank()) { send("⚠️ 语法：踢 用户openid"); return }
+                    if (targetOpenid.isBlank()) { send("⚠️ 语法：踢 用户openid\n也可以：踢 @昵称 或 踢 用户openid"); return }
+                    // ★ v1.318.11 容错：用户可能带上 @昵称 或中文说明，只取第一个 openid 形态片段
+                    val cleaned = targetOpenid.split(Regex("[\\s@,，、]+")).firstOrNull { it.length >= 8 } ?: targetOpenid
                     val at = api.getAccessToken(bot) ?: run { send("获取凭证失败"); return }
-                    if (api.kickGroupMember(bot, at, groupOpenid, targetOpenid)) send("✅ 已踢出 $targetOpenid") else send("踢人失败（需机器人是群主/管理员）")
-                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "command", "踢出 $targetOpenid", System.currentTimeMillis() - t0)
+                    if (api.kickGroupMember(bot, at, groupOpenid, cleaned)) send("✅ 已踢出 $cleaned") else send("踢人失败（需机器人是群主/管理员）")
+                    db.addQqLog(bot.appid, groupOpenid, userOpenid, "group_admin", "踢出 $cleaned", System.currentTimeMillis() - t0)
                     return
                 }
                 "card_on" -> {
@@ -1712,7 +1710,19 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
             if (t.equals("全员禁言", true)) return "mute_on" to t
             if (t.equals("解除全员禁言", true) || t.equals("取消全员禁言", true)) return "mute_off" to t
             if (t.startsWith("群成员", true) || t.startsWith("成员列表", true)) return "members" to t
-            if (t.startsWith("踢", true) || t.startsWith("踢出", true)) return "kick" to t.substringAfter(" ").trim()
+            // ★ v1.318.11 踢人参数兼容中文连写：原来只按空格截取，用户发「踢123456@xxx」会得到空参数而永远失败。
+            // 依次尝试：空格 → 中文冒号/英文冒号 → 直接跟在「踢/踢出」后面
+            if (t.startsWith("踢出", true) || t.startsWith("踢", true)) {
+                val head = if (t.startsWith("踢出", true)) "踢出" else "踢"
+                val rest = t.removePrefix(head).trim()
+                val arg = rest
+                    .substringAfter(" ", rest)
+                    .substringAfter("：", rest)
+                    .substringAfter(":", rest)
+                    .trim()
+                    .ifBlank { rest }
+                return "kick" to arg
+            }
         }
         return null
     }
@@ -1753,6 +1763,30 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
         // 启用/禁用模型
         if (t.startsWith("启用模型", true) || t.startsWith("启用 ", true)) return "800003" to t.substringAfter(" ").trim()
         if (t.startsWith("禁用模型", true) || t.startsWith("禁用 ", true)) return "800004" to t.substringAfter(" ").trim()
+        return null
+    }
+
+    /**
+     * ★ v1.318.11 统一群管闸门（修复两个真缺陷）
+     *   1) 原来 adminManage（「允许管理操作」）只存不校验 → 开关形同虚设；
+     *   2) 原来是 `if (gc != null && flag != true)`，群未登记（gc==null）时整条校验被跳过 → 绕过群控。
+     *   现统一为：取不到配置按「关闭」处理（fail-closed）更安全；adminManage 为总闸，
+     *   关闭时直接拒绝一切群管动作。
+     * @return 被拒绝时返回提示语；允许时返回 null
+     */
+    private fun groupAdminDeny(groupOpenid: String, needFlag: String): String? {
+        val gc = db.getQqGroupConfig(groupOpenid) ?: return "⛔ 本群未在后台登记，群管功能默认关闭（请在后台→QQ机器人→群配置中启用）"
+        // 总闸：允许管理操作
+        if ((gc["adminManage"] as? Boolean) != true) return "⛔ 本群已关闭「允许管理操作」总开关"
+        // 分项闸
+        if ((gc[needFlag] as? Boolean) != true) {
+            val label = when (needFlag) {
+                "adminMute" -> "全员禁言"
+                "adminKick" -> "群员管理"
+                else -> "管理操作"
+            }
+            return "⛔ 本群已关闭「$label」权限"
+        }
         return null
     }
 

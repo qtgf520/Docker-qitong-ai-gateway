@@ -2306,7 +2306,9 @@ fun Application.moduleWeb(database: Database) {
             val adminManage = body["adminManage"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()
             val groupName = body["groupName"]?.jsonPrimitive?.content
             val groupPrompt = body["groupPrompt"]?.jsonPrimitive?.content
-            database.updateQqGroup(groupOpenid, aiEnabled, welcomeEnabled, greeting, adminMute, adminKick, adminManage, groupName, groupPrompt)
+            // ★ v1.318.11 补上 cardMode：原来 API 完全忽略该字段，后台存了也永远改不了卡片/文本模式
+            val cardMode = body["cardMode"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()
+            database.updateQqGroup(groupOpenid, aiEnabled, welcomeEnabled, greeting, adminMute, adminKick, adminManage, groupName, groupPrompt, cardMode)
             AdminApi.ok(call, null, "群配置已保存")
         }
         // 删除群配置（含该群下用户记录）
@@ -4446,6 +4448,8 @@ fun Application.moduleWeb(database: Database) {
                             put("adminMute", JsonPrimitive(g["adminMute"] as? Boolean ?: true))
                             put("adminKick", JsonPrimitive(g["adminKick"] as? Boolean ?: true))
                             put("adminManage", JsonPrimitive(g["adminManage"] as? Boolean ?: true))
+                            // ★ v1.318.11 补 cardMode：原来这里漏字段，前端 modal 初始化永远拿不到真实值
+                            put("cardMode", JsonPrimitive(g["cardMode"] as? Boolean ?: false))
                         }
                     }))
                     put("qqUsers", JsonArray(database.getQqUsers().map { u ->

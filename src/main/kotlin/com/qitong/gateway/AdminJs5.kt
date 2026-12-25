@@ -365,11 +365,13 @@ function qqGroupEdit(openid){
   '<hr style="border-color:var(--border);margin:10px 0"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">🛠 群管权限开关（机器人需为本群管理员才生效）</div>'+
   '<div class="form-row"><label><input type="checkbox" id="ggMute" '+(g.adminMute!==false?'checked':'')+'> 允许全员禁言/解除</label></div>'+
   '<div class="form-row"><label><input type="checkbox" id="ggKick" '+(g.adminKick!==false?'checked':'')+'> 允许群员管理</label></div>'+
-  '<div class="form-row"><label><input type="checkbox" id="ggManage" '+(g.adminManage!==false?'checked':'')+'> 允许管理操作</label></div>';
+  '<div class="form-row"><label><input type="checkbox" id="ggManage" '+(g.adminManage!==false?'checked':'')+'> 允许管理操作（总开关）</label></div>'+
+  '<hr style="border-color:var(--border);margin:10px 0"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">💬 回复模式</div>'+
+  '<div class="form-row"><label><input type="checkbox" id="ggCard" '+(g.cardMode?'checked':'')+'> 卡片模式（markdown 卡片，群内生效）</label></div>';
   openModal('群配置', html, function(){
    api('/api/qq/groups/update',{method:'POST',body:{groupOpenid:g.groupOpenid,
     aiEnabled:$('ggAi').checked, welcomeEnabled:$('ggWelcome').checked, greeting:$('ggGreeting').value,
-    groupName:$('ggName').value, adminMute:$('ggMute').checked, adminKick:$('ggKick').checked, adminManage:$('ggManage').checked, groupPrompt:$('ggPrompt').value}})
+    groupName:$('ggName').value, adminMute:$('ggMute').checked, adminKick:$('ggKick').checked, adminManage:$('ggManage').checked, groupPrompt:$('ggPrompt').value, cardMode:$('ggCard').checked}})
    .then(function(r){ if(r.code===0){toast('已保存',true);closeModal();qqLoadGroups();}else toast(r.msg,false); });
   });
  });
