@@ -285,3 +285,34 @@
 
 ## 下一步
 - push 已直连完成无需中转；后续新需求直接开发
+---
+
+## 🔧 v1.318.12（2026-12-27）单选模型失败重试无效 / 最终返回空白
+
+### 需求
+用户：单独选某模型时，模型不行 → 等待重试没效果 → 最终返回空白。要求对齐 Android APP（v3.18.51）的强制切换/单选/qtai-sj。
+
+### APP 侧对照取证（app621）
+- `KeyPoolManager.executeWithKeyRotation`：同 key 内层重试默认 2；`backoffMs = 600ms << (attempt-1)` 上限 4000；429 等 `min(backoff, 2500)`；401/403/402 立刻换 key。
+- `GatewayForegroundService`：`getSameModelRetry()`=2、`getRateLimitRetryDelayMs()`=2500、`getKeyRetryDelayMs()`=600、`getAutoFailover()`=false。
+- `OpenAiStreamCompat`：上游忽略 stream=true 回 JSON → `chatCompletionJsonToSse` 本地转 SSE（Docker 版此前完全没有）。
+
+### Docker 侧五处缺陷（已修）
+| # | 缺陷 | 修法 |
+|---|---|---|
+| A | 全部失败兜底 SSE 写裸 JSON（缺 `data: ` 前缀）→ 空白 | 改成 `data: <json>\n\n` |
+| B | `lastUpstreamCode` 类级 `@Volatile` 被并发请求污染 | 改 `AttemptOutcome` 按请求传递；类级字段删除；新增局部 `finalUpstreamCode` 供冷却分类 |
+| C | 严格单模无同名通道时无备选；默认值偏保守 | `same_model_retry` 1→2 (0..4)、`upstream_retry_delay_ms` 1500→600；兜底提示带真实状态码+原因 |
+| D | 上游回普通 JSON 给 SSE 客户端 → 空白 | 新增 `respondSse` + `chatCompletionJsonToSse`（含 tool_calls-only） |
+| E | 预读 `preBytes` 未计入 `downloadBytes` | `downloadBytes += preBytes.size`；JSON→SSE 分支补 traffic |
+
+### 版本
+- `build.gradle.kts` / `Models.kt`：1.318.11 → **1.318.12**
+
+### 备份
+- `/storage/emulated/0/Download/QiTongGateway-backup/备份_20261227_2300_v131811前_src_main_kotlin_com_qitong_gateway_http_GatewayProxy.kt.bak`
+- 同前缀 KeyPoolManager.kt / Models.kt / build.gradle.kts
+- 文档备份：`备份_<TS>_v131812前_{DEV_GUIDE.md,README.md,TASK_STATE.md}.bak`
+
+### 待办（收尾）
+编译 → 部署 → Git/tag/Release → 手机备份四件套 → 存档

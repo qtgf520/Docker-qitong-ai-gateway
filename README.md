@@ -224,6 +224,23 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.318.12（单选模型失败重试无效 / 最终返回空白 —— 五处缺陷修复）
+- **① 全部失败兜底流式响应空白（最高）**
+  - 兜底 SSE 分支直接写**裸 JSON**，缺 `data: ` 前缀，客户端一个帧都解析不到 → 显示空白。
+  - 已改为 `data: <json>\n\n` 标准 SSE 帧（与 v1.296b 同一类教训）。
+- **② 重试判定被并发请求污染（高）**
+  - `lastUpstreamCode` 是类级 `@Volatile` 字段，同一 Proxy 实例服务所有请求：请求 A 撞 429 写入，请求 B 读到 429 → 白等重试 + 误记冷却。
+  - 改为 `AttemptOutcome` 按请求传递，类级字段彻底删除。
+- **③ 严格单模无同名通道时没有任何备选（高）**
+  - 线上 `deepseek-flash` 仅 1 条启用通道，重试耗尽后直接落「全部失败」。
+  - `same_model_retry` 默认 `1 → 2`（coerce 0..4）、`upstream_retry_delay_ms` 默认 `1500 → 600`，与 Android APP 版一致。
+  - 兜底提示补真实失败原因与状态码（429 限流 / 402 余额不足 / 401 鉴权失败 / 404 模型不存在 / 504 超时 / 5xx 服务异常 + 上游错误摘要）。
+- **④ 上游忽略 stream=true 回普通 JSON → 空白（高）**
+  - 新增 `chatCompletionJsonToSse`（对齐 APP 版 `OpenAiStreamCompat`）：把 chat.completion JSON 本地转成完整 SSE 序列（content 帧 + finish 帧 + `[DONE]`），支持 `tool_calls`-only 合法形态。
+  - 转换失败（无 choices/无正文）按语义失败处理，换下一个模型，绝不把空内容当成功。
+- **⑤ 流式预读字节未计入流量统计（中）**
+  - 预读门控扣住的 `preBytes` 现在也累加进 `downloadBytes`，避免「只收到首块」的流被误判成「上游没给数据」。
+
 ### v1.318.11（群管功能五处缺陷修复）
 - **① 「允许管理操作」开关形同虚设（高）**
   - `adminManage` 字段一直存在数据库与后台弹窗里，但执行链路从不读取 —— 关掉开关照样能禁言、踢人。

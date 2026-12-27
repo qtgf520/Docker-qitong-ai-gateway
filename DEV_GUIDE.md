@@ -1012,3 +1012,92 @@ javap -p -cp qitong-gateway.jar com.qitong.gateway.qq.QqBotManager \
 - 旧备份目录 v1.314.0~v1.316.1 未清理
 - `.git.bak_20261207_131539_ff`（186M）未删
 - 线上 `deepseek-flash` 仅一个启用通道，持续 429 `resource pool tpm exhausted`
+
+---
+
+## 22. v1.318.12 变更记录（2026-12-27）：单选模型失败重试无效 / 最终返回空白
+
+### 22.1 需求背景
+用户反馈：**单独选某个模型时，该模型不行，等待重试没效果，最终返回空白数据**。
+要求对齐 Android APP 版（`app621`，v3.18.51）的「强制切换 / 单选 / qtai-sj」实现。
+
+APP 侧取证（已读完）：
+- `gateway/KeyPoolManager.kt`：同 key 内层重试 `maxSameKeyRetries` 默认 **2**，
+  `backoffMs(attempt) = 600ms << (attempt-1)`，上限 4000；429 时 `delay(min(backoff, rateLimitMaxWaitMs=2500))`；
+  401/403/402 立刻换 key；5xx 同 key 快速重试。
+- `service/GatewayForegroundService.kt`：`getSameModelRetry()` 默认 **2**（coerce 1..4）、
+  `getRateLimitRetryDelayMs()` 默认 **2500**、`getKeyRetryDelayMs()` 默认 600、`getAutoFailover()` 默认 false。
+- `gateway/OpenAiStreamCompat.kt`：`isEventStream / parseSseFrames / chatCompletionJsonToSse`
+  —— **上游忽略 stream=true 回普通 JSON 时，本地转 SSE 再发**（Docker 版此前完全没有）。
+- `gateway/GatewayService.kt` 的 `pipeNormalResponse`：`respBytes.isEmpty()` 直接抛异常触发故障转移；
+  `pipeStreamResponse` 用 `isJson` 判定后走转换。
+
+### 22.2 五处缺陷与根因（Docker 线上实测取证）
+
+| # | 缺陷 | 严重度 | 根因 |
+|---|---|---|---|
+| A | 全部失败兜底流式响应**空白** | 最高 | `GatewayProxy.kt` 兜底 SSE 分支直接 `writeFully(chunk)` 写**裸 JSON**，缺 `data: ` 前缀；客户端按 SSE 解析一个帧都拿不到，紧接着又写 `data: [DONE]` → 用户看到空白 |
+| B | 重试判定被**并发请求污染** | 高 | `lastUpstreamCode` 是 `GatewayProxy` 类级 `@Volatile` 字段，同一实例服务所有请求；请求 A 撞 429 写入后，请求 B 读到 429 → 白等重试 + 误记冷却 |
+| C | 严格单模 + 无同名通道时**没有任何备选** | 高 | 线上 `deepseek-flash` 只有 1 条启用通道（P2），`sameModelOtherChannels` 必为空 → `poolExtended == attemptModels`，重试耗尽后直接落「全部失败」 |
+| D | 上游回普通 JSON 给 SSE 客户端 → **空白** | 高 | Docker 版**不存在** `OpenAiStreamCompat` / `chatCompletionJsonToSse`（find/grep 均 0 命中），走 `respondJson` 把 JSON 原样发给 SSE 客户端 |
+| E | 流式预读字节未计入 `downloadBytes` | 中 | 预读门控 `preBytes` 用 `writeFully` 直接发，但没累加 → 「只收到首块」的流会走到 `downloadBytes == 0L` 分支被误判「上游没数据」 |
+
+线上日志佐证（重试**确有执行**，但重试耗尽仍空白）：
+```
+[Gateway] 上游限流 code=429 → 2::deepseek-flash 进入自动等待重试
+[Gateway] 等待 1500ms 后重试同一模型（第 1/2 次限流重试）
+[Gateway] 等待 3000ms 后重试同一模型（第 2/2 次限流重试）
+```
+
+### 22.3 修复方案
+
+**（1）缺陷 A —— 兜底 SSE 加 `data: ` 前缀**（`GatewayProxy.kt` 全部失败分支）
+```kotlin
+writeFully(("data: " + chunk + "\n\n").toByteArray(Charsets.UTF_8))
+```
+同文件 v1.296b 早有同类教训注释：「SSE 必须带 `data: ` 前缀，否则客户端解析不到内容（显示空白）」。
+
+**（2）缺陷 B —— 类级字段改按请求传递**
+- 新增 `private class AttemptOutcome { @Volatile var code: Int = 0 }`；
+- `forwardToUpstream(...)` 末位新增 `outcome: AttemptOutcome = AttemptOutcome()`，函数体内 4 处写入改为 `outcome.code = ...`；
+- 调用端 `while (!success)` 前建 `val outcome = AttemptOutcome()`，每轮置 0；成功分支用 `outcome.code`；
+- 循环外新增 `var finalUpstreamCode = 0`（每轮 `finalUpstreamCode = code`）供失败分类冷却读取；
+- **彻底删除**类级 `lastUpstreamCode` 字段与全部写入点。
+
+**（3）缺陷 C —— 默认值对齐 APP + 兜底提示可读**
+- `same_model_retry` 默认 `1 → 2`，coerce 范围 `0..3 → 0..4`（对齐 APP `getSameModelRetry()`）；
+- `upstream_retry_delay_ms` 默认 `1500 → 600`（对齐 APP `backoffMs` 基数 600ms）；
+- 严格单模且无同名备选时打显式日志，运维一眼可见；
+- 全部失败提示带真实失败原因：
+  `429 → 上游限流（429，配额/TPM 已用尽）`、`402`、`401/403`、`404`、`504`、`5xx` + `lastError` 前 120 字。
+
+**（4）缺陷 D —— 新增 `chatCompletionJsonToSse` + `respondSse`**
+- `respondSse(call, bytes, status = 200)`：`respondBytesWriter(ContentType.Text.EventStream)` 直接写字节；
+- `chatCompletionJsonToSse(body): ByteArray?`：解析 `choices[0].message`（content 支持字符串/多模态数组/top-level text），
+  支持 **tool_calls-only** 合法形态（content 空但带 `tool_calls` 时不判空），产出
+  content 帧 + finish 帧 + `data: [DONE]`；无 choices/无正文则返回 `null`；
+- 调用点：非流式分支前插入 `if (stream) { ... } else { respondJson(...) }`；
+  转换失败按语义失败处理（`markModelFailed` + `recordModelResult(false)` + `outcome.code = 0` + `return false`）→ 换下一个模型。
+
+**（5）缺陷 E —— 预读字节计入 `downloadBytes`**
+```kotlin
+if (preBytes.isNotEmpty()) {
+    writeFully(preBytes); flush()
+    InFlightTracker.markStreaming(inflightReqId)
+    downloadBytes += preBytes.size.toLong()   // ★ v1.318.12
+}
+```
+另：JSON→SSE 分支补 `downloadBytes = sse.size.toLong(); recordTraffic(download = downloadBytes)`，与 else 分支对齐。
+
+### 22.4 改动文件清单
+- `src/main/kotlin/com/qitong/gateway/http/GatewayProxy.kt`（唯一代码改动文件）
+- `src/main/kotlin/com/qitong/gateway/model/Models.kt`（版本号 1.318.11 → 1.318.12）
+- `build.gradle.kts`（版本号同步）
+- 备份：`/storage/emulated/0/Download/QiTongGateway-backup/备份_20261227_2300_v131811前_*.bak`
+
+### 22.5 经验沉淀（防同类复现）
+1. **SSE 出口必须带 `data: ` 前缀** —— 裸 JSON 一律视为缺陷（v1.296b 与 v1.318.12 两次踩）。
+2. **任何 `@Volatile` 类级字段在单例 Proxy 里都是并发污染源** —— 涉及「本次请求」的状态一律用局部对象按请求传递。
+3. **「上游回 JSON 给 SSE 客户端」必须本地转 SSE** —— 对齐 APP `OpenAiStreamCompat` 语义。
+4. **兜底提示要带真实状态码与原因**，否则用户只能看到「不可用」，无法判断是配额打光还是网络不通。
+5. **严格单模遇 429 时，同名其他通道是本模型唯一救命稻草**（模型名不变、点灯语义不变，只是换条线路）。

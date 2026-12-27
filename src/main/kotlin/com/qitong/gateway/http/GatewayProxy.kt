@@ -32,7 +32,13 @@ class GatewayProxy(private val database: Database) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val DEFAULT_CT = "application/json".toMediaType()
     // ★ v1.265 最近一次上游尝试的真实 HTTP 状态码（forwardToUpstream 写、故障转移读，用于失败分类冷却）
-    @Volatile private var lastUpstreamCode: Int = 0
+    // ★ v1.318.12 【单选返回空白 · 缺陷B】这也是并发污染源：它是类级 @Volatile 字段，
+    //   同一个 GatewayProxy 实例服务所有请求 —— 请求 A 撞 429 写进字段，请求 B（别的模型）
+    //   在重试判定时读到 429，误以为自己也被限流 → 白等 1.5s+3s 重试 + 计一次错误冷却。
+    //   现在改为「按请求传递」：每次尝试建一个 AttemptOutcome，全程只读写自己的那份。
+    private class AttemptOutcome {
+        @Volatile var code: Int = 0
+    }
 
     // ★ v92 响应缓存（非流式 chat 精确缓存：同 model + 同 messages 短时间命中直接返回；受 gateway_config.response_cache 开关控制）
     private fun cacheEnabled(): Boolean = database.getConfig("response_cache", "true").toBoolean()
@@ -1020,6 +1026,11 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         } else emptyList()
         if (sameModelOtherChannels.isNotEmpty()) {
             println("[Gateway] 同名模型其他通道备选 ${sameModelOtherChannels.size} 个：${sameModelOtherChannels.joinToString("、") { "${it.providerId}::${it.modelId}" }}")
+        } else if (strictSingleModel || litSingle) {
+            // ★ v1.318.12 【缺陷C】把「严格单模 + 没有任何同名通道备选」这种线上真实场景显式记日志，
+            //   便于运维一眼看出：本次请求只有 1 个候选，重试耗尽后会直接给兜底提示（不再是空白）。
+            val head = attemptModels.firstOrNull()
+            println("[Gateway] 严格单模且无同名其他通道备选（${head?.providerId}::${head?.modelId}）→ 仅在自身上做等待重试，耗尽后返回可读提示")
         }
         val poolExtended = if (strictSingleModel || litSingle) attemptModels + sameModelOtherChannels else run {
             val poolKeys = attemptModels.map { it.providerId to it.modelId }.toSet()
@@ -1147,12 +1158,16 @@ val targetModel = usedList[idx]
                 //   现在：超时/网络抖动时，**同一个模型自动等待 retry_delay 后重试**，
                 //   最多重试 same_model_retry 次（默认 1 次，可在网关设置里调 0~3）；
                 //   仍失败才让外层换模型。这样「上游思考慢」不会变成「断线」。
+                // ★ v1.318.12 【对齐 APP 版默认值（缺陷C）】APP GatewayForegroundService.getSameModelRetry() 默认 2
+                //   （coerce 1..4），Docker 版原来默认 1 —— 上游偶发抖动时少等一次就判死，用户看到的就是断线。
                 val maxSameModelRetry = runCatching {
-                    database.getConfig("same_model_retry", "1").trim().toInt()
-                }.getOrDefault(1).coerceIn(0, 3)
+                    database.getConfig("same_model_retry", "2").trim().toInt()
+                }.getOrDefault(2).coerceIn(0, 4)
+                // ★ v1.318.12 【对齐 APP 版（缺陷C）】APP backoffMs 基数 600ms、上限 4000ms；
+                //   Docker 版原来默认 1500ms，改成 600ms 与 APP 一致（首跳快、整体等待总量不降）。
                 val retryDelayMs = runCatching {
-                    database.getConfig("upstream_retry_delay_ms", "1500").trim().toLong()
-                }.getOrDefault(1500L).coerceIn(200L, 30_000L)
+                    database.getConfig("upstream_retry_delay_ms", "600").trim().toLong()
+                }.getOrDefault(600L).coerceIn(200L, 30_000L)
                 // ★ v1.318.9【429 限流也自动等待重试】线上实测：`2::deepseek-flash` 单通道撞
                 //   `429 RateLimitExceeded.EndpointTPMExceeded`（tpm 配额窗口）后，显式选模型模式没有备选
                 //   → 用户看到空白。这恰恰是用户说的「上游卡了自动等待重试」要解决的场景。
@@ -1165,6 +1180,10 @@ val targetModel = usedList[idx]
                 var success = false
                 var attemptRound = 0
                 var rlRound = 0
+                // ★ v1.318.12 【单选返回空白 · 缺陷B】本次尝试专属的状态码容器（类级字段会被并发请求污染）
+                val outcome = AttemptOutcome()
+                // ★ v1.318.12 【缺陷B】循环结束后给「失败分类冷却」用的真实状态码（原先是类级 lastUpstreamCode）
+                var finalUpstreamCode = 0
                 while (!success) {
                     if (attemptRound > 0) {
                         val wait = (retryDelayMs shl (attemptRound - 1)).coerceAtMost(15_000L)
@@ -1176,8 +1195,9 @@ val targetModel = usedList[idx]
                         println("[Gateway] 上游限流 → 等待 ${wait}ms 后重试同一模型 ${targetModel.providerId}::${targetModel.modelId}（第 ${rlRound}/$maxRateLimitRetry 次限流重试）")
                         kotlinx.coroutines.delay(wait)
                     }
+                    outcome.code = 0
                     val ok = kotlinx.coroutines.withTimeoutOrNull(attemptTimeoutMs) {
-                        forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need, inflightReqId)
+                        forwardToUpstream(call, provider, targetModel, bodyStr, body, modelId, stream, path, ownerUser, apiKeyLabel, need, inflightReqId, outcome)
                     }
                     if (ok == null) {
                         lastError = "上游响应超时（${targetModel.modelId}）"
@@ -1197,8 +1217,10 @@ val targetModel = usedList[idx]
                     }
                     if (ok) { success = true; break }
                     // forwardToUpstream 返回 false：看上游真实状态码，限流类就先等等再试同一模型
-                    val code = lastUpstreamCode
-                    lastUpstreamCode = 0
+                    val code = outcome.code
+                    outcome.code = 0
+                    // ★ v1.318.12 【缺陷B】记住本轮真实状态码：重试耗尽 break 后要交给失败分类冷却
+                    finalUpstreamCode = code
                     if ((code == 429 || code == 402) && rlRound < maxRateLimitRetry) {
                         rlRound++
                         println("[Gateway] 上游限流 code=$code → ${targetModel.providerId}::${targetModel.modelId} 进入自动等待重试")
@@ -1208,7 +1230,7 @@ val targetModel = usedList[idx]
                 }
                 if (success) {
                     ModelUsageStats.record(database, targetModel.providerId, targetModel.modelId, true,
-                        System.currentTimeMillis() - attemptStartMs, if (lastUpstreamCode > 0) lastUpstreamCode else 200)
+                        System.currentTimeMillis() - attemptStartMs, if (outcome.code > 0) outcome.code else 200)
                     // 记录实际命中的模型，首页灯跟随它
                     // ★ v1.315.0 同时写全局与用户级（首页按登录用户隔离展示）
                     rememberServed(ownerId, "${targetModel.providerId}::${targetModel.modelId}")
@@ -1252,7 +1274,7 @@ val targetModel = usedList[idx]
                 }
                 // 非流式失败时记录错误并切换到下一模型（间隔缩短到 150ms，切换更流畅）
                 // ★ v1.265 失败分类冷却：优先用真实上游状态码（429→3min / 5xx→2min / 401→10min），否则用兜底 502
-                val realCode = if (lastUpstreamCode > 0) lastUpstreamCode else lastStatusCode
+                val realCode = if (finalUpstreamCode > 0) finalUpstreamCode else lastStatusCode
                 // ★ v1.318.7 防护层2：非推理端点失败不记冷却、不记失败统计、不拉黑模型
                 if (isInferencePath) {
                     GatewayScheduler.markModelCooldown(targetModel.modelId, targetModel.providerId, realCode)
@@ -1262,7 +1284,6 @@ val targetModel = usedList[idx]
                     println("[Gateway] 非推理端点失败不计入模型健康（path=$path）：${targetModel.providerId}::${targetModel.modelId} code=$realCode")
                 }
                 println("[Gateway] 上游失败 ${targetModel.providerId}::${targetModel.modelId} code=$realCode err=${lastError ?: "空响应/非2xx"}")
-                lastUpstreamCode = 0
                 if (idx < usedList.size - 1) {
                     kotlinx.coroutines.delay(150)
                 }
@@ -1308,7 +1329,23 @@ val targetModel = usedList[idx]
 
         // 全部失败：返回中文友好提示（含尝试过的模型），格式像正常AI回答（HTTP 200 + chat completion），绝不报错/空白
         val triedList = attemptedModels.distinct().joinToString("、")
-        val hint = "所有上游模型均不可用，已自动尝试：${triedList.ifBlank { "无可用模型" }}。请稍后重试或检查服务商配置。"
+        // ★ v1.318.12 【单选返回空白 · 缺陷C】提示里带上真实失败原因与状态码，
+        //   用户至少知道「是上游 429 配额打光了」还是「网络不通」，而不是只看到一句「不可用」。
+        val reasonText = buildString {
+            val c = lastStatusCode
+            // ★ v1.318.12 文案不加嵌套括号（用户日常可见）：一律「原因 + 空格 + 码」
+            when (c) {
+                429 -> append("上游限流 429，配额/TPM 已用尽")
+                402 -> append("上游余额或配额不足 402")
+                401, 403 -> append("上游鉴权失败 $c")
+                404 -> append("上游接口或模型不存在 404")
+                504 -> append("上游响应超时 504")
+                else -> if (c >= 500) append("上游服务异常 $c") else append("上游无有效返回")
+            }
+            val le = lastError
+            if (!le.isNullOrBlank()) append("：").append(le.take(120))
+        }
+        val hint = "所有上游模型均不可用，已自动尝试：${triedList.ifBlank { "无可用模型" }}（$reasonText）。请稍后重试或检查服务商配置。"
         // 判断客户端请求路径类型，返回对应格式的"正常回答"
         val isChatPath = path.endsWith("chat/completions") || path.endsWith("completions")
         if (stream) {
@@ -1329,8 +1366,11 @@ val targetModel = usedList[idx]
                             put("finish_reason", JsonNull)
                         })))
                     }.toString()
-                    writeFully(chunk.toByteArray(Charsets.UTF_8))
-                    writeFully("\n\n".toByteArray(Charsets.UTF_8))
+                    // ★ v1.318.12 【单选返回空白 · 缺陷A】兜底提示必须带 "data: " 前缀。
+                    //   旧代码直接 writeFully(chunk) —— 裸 JSON 不是合法 SSE 帧，客户端按 SSE 解析时
+                    //   一个 data 帧都收不到 → 用户看到的就是「空白」。
+                    //   （同文件 2126 行 v1.296b 早有同样教训：「SSE 必须带 data: 前缀，否则客户端解析不到内容」）
+                    writeFully(("data: " + chunk + "\n\n").toByteArray(Charsets.UTF_8))
                     flush()
                     val done = "data: [DONE]\n\n"
                     writeFully(done.toByteArray(Charsets.UTF_8))
@@ -1517,7 +1557,8 @@ val targetModel = usedList[idx]
         ownerUser: User? = null,
         apiKeyLabel: String = "",  // ★ v1.115 并发安全：调用方传入（原全局 volatile 会被并发请求覆盖）
         need: CapabilityRouter.Need = CapabilityRouter.Need(),  // ★ v1.314 本次需求（用于响应质检与分档统计）
-        inflightReqId: String = ""  // ★ v1.318.3 请求级在途 id（首页「等待/调用中」用）
+        inflightReqId: String = "",  // ★ v1.318.3 请求级在途 id（首页「等待/调用中」用）
+        outcome: AttemptOutcome = AttemptOutcome()  // ★ v1.318.12 按请求传递的真实上游状态码（替代类级字段）
     ): Boolean {
         val startMs = System.currentTimeMillis()
         val upstreamUrl = provider.resolvedBaseUrl.trimEnd('/')
@@ -1723,7 +1764,7 @@ val targetModel = usedList[idx]
         var isSuccess = response.isSuccessful
         recordTraffic(upload = uploadBytes)
         // ★ v1.265 供故障转移读取真实上游状态码（用于失败分类冷却：429/5xx/401 区分）
-        lastUpstreamCode = response.code
+        outcome.code = response.code
         if (!isSuccess) {
             val errPreview = runCatching { response.peekBody(400).string() }.getOrNull().orEmpty()
             println("[Gateway] 上游返回非2xx: ${provider.id}::${targetModel.modelId} code=${response.code} body=${errPreview.take(160)}")
@@ -1762,7 +1803,7 @@ val targetModel = usedList[idx]
                         val r2 = withContext(Dispatchers.IO) { runCatching { client.newCall(retryReq).execute() }.getOrNull() }
                         if (r2 != null && r2.isSuccessful) {
                             // ★ 重试成功：用 r2 覆盖 response 引用，让下方同一套成功处理逻辑接手
-                            lastUpstreamCode = r2.code
+                            outcome.code = r2.code
                             println("[Gateway] 收缩重试成功 code=${r2.code} → 继续走成功分支")
                             response = r2
                             isSuccess = true   // 重算：否则下方仍按失败处理
@@ -1909,6 +1950,10 @@ val targetModel = usedList[idx]
                         if (preBytes.isNotEmpty()) {
                             runCatching { writeFully(preBytes); flush() }
                             runCatching { InFlightTracker.markStreaming(inflightReqId) }
+                            // ★ v1.318.12 【单选返回空白 · 缺陷E】预读阶段扣住的字节也要计入 downloadBytes，
+                            //   否则「只收到首块/少量字节」的流会走到 downloadBytes == 0L 分支，
+                            //   被误判成「上游没给数据」（recordTraffic/用量统计失真，且触发 2028 行的空输出误判）。
+                            downloadBytes += preBytes.size.toLong()
                         }
                         val source = bufferedSrc
                         if (source != null) {
@@ -2048,11 +2093,35 @@ val targetModel = usedList[idx]
                     GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
                     GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
                     println("[Gateway] 返回体检未通过 ${targetModel.providerId}::${targetModel.modelId} empty=${verdict.empty} toolMiss=${verdict.toolMiss} truncated=${verdict.truncated} → 换下一个")
-                    lastUpstreamCode = 0
+                    outcome.code = 0
                     response.close()
                     return false
                 }
-                respondJson(call, respBody, respCode, ContentType.parse(respContentType))
+                // ★ v1.318.12 【单选返回空白 · 缺陷D】客户端要 stream=true、上游却回普通 JSON。
+                //   旧代码直接 respondJson 把 JSON 原样甩给 SSE 客户端 —— 没有 data: 帧，客户端解析不到任何内容 → 空白。
+                //   对齐 APP 版 OpenAiStreamCompat.chatCompletionJsonToSse：这里转成完整 SSE 序列再发。
+                //   注意：必须在 verdict 之后（已确认有正文/工具调用），否则会把空内容也当成功。
+                if (stream) {
+                    val sse = runCatching { chatCompletionJsonToSse(respBody) }.getOrNull()
+                    if (sse != null) {
+                        println("[Gateway] 上游忽略 stream=true 返回 JSON → 已本地转 SSE（${targetModel.providerId}::${targetModel.modelId}，${sse.size}B）")
+                        call.response.headers.append("Cache-Control", "no-cache")
+                        respondSse(call, sse)
+                        // ★ v1.318.12 这条分支也要计流量/用量，否则统计成 0（与 else 分支对齐）
+                        downloadBytes = sse.size.toLong()
+                        recordTraffic(download = downloadBytes)
+                    } else {
+                        // 转换失败（无 choices/无正文）：按语义失败处理，换下一个模型
+                        println("[Gateway] 上游 JSON 无法转 SSE（无 choices/正文）：${targetModel.providerId}::${targetModel.modelId} → 换下一个")
+                        GatewayScheduler.markModelFailed(targetModel.modelId, targetModel.providerId)
+                        GatewayScheduler.recordModelResult(targetModel.modelId, targetModel.providerId, false)
+                        outcome.code = 0
+                        response.close()
+                        return false
+                    }
+                } else {
+                    respondJson(call, respBody, respCode, ContentType.parse(respContentType))
+                }
                 // ★ v92 写响应缓存（非流式 chat 成功响应缓存 5 分钟，命中省 token）
                 if (!stream && (path.endsWith("chat/completions") || path.endsWith("completions")) && cacheEnabled() && respBody.length in 50..100_000) {
                     runCatching {
@@ -2440,6 +2509,85 @@ val targetModel = usedList[idx]
         try {
             call.respondText(body, contentType.withCharset(Charsets.UTF_8), HttpStatusCode.fromValue(status))
         } catch (_: Exception) {}
+    }
+
+    /** ★ v1.318.12 直接写出已构造好的 SSE 字节（Content-Type 固定 text/event-stream） */
+    private suspend fun respondSse(call: ApplicationCall, bytes: ByteArray, status: Int = 200) {
+        try {
+            call.respondBytesWriter(ContentType.Text.EventStream, HttpStatusCode.fromValue(status)) {
+                writeFully(bytes)
+                flush()
+            }
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * ★ v1.318.12 把普通 chat.completion JSON 转成完整 SSE 序列（对齐 APP 版 OpenAiStreamCompat）。
+     *
+     * 用途：客户端请求 stream=true，但上游忽略 stream 参数直接回普通 JSON（部分国产/兼容实现）。
+     * 旧代码会把这段 JSON 原样发给 SSE 客户端 → 没有 data: 帧 → 客户端解析不到内容（空白）。
+     *
+     * 返回 null 表示无法转换（无 choices / 无正文无工具调用），调用方应按语义失败换下一个模型。
+     * 支持 tool_calls-only 响应（content 为空但带 tool_calls 是函数调用的合法形态）。
+     */
+    private fun chatCompletionJsonToSse(body: String): ByteArray? {
+        return runCatching {
+            val root = json.parseToJsonElement(body).jsonObject
+            val choices = root["choices"]?.jsonArray ?: return@runCatching null
+            val first = choices.firstOrNull()?.jsonObject ?: return@runCatching null
+            val msg = first["message"]?.jsonObject
+            val content = msg?.get("content").let { c ->
+                when (c) {
+                    null, is JsonNull -> ""
+                    is JsonPrimitive -> c.contentOrNull ?: ""
+                    is JsonArray -> c.mapNotNull { part ->
+                        (part as? JsonObject)?.get("text")?.let { if (it is JsonPrimitive) it.contentOrNull else null }
+                    }.filter { it.isNotBlank() }.joinToString("\n")
+                    else -> ""
+                }
+            }.ifBlank { (first["text"] as? JsonPrimitive)?.contentOrNull ?: "" }
+            val toolCalls = msg?.get("tool_calls") as? JsonArray
+            val hasToolCalls = toolCalls != null && toolCalls.isNotEmpty()
+            if (content.isBlank() && !hasToolCalls) return@runCatching null
+
+            val id = root["id"]?.jsonPrimitive?.contentOrNull ?: ("chatcmpl-" + UUID.randomUUID().toString().take(8))
+            val created = root["created"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: (System.currentTimeMillis() / 1000)
+            val modelName = root["model"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val finishReason = if (hasToolCalls) "tool_calls"
+                else (first["finish_reason"]?.jsonPrimitive?.contentOrNull ?: "stop")
+
+            val contentChunk = buildJsonObject {
+                put("id", JsonPrimitive(id))
+                put("object", JsonPrimitive("chat.completion.chunk"))
+                put("created", JsonPrimitive(created))
+                put("model", JsonPrimitive(modelName))
+                put("choices", JsonArray(listOf(buildJsonObject {
+                    put("index", JsonPrimitive(0))
+                    put("delta", buildJsonObject {
+                        put("role", JsonPrimitive("assistant"))
+                        if (content.isNotBlank()) put("content", JsonPrimitive(content))
+                        if (hasToolCalls) put("tool_calls", toolCalls!!)
+                    })
+                    put("finish_reason", JsonNull)
+                })))
+            }
+            val stopChunk = buildJsonObject {
+                put("id", JsonPrimitive(id))
+                put("object", JsonPrimitive("chat.completion.chunk"))
+                put("created", JsonPrimitive(created))
+                put("model", JsonPrimitive(modelName))
+                put("choices", JsonArray(listOf(buildJsonObject {
+                    put("index", JsonPrimitive(0))
+                    put("delta", buildJsonObject { })
+                    put("finish_reason", JsonPrimitive(finishReason))
+                })))
+            }
+            val sb = StringBuilder()
+            sb.append("data: ").append(json.encodeToString(JsonObject.serializer(), contentChunk)).append("\n\n")
+            sb.append("data: ").append(json.encodeToString(JsonObject.serializer(), stopChunk)).append("\n\n")
+            sb.append("data: [DONE]\n\n")
+            sb.toString().toByteArray(Charsets.UTF_8)
+        }.getOrNull()
     }
 
     private fun openAIError(status: Int, message: String, type: String = "invalid_request_error", code: Int? = null): String {
