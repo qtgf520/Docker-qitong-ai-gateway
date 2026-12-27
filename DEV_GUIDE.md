@@ -1101,3 +1101,29 @@ if (preBytes.isNotEmpty()) {
 3. **「上游回 JSON 给 SSE 客户端」必须本地转 SSE** —— 对齐 APP `OpenAiStreamCompat` 语义。
 4. **兜底提示要带真实状态码与原因**，否则用户只能看到「不可用」，无法判断是配额打光还是网络不通。
 5. **严格单模遇 429 时，同名其他通道是本模型唯一救命稻草**（模型名不变、点灯语义不变，只是换条线路）。
+
+### 22.6 验证结果（冒烟实测）
+本地 18091/18890 冒烟实例（独立 DB）+ 线上 103.23.149.120：
+
+| 场景 | 请求 | 实测返回 |
+|---|---|---|
+| 全失败兜底 SSE | `stream=true` + 死 provider（127.0.0.1:1） | `data: {...content:"所有上游模型均不可用，已自动尝试：smoke-model 上游服务异常 502..."}` + `data: [DONE]` ✅ 不再空白 |
+| 上游忽略 stream 回 JSON | `stream=true` + mock 返回 chat.completion | 本地转出 3 帧：content 帧 / finish_reason=stop 帧 / `data: [DONE]` ✅ |
+| 线上部署 | `curl /api/status` | `version=1.318.12`，jar sha256 `c194e00b...28fad5` 与本地一致，容器 healthy ✅ |
+
+编译：`gradle fatJar --no-daemon`（不能 `--offline`）→ BUILD SUCCESSFUL。
+首次编译 4m28s；文案微调后二次编译 1m24s（1 task up-to-date）。
+
+### 22.7 发布记录
+- GitHub master：`a437968` → `fc7b240`（服务器中转 `git am --3way`，tree 哈希 `120acda2` 两端一致）
+- tag：`v1.318.12`（annotated，`489d63e1`）
+- Release：https://github.com/qtgf520/Docker-qitong-ai-gateway/releases/tag/v1.318.12 （id 499703253）
+- 手机端：HEAD `68820e8d`、TREE `120acda2`、dirty=0
+- 备份四件套：`/storage/emulated/0/Download/Docker-QiTongGateway/DockerQiTongGateway-v1.318.12-{src,jar,bundle}.zip + .sha256`（保留 1.318.12/11/10）
+- 线上：`103.23.149.120:/opt/qitong-gateway`，旧 jar 备份只留 1 个（`qitong-gateway.jar.bak-v131811-20261227_231739`），`docker image prune` 已执行
+
+### 22.8 本轮踩坑
+1. `pkill -f 'smoke131812/mock.py'` 会把**当前 proot 会话**一起杀掉（命令行自身含匹配串）→ 后续清理改用精确 PID 或 `rm -rf` + 独立 kill，别用 `pkill -f` 带路径模式。
+2. 手机本地直连 GitHub 不通 → 走服务器 `clone --depth=1` + `git am --3way` + push，**以 tree 哈希相等判内容等价**（服务器 committer 时间不同会生成新 SHA）。
+3. `cp -rn /tmp/gwobj/* .git/objects/` 回拷会报 `Symbolic link loop`（proot l2s 临时文件），属噪声，对象实际已拷进去（`git log` 正常即说明对象可用）。
+

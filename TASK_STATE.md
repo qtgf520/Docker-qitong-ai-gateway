@@ -316,3 +316,10 @@
 
 ### 待办（收尾）
 编译 → 部署 → Git/tag/Release → 手机备份四件套 → 存档
+
+### ✅ 收尾完成（2026-12-27 23:35）
+- 编译：EXIT=0（4m28s，文案微调后二次 1m24s）
+- 部署：线上 version=1.318.12，jar sha256 `c194e00b...28fad5` 双吻合，容器 healthy
+- Git：master `fc7b240`、tag `v1.318.12`、Release 499703253
+- 备份：DockerQiTongGateway-v1.318.12-{src,jar,bundle}.zip + .sha256（留 12/11/10）
+- 冒烟：兜底 SSE 带 `data: ` 前缀 ✅ / JSON→SSE 本地转换 ✅
