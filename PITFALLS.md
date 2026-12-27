@@ -721,3 +721,29 @@
 ## A80 · 编译必须在「所有改动写完」之后只跑一次
 - 本轮因边编译边改文件，连续 4 次编译都只包含部分改动（前 2 次还因改文件导致重名变量报错）。
 - **教训**：改完 → `node --check` + 全量 grep 自检 → 一次性编译 → 部署。
+
+## A81 · SSE 出口缺 `data: ` 前缀 = 客户端「空白」（v1.318.12）
+- 兜底提示分支直接 `writeFully(chunk)` 写裸 JSON → 客户端按 SSE 解析一帧都收不到 → 用户看到空白。
+- 同文件 v1.296b 早有同一教训（quota 兜底）。**凡 SSE 出口必带 `data: ` 前缀 + `\n\n`**，写完 grep 复查。
+- 另：上游忽略 `stream=true` 回普通 JSON 时，必须本地转 SSE（对齐 APP `OpenAiStreamCompat.chatCompletionJsonToSse`），
+  不能把 JSON 原样发给 SSE 客户端。
+
+## A82 · 单例 Proxy 里的 `@Volatile` 类级字段是并发污染源（v1.318.12）
+- `lastUpstreamCode` 被所有并发请求共用：A 撞 429 写入，B 读到 429 → 白等重试 + 误记冷却。
+- 改法：`private class AttemptOutcome { @Volatile var code: Int = 0 }` 按请求传参；类级字段彻底删除（不留 deprecated 残留）。
+- 自检：`grep -n 老字段名` 必须只剩注释。
+
+## A83 · 重试默认值对齐 APP 版（v1.318.12）
+- APP：`getSameModelRetry()`=2（coerce 1..4）、`backoffMs` 基数 600ms、429 上限 2500ms。
+- Docker 原来 `same_model_retry`=1、`upstream_retry_delay_ms`=1500、coerce 0..3 → 少于 APP 一次机会。
+- 兜底提示必须带真实状态码与原因（429 限流 / 402 余额 / 401 鉴权 / 504 超时 / 5xx），否则用户无法判断是配额还是网络。
+
+## A84 · `pkill -f <含路径模式>` 会连当前 proot 会话一起杀（v1.318.12）
+- `pkill -f 'smoke131812/mock.py'` 的命令行自身含匹配串 → 把当前 shell 也杀了，terminal 返回 `proot info: vpid 1: terminated with signal 15`。
+- **改法**：清理用 `rm -rf` + 精确 PID（先 `pgrep -f xxx` 拿到 PID 再 `kill <pid>`），绝不用 `pkill -f` 带路径串。
+
+## A85 · sdcard 仓库写对象后必须回拷 loose object（v1.318.12）
+- proot 下 sdcard 仓库直接 commit 会失败 → `GIT_OBJECT_DIRECTORY=/tmp/gwobjX` + `GIT_ALTERNATE_OBJECT_DIRECTORIES=$R/.git/objects`，
+  提交后 `cp -rn /tmp/gwobjX/* $R/.git/objects/`。
+- 回拷时的 `Symbolic link loop`（`.l2s.tmp_obj_*`）属噪声，对象实际已拷入；`git log` 正常即可用。
+- 完事必须 `unset` 这两个变量（`export ""` 会让仓库判为无效）。
