@@ -1,3 +1,35 @@
+## ✅ v1.318.15（代理设置上线：HTTP / HTTPS / SOCKS5 + 绑定服务商多选）
+> 记录时间：2026-12-28 17:37 / 线上已验证 healthy
+
+需求来源（v1.318.14 轮）：绥桐「官网首页 和 SOCKS5 http 代理 可以绑定服务商 多选绑定 节点 好像没了 是不是被和谐了」。
+
+### 排查结论（只读取证）
+- **从未实现过，不是被删**：`git log --all -S'socks5' / -S'setProxy' / -S'proxyHost'` 全部只命中 `a625fada`（v3.18.22 开源导入）。
+- 内核代码在（`Socks5SocketFactory` / `UpstreamClient` 支持 HTTP/HTTPS/SOCKS5 + 账密），但 `setProxy(` 全库 0 处调用 → `currentConfig` 恒为 null，models 表 `use_proxy` 空转。
+- 无 `proxies` 表、无 `/api/proxy*` 端点、无代理 UI。APP 端（v3.18.51）有 `ProxyProfile` + 关于页「代理设置」+ 模型级走代理开关。
+
+### 本版落地
+- `db/Database.kt`：新表 `proxy_profiles` + 7 方法（`getProxyProfiles` 脱敏只回 `hasPassword` / `saveProxyProfile`（password=`__KEEP__` 不改） / `deleteProxyProfile` / `setProxyProfileEnabled` / `findProxyForProvider` / `getProxyProfileRaw`）
+- `network/UpstreamClient.kt`：`createClientWith(config)` 无副作用构建（**修掉旧版临时改写全局 currentConfig 的并发串配置隐患**）；`profileClients` 缓存 + `getClientForProxy` + `clearProxyCache`；`proxyResolver` 钩子 + `getClientForProvider(providerId,useProxy,stream)` + `hasProxyForProvider`
+- `Main.kt`：启动时注入 `setProxyResolver`（读 proxy_profiles）；新增 5 个端点 `GET/POST /api/proxies`、`POST /api/proxies/{delete,toggle,test}`；**GET 与 test 也收紧为仅管理员**（代理地址/端口/账号属基础设施敏感信息）
+- 四条出站路径统一走 `getClientForProvider`：主转发 `GatewayProxy`、调度大脑 `SmartDispatcher`、连接预热 `PredictivePrewarm`、拉服务商模型 `AdminApi.syncProviderModels`（先走绑定代理再回落直连/旧代理开关）、测速路径
+- 前端：`WebUi.kt` 加 `view-proxies` 容器 + 侧边栏 `proxies`（智能体运维分组）；`AdminJs1.kt` 加 `DEV_PAGES` 注册；`AdminJs10.kt` 新增 `loaders.proxies` + `proxyRenderList/proxyOpenEdit/proxySave/proxyToggle/proxyDel/proxyTest`（服务商多选复选框、密码不回显）
+
+### 验证（真实输出）
+- `scripts/check_adminjs.py` 10 文件全通过；`tools/check_admin_js.py` 真实页面拼接后 518788 字符通过
+- `BUILD SUCCESSFUL` EXIT=0（首次 co 5m16s，改 SQL 后重编 1m46s）
+- 本地冒烟（18095/18895）：匿名 → unauthorized；管理员 GET `isAdmin=true`、POST 建代理 id=1 → `bindProviders="1,2"`；列表无 `password` 字段只有 `hasPassword`；编辑 `__KEEP__` 后库里明文仍为 `p1` ✅
+- **发现并修复真缺陷**：`getProxyProfileRaw(id)` 漏传 `id` 实参 → 探针永远回「代理不存在」；修后回 `代理不通：Failed to connect to /127.0.0.1:8080（56ms）`
+- 普通用户：GET 回空列表、POST 回「仅管理员可管理代理」、test 回「仅管理员可测试代理」
+- **绑定生效实测**（假上游 18990 + 假 HTTP 代理 18991）：绑定后请求 `{"upstream":1,"proxy":2}`（走代理）；解绑后 `proxy` 仍为 2、`upstream` 2 → 直连回落 ✅
+- 线上：scp 40665069B md5 `4c904e7709f01591052998af2487044a` 双端吻合；`docker compose restart` → `Up 30 seconds (healthy)`；`version=1.318.15`；jar sha256 `ee73082b3bdd608e1bf10930fda4b7a43ff0698436321d87f18bb0b6ba1ff968`；`docker image prune -f` 0B；线上 `/admin` 含 `view-proxies`×2 与 `data-page="proxies"`；线上 `/api/proxies` 未登录回 `unauthorized`
+- Git：本地 commit `3c6b1b22`（tree `6fe1491b`，用 GIT_OBJECT_DIRECTORY + fixobj.py 绕过 FUSE），tag `v1.318.15`；服务器中转 `git am --3way` → 远端 `9e4d0dd`（tree `6fe1491b` 一致）；Release #500634090
+- 备份四件套 `DockerQiTongGateway-v1.318.15-{src,jar,bundle}.zip` + `.sha256`（src 2656349B / jar 38651863B / bundle 36331854B），自动清理 v1.318.12
+- 服务器旧 jar 备份已清理到只剩 1 个（`bak-v131814-20261228_173425`）
+
+### 踩坑（已写入 PITFALLS A91）
+- `getProxyProfileRaw` 的 SQL 占位符漏传实参；备份必须在 edit_file 之前做；`pkill -f` 会杀掉自己（proot 下 vpid 1 signal 15）
+
 ## ✅ v1.318.11（群管功能五处缺陷修复）
 > 记录时间：2026-12-25 16:20 / 线上已验证 healthy
 

@@ -777,3 +777,10 @@
 - `Socks5SocketFactory` / `UpstreamClient.setProxy` 均存在，但 `setProxy(` 全库 0 处调用 → `currentConfig` 永远 null → 模型表 `use_proxy` 空转。
 - 判「是不是被和谐」的正确姿势：`git log --all -S'<关键字>'` 看引入/删除提交——本次全只命中 `a625fada`（v3.18.22 开源导入），说明 Docker 版从未实现过，不是被删。
 - APP 端（v3.18.51）有：`GatewayViewModel.ProxyProfile`（HTTP/SOCKS5/VMESS/SS/VLESS）+ 关于页「代理设置」按钮 + 模型级「走代理」开关。
+
+## A91 · v1.318.15 代理重接过程中的三处坑
+- **SQL 参数漏传**：`getProxyProfileRaw(id)` 写成 `query("SELECT * FROM proxy_profiles WHERE id=?")` 漏掉 `id` 实参，参数绑定直接抛错→探针接口永远回「代理不存在」。占位符数量与实参必须对齐（`query` 是 `setObject(i+1, ...)`）。
+- **备份时机**：先用 edit_file 改完再 cp 备份 → 备出来的是改后的版本，回滚时会把改动一并带回去。铁律：先 cp 再 edit，备完可 `grep -c <新标识>` 确认备份里不含改动。
+- **`pkill -f` 会杀掉自己**：`pkill -f 'qitong-gateway-1.318.15-all.jar'` 的匹配串出现在该命令自身的命令行里，proot 下直接把自己打掉（`vpid 1: terminated with signal 15`）。改用 `ps -eo pid,args | grep X | grep -v grep | awk '{print $1}'` 再逐个 kill。
+- **代理解析钩子统一入口**：`UpstreamClient.getClientForProvider(providerId, useProxy, stream)` + Main 启动时注入 `setProxyResolver`；主转发/调度大脑/连接预热/拉服务商模型/测速全部走它，否则只有主转发走代理，用户体感「绑定没生效」。
+- **客户端构建不能再改全局**：旧 `getClientForProxy` 临时改 `currentConfig` 再还原，高并发会把 A 服务商的代理套到 B 请求。改成 `createClientWith(config)` 无副作用构建。
