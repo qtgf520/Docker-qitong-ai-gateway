@@ -820,7 +820,13 @@ fun Application.moduleWeb(database: Database) {
             // 页面路由只负责「发页面」，身份与权限由前端 JS 调 /api/auth/me 拿，
             // 真正的安全边界在 **API 层**（每个 API 都校验 token + 角色），不在页面层。
             // 页面层做强鉴权既无效（可绕）又会把自己锁在门外。
-            call.respondText(WebUi.devHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
+            call.respondText(WebUi.portalHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
+        }
+        // ★ v1.318.14 官网首页恢复：/ 改成纯前端分流门户后，官网挪到显式路径 /landing
+        //   未登录访问 / 会被前端 location.replace 到这里；已登录直接进 /admin。
+        get("/landing") {
+            call.response.headers.append("Cache-Control", "no-store, no-cache, must-revalidate")
+            call.respondText(WebUi.landingHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8))
         }
         get("/login") { call.response.headers.append("Cache-Control", "no-store"); call.respondText(WebUi.loginHtml(), ContentType.Text.Html.withCharset(Charsets.UTF_8)) }
         get("/admin") {

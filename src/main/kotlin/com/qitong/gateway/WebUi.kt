@@ -13,6 +13,49 @@ object WebUi {
     private val VER = "v" + com.qitong.gateway.model.AppInfo.version
 
     /** ★ v1.166 官网首页（未登录访问 / 显示；已登录自动跳 /admin） */
+    /** ★ v1.318.14 入口门户：纯前端分流（服务端零鉴权，遵守 v1.313 铁律）
+     *  - localStorage 有 qt_token（已登录）→ 直接进控制台 /admin
+     *  - 没有（未登录）→ 官网首页 /landing
+     *  - 无 JS 环境：列出两个入口链接，绝不白屏 */
+    fun portalHtml(): String = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>綦桐AI网关</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0B0D12;color:#D6DAE1;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.box{text-align:center;max-width:420px}
+.brand{font-size:20px;font-weight:700;letter-spacing:.4px;margin-bottom:6px}
+.brand span{color:#3E7BFA}
+.sub{font-size:13px;color:#8791A0;margin-bottom:18px}
+a.btn{display:inline-block;margin:4px 6px;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;text-decoration:none;background:#3E7BFA;color:#fff}
+a.btn.ghost{background:transparent;border:1px solid #232833;color:#D6DAE1}
+.foot{margin-top:16px;font-size:11px;color:#8791A0}
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="brand">綦桐AI<span>网关</span></div>
+  <div class="sub">正在进入…</div>
+  <div id="fallback">
+    <a class="btn" href="/admin">进入控制台</a>
+    <a class="btn ghost" href="/landing">查看官网首页</a>
+  </div>
+  <div class="foot">綦桐AI网关 Docker 版 $VER</div>
+</div>
+<script>
+(function(){
+  var t = '';
+  try { t = localStorage.getItem('qt_token') || ''; } catch(e) {}
+  // 已登录进控制台，未登录看官网首页
+  if (t) { location.replace('/admin'); } else { location.replace('/landing'); }
+})();
+</script>
+</body>
+</html>"""
+
     fun landingHtml(): String = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -89,6 +132,7 @@ body::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;bac
     <span class="badge">✅ 多模态路由</span>
     <span class="badge">✅ QQ/微信机器人</span>
     <span class="badge">✅ 内置聊天</span>
+    <span class="badge">✅ 支持 MCP 对接</span>
   </div>
 </div>
 <div class="features" id="features">
@@ -99,7 +143,8 @@ body::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;bac
     <div class="fcard"><div class="ico">🎛️</div><h3>多模态路由</h3><p>文本 / 图片 / 语音 / 视频请求可指定模型转发，不设置则默认全通，灵活可控。</p></div>
     <div class="fcard"><div class="ico">📊</div><h3>测速排行</h3><p>TTFT / TPS / 总耗时三指标实时测速，后台持续跑带进度条，健康度一目了然。</p></div>
     <div class="fcard"><div class="ico">💰</div><h3>商业化计费</h3><p>用户余额 / 套餐 / 卡密 / 分销佣金，按模型定价扣费，用量统计精细到 token 与流量。</p></div>
-    <div class="fcard"><div class="ico">🤖</div><h3>机器人接入</h3><p></p></div>
+    <div class="fcard"><div class="ico">🤖</div><h3>机器人接入</h3><p>QQ 与微信双通道机器人，群里发账号授权码即可绑定登录，任务多步自主执行。</p></div>
+    <div class="fcard"><div class="ico">🔌</div><h3>MCP 工具对接</h3><p>每个节点自带 /mcp 端点，外部 Agent 用 6 位账号授权码即可以你的身份调用本站工具，匿名只读降级。</p></div>
     <div class="fcard"><div class="ico">🧠</div><h3>qtai-sj 智能体</h3><p>自动化切换最佳模型，自带记忆、技能、工作流、MCP、终端，像真人一样边想边干。</p></div>
     <div class="fcard"><div class="ico">🔐</div><h3>多租户安全</h3><p>用户数据按登录隔离，服务商 Key 原添加者可见，管理员全权，密钥独立管理。</p></div>
     <div class="fcard"><div class="ico">🚀</div><h3>一键 Docker 部署</h3><p>docker compose up 即起，SQLite 零依赖，备份/恢复一键完成，适合 VPS 与内网。</p></div>
