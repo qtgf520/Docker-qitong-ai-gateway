@@ -930,5 +930,5 @@ pre,.log-line,.code-block{max-width:100%;overflow-x:auto}
    导致手机软键盘弹出时输入框被键盘挡住。88vh/88dvh 兜底已在上方 .modal-box 基础声明中。
 """.trimIndent()
 
-    fun adminJs(): String = "var APP_VER = '" + VER + "';\n" + AdminJs1.js() + AdminJs2.js() + AdminJs3.js() + AdminJs4.js() + AdminJs5.js() + AdminJs6.js() + AdminJs7.js() + AdminJs10.js()
+    fun adminJs(): String = "var APP_VER = '" + VER + "';\n" + AdminJs1.js() + AdminJs2.js() + AdminJs3.js() + AdminJs4.js() + AdminJs5.js() + AdminJs6.js() + AdminJs7.js() + AdminJs10.js() + AdminJs11.js()
 }

@@ -767,8 +767,9 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             runCatching {
                 val aliasModel = database.findModelByAlias(modelId)
                 if (aliasModel != null && aliasModel.isEnabled) {
-                    val visible = ownerId <= 0 || database.getUserById(ownerId)?.role == "admin" ||
-                        aliasModel.isPublic || aliasModel.ownerId == ownerId || aliasModel.authorizedUsers.contains(ownerId)
+                    val visible = ownerId <= 0 || com.qitong.gateway.http.ModelVisibility.canSee(
+                        database, aliasModel, ownerId, database.getUserById(ownerId)?.role == "admin"
+                    )
                     if (visible) modelId = aliasModel.modelId
                 }
             }
@@ -790,8 +791,7 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
                     val visible = ownerId <= 0 || runCatching {
                         val mo = database.getModelByKey(hit.providerId, hit.modelId)
                         val owner = database.getUserById(ownerId)
-                        owner?.role == "admin" || mo == null || mo.isPublic ||
-                            mo.ownerId == ownerId || mo.authorizedUsers.contains(ownerId)
+                        owner?.role == "admin" || mo == null || com.qitong.gateway.http.ModelVisibility.canSee(database, mo, ownerId, false)
                     }.getOrDefault(false)
                     if (visible) {
                         channelProviderId = hit.providerId
@@ -802,13 +802,10 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             }
         }
 
-        // 模型列表：管理员=全部；普通用户=公用+自己的+被授权给自己的（★v1.105 定制模型授权）
+        // 模型列表：管理员=全部；普通用户=公用+自己的+被授权+系统模型（★ v1.318.16 统一可见性判定）
         val allEnabled = database.getEnabledModels()
-        val models = if (ownerId > 0) {
-            val owner = database.getUserById(ownerId)
-            if (owner?.role == "admin") allEnabled
-            else allEnabled.filter { m -> m.isPublic || m.ownerId == ownerId || m.authorizedUsers.contains(ownerId) }
-        } else allEnabled
+        val reqOwner = if (ownerId > 0) database.getUserById(ownerId) else null
+        val models = allEnabled.filter { com.qitong.gateway.http.ModelVisibility.canSee(database, it, ownerId, reqOwner?.role == "admin") }
 
         // 路由规则转发目标
         var targetProviderOverride: Long? = null

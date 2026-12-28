@@ -344,9 +344,9 @@ fun Application.moduleGateway(database: Database) {
             val allModels = database.getEnabledModels()
             // ★ v1.174 隐藏的模型跟停用同理：对 API Key 属主彻底过滤（隐藏了就不出现在 /v1/models）
             val hiddenIds = database.getHiddenModelIds(ownerId)
-            val models = (if (ownerId > 0 && ownerUser?.role != "admin")
-                allModels.filter { m -> m.isPublic || m.ownerId == ownerId || m.authorizedUsers.contains(ownerId) }
-            else allModels).filter { !hiddenIds.contains(it.id) }
+            val models = allModels
+                .filter { m -> com.qitong.gateway.http.ModelVisibility.canSee(database, m, ownerId, ownerUser?.role == "admin") }
+                .filter { !hiddenIds.contains(it.id) }
             // ★ v1.107 按测速健康排序：能用的在前（健康+延迟低优先），并附健康状态
             val sortedModels = com.qitong.gateway.http.GatewayScheduler.getSortedModels(models)
             val modelList = sortedModels.map { m ->
@@ -1057,6 +1057,54 @@ fun Application.moduleWeb(database: Database) {
             }
         }
 
+        // ★ v1.318.16 获取上游模型清单（只获取、不入库）→ 前端弹窗展示 → 可手动测速 → 勾选 → 再批量添加
+        post("/api/providers/{id}/fetch-models") {
+            val id = call.parameters["id"]?.toLongOrNull() ?: return@post
+            val u = call.requireAuth(database) ?: return@post
+            val provider = database.getProviderById(id)
+            if (provider == null || (!AdminApi.canManageResource(u, AdminApi.Perm.P_MANAGE, provider.ownerId))) {
+                AdminApi.fail(call, "无权限获取该服务商模型", 403); return@post
+            }
+            val r = AdminApi.fetchUpstreamModels(database, id)
+            if (r.error != null) { AdminApi.fail(call, "获取失败：${r.error}", 400); return@post }
+            AdminApi.ok(call, mapOf(
+                "models" to r.models.map {
+                    mapOf(
+                        "modelId" to it.modelId, "displayName" to it.displayName,
+                        "contextWindow" to it.contextWindow, "exists" to it.exists, "isEnabled" to it.isEnabled
+                    )
+                },
+                "total" to r.models.size,
+                "existing" to r.models.count { it.exists },
+                "channel" to r.channel
+            ), "获取到 ${r.models.size} 个模型（其中 ${r.models.count { it.exists }} 个已在库）")
+        }
+        // ★ v1.318.16 按勾选批量添加模型（获取→测速→勾选→添加 的最后一步）
+        post("/api/providers/{id}/add-models") {
+            val id = call.parameters["id"]?.toLongOrNull() ?: return@post
+            val u = call.requireAuth(database) ?: return@post
+            val provider = database.getProviderById(id)
+            if (provider == null || (!AdminApi.canManageResource(u, AdminApi.Perm.P_MANAGE, provider.ownerId))) {
+                AdminApi.fail(call, "无权限向该服务商添加模型", 403); return@post
+            }
+            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val items = body["items"]?.jsonArray?.mapNotNull { el ->
+                runCatching {
+                    val o = el.jsonObject
+                    mapOf<String, Any?>(
+                        "modelId" to (o["modelId"]?.jsonPrimitive?.content ?: ""),
+                        "displayName" to (o["displayName"]?.jsonPrimitive?.content ?: ""),
+                        "contextWindow" to (o["contextWindow"]?.jsonPrimitive?.content?.toIntOrNull() ?: 4096),
+                        "isEnabled" to (o["isEnabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true)
+                    )
+                }.getOrNull()
+            } ?: emptyList()
+            if (items.isEmpty()) { AdminApi.fail(call, "请先勾选要添加的模型", 400); return@post }
+            val r = AdminApi.addProviderModels(database, id, items, u)
+            val added = (r["added"] as? Int) ?: 0
+            val skipped = (r["skipped"] as? List<*>)?.size ?: 0
+            AdminApi.ok(call, r, if (skipped > 0) "已添加 $added 个模型（$skipped 个已存在，跳过）" else "已添加 $added 个模型")
+        }
         post("/api/providers/{id}/sync") {
             val id = call.parameters["id"]?.toLongOrNull() ?: return@post
             val u = call.requireAuth(database) ?: return@post
@@ -1140,6 +1188,24 @@ fun Application.moduleWeb(database: Database) {
             val results = AdminApi.batchSpeedTest(database, autoClose)
             AdminApi.ok(call, results, "批量测速完成")
         }
+        // ★ v1.318.16 上游未入库模型的单次探针测速（不写缓存、不入库；获取模型弹窗里手动测速用）
+        post("/api/providers/{id}/probe-model") {
+            val id = call.parameters["id"]?.toLongOrNull() ?: return@post
+            val u = call.requireAuth(database) ?: return@post
+            val provider = database.getProviderById(id)
+            if (provider == null || (!AdminApi.canManageResource(u, AdminApi.Perm.P_MANAGE, provider.ownerId))) {
+                AdminApi.fail(call, "无权限测速该服务商模型", 403); return@post
+            }
+            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val modelId = body["modelId"]?.jsonPrimitive?.content ?: ""
+            if (modelId.isBlank()) { AdminApi.fail(call, "模型名不能为空", 400); return@post }
+            val r = AdminApi.probeUpstreamModel(database, id, modelId)
+            val ok = (r["isHealthy"] as? Boolean) ?: false
+            val msg = if (ok) {
+                "正常 ${(((r["tps"] as? Number)?.toDouble() ?: 0.0)).let { if (it > 0) String.format("%.1ft/s ", it) else "" }}${(r["totalMs"] as? Number)?.toLong() ?: -1L}ms"
+            } else "不通 ${(r["failReason"] as? String)?.takeIf { it.isNotBlank() } ?: ""}".trim()
+            AdminApi.ok(call, r, msg)
+        }
         post("/api/models/sync/{providerId}") {
             val pid = call.parameters["providerId"]?.toLongOrNull() ?: return@post
             val u = call.requireAuth(database) ?: return@post
@@ -1189,7 +1255,7 @@ fun Application.moduleWeb(database: Database) {
                 }
             }
             if (model == null) { AdminApi.fail(call, "模型不存在", 404); return@post }
-            val visible = if (u.role == "admin") true else (model.isPublic || model.ownerId == u.id)
+            val visible = com.qitong.gateway.http.ModelVisibility.canSee(database, model, u.id, u.role == "admin")
             if (!visible) { AdminApi.fail(call, "无权限测速该模型", 403); return@post }
             AdminApi.ok(call, AdminApi.speedTestOneModel(database, providerId, modelId), "ok")
         }
@@ -1297,7 +1363,9 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@get
             val health = com.qitong.gateway.http.GatewayScheduler.healthCacheSnapshot()
                 .associateBy { "${it["providerId"]}::${it["modelId"]}" }
-            val rows = database.getEnabledModels().filter { u.role == "admin" || it.isPublic || it.ownerId == u.id }
+            val rows = database.getEnabledModels().filter {
+                com.qitong.gateway.http.ModelVisibility.canSee(database, it, u.id, u.role == "admin")
+            }
                 .map { m ->
                     val key = "${m.providerId}::${m.modelId}"
                     val h = health[key]
@@ -5806,7 +5874,7 @@ fun Application.moduleWeb(database: Database) {
                     val allModels = database.getModels()
                     val hiddenIds = database.getHiddenModelIds(viewerId)
                     val visibleModels = (if (isAdmin) allModels
-                    else if (viewerId > 0) allModels.filter { m -> m.isPublic || m.ownerId == viewerId }
+                    else if (viewerId > 0) allModels.filter { m -> com.qitong.gateway.http.ModelVisibility.canSee(database, m, viewerId, false) }
                     else allModels.filter { it.isPublic }).filter { !hiddenIds.contains(it.id) }
                     val enabledModels = visibleModels.filter { it.isEnabled }
                     // 可见模型 key 集合（过滤全局健康缓存）

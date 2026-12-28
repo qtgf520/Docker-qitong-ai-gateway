@@ -220,8 +220,14 @@ object GatewayScheduler {
         var tokenCount = 0
         var httpOk = false
 
+        // ★ v1.318.16 修复：测速原来固定用 sharedClient（直连），v1.318.15 的「绑定代理」没覆盖到这条路径
+        //   → 绑定代理的服务商一测速必超时失败。现统一走 getClientForProvider（绑定代理优先，回落 useProxy）
+        val client = runCatching {
+            com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, model.useProxy, true)
+        }.getOrDefault(sharedClient)
+
         try {
-            val resp = runCatching { sharedClient.newCall(request).execute() }.getOrNull()
+            val resp = runCatching { client.newCall(request).execute() }.getOrNull()
             if (resp == null) return@withContext failedHealth(model.modelId, model.providerId, "连接失败")
 
             resp.use { r ->
@@ -401,8 +407,12 @@ object GatewayScheduler {
                 .post(tBody.toRequestBody(JSON_TYPE))
                 .apply { if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}") }
                 .build()
+            // ★ v1.318.16 探针同走绑定代理（原 sharedClient 直连，绑定代理的服务商必失败）
+            val probeClient = runCatching {
+                com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, model.useProxy, true)
+            }.getOrDefault(sharedClient)
             return@withContext runCatching {
-                sharedClient.newCall(tReq).execute().use { r ->
+                probeClient.newCall(tReq).execute().use { r ->
                     if (!r.isSuccessful) println("[Probe] tool ${provider.id}::${model.modelId} → HTTP ${r.code} （不支持函数调用）")
                     r.isSuccessful
                 }
@@ -449,7 +459,11 @@ object GatewayScheduler {
             .apply { if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}") }
             .build()
         runCatching {
-            sharedClient.newCall(req).execute().use { r ->
+            // ★ v1.318.16 多模态探针同走绑定代理
+            val mmClient = runCatching {
+                com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, model.useProxy, true)
+            }.getOrDefault(sharedClient)
+            mmClient.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) {
                     // 400/415/422 一般是上游不接受该模态内容块 → 通道确实不通，日志留证便于排查
                     val code = r.code

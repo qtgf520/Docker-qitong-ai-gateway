@@ -329,7 +329,7 @@ object V155Ext2 {
         "speedtest_rank" -> {
             val health = com.qitong.gateway.http.GatewayScheduler.healthCacheSnapshot()
                 .associateBy { "${it["providerId"]}::${it["modelId"]}" }
-            val rows = db.getEnabledModels().filter { isAdmin || it.isPublic || it.ownerId == userId }.map { m ->
+            val rows = db.getEnabledModels().filter { com.qitong.gateway.http.ModelVisibility.canSee(db, it, userId, isAdmin) }.map { m ->
                 val h = health["${m.providerId}::${m.modelId}"]
                 // ★ v1.285 类型标记：文本/图片/语音/视频/工具（✓=实测通过，✗=声明但实测不通，?=未测）
                 val mask = (h?.get("channelMask") as? Number)?.toInt() ?: 0

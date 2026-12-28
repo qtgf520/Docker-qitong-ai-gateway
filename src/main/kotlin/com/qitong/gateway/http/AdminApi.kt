@@ -339,8 +339,8 @@ private fun providerToMap(p: Provider) = mapOf(
         val list = database.getVisibleModels(user.id)
             .filter { m ->
                 (includeHidden || !hiddenIds.contains(m.id)) &&
-                (m.ownerId == user.id || m.isPublic || (m.ownerId == 0L && m.isPublic) ||
-                m.providerId in providerIds || m.authorizedUsers.contains(user.id))   // ★ v1.105 授权用户可见
+                (com.qitong.gateway.http.ModelVisibility.canSee(database, m, user.id, user.role == "admin") ||
+                m.providerId in providerIds)   // ★ v1.105 授权用户可见
             }
             .map { m ->
                 modelToMap(m).toMutableMap().apply {
@@ -423,17 +423,29 @@ private fun providerToMap(p: Provider) = mapOf(
     /** 同步结果（count=新增数，error=失败原因，null 表示成功） */
     data class SyncResult(val count: Int, val error: String? = null)
 
-    /**
-     * 同步服务商模型列表（调上游 /v1/models）
-     * ★ v1.166 修复「服务商无法获取模型」：直连优先+代理兜底双通道；区分 HTTP 状态码/网络异常/解析失败；
-     *   兼容 OpenAI data[] 与 Ollama models[] 两种返回格式；返回具体错误原因
-     */
-    suspend fun syncProviderModels(database: Database, providerId: Long): SyncResult {
-        val provider = database.getProviderById(providerId) ?: return SyncResult(0, "服务商不存在")
-        val url = (provider.resolvedBaseUrl.trimEnd('/')) + "/v1/models"
+    /** ★ v1.318.16 上游模型清单条目（获取模型页用：先看后选，不再自动入库） */
+    data class UpstreamModel(
+        val modelId: String,
+        val displayName: String,
+        val contextWindow: Int,
+        val exists: Boolean,
+        val isEnabled: Boolean
+    )
 
-        // 双通道：直连优先（聊天转发大多数走直连），失败再走代理兜底，保证同步与转发通道一致
-        // ★ v1.318.15 代理通道：服务商绑定了代理 → 先走绑定代理，再回落直连/旧代理开关
+    /** ★ v1.318.16 上游模型清单抓取结果 */
+    data class FetchResult(
+        val models: List<UpstreamModel> = emptyList(),
+        val error: String? = null,
+        val channel: String = ""
+    )
+
+    /**
+     * ★ v1.318.16 只「获取」上游模型清单，不入库（获取→手动测速→勾选→添加 的第一步）。
+     * 复用原同步的通道顺序（绑定代理 → 直连 → 代理）与响应解析（OpenAI data[] / Ollama models[]）。
+     */
+    suspend fun fetchUpstreamModels(database: Database, providerId: Long): FetchResult {
+        val provider = database.getProviderById(providerId) ?: return FetchResult(error = "服务商不存在")
+        val url = (provider.resolvedBaseUrl.trimEnd('/')) + "/v1/models"
         val clients = buildList {
             if (com.qitong.gateway.network.UpstreamClient.hasProxyForProvider(providerId)) {
                 add("绑定代理" to com.qitong.gateway.network.UpstreamClient.getClientForProvider(providerId, false, true))
@@ -441,7 +453,6 @@ private fun providerToMap(p: Provider) = mapOf(
             add("直连" to com.qitong.gateway.network.UpstreamClient.getClient(false))
             add("代理" to com.qitong.gateway.network.UpstreamClient.getClient(true))
         }
-
         var lastErr = "网络连接失败"
         for ((label, client) in clients) {
             val request = okhttp3.Request.Builder().url(url).get()
@@ -451,58 +462,98 @@ private fun providerToMap(p: Provider) = mapOf(
             val response = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching { client.newCall(request).execute() }.getOrNull()
             }
-            if (response == null) {
-                lastErr = "${label}通道请求失败（网络不通或超时）"
-                continue
-            }
+            if (response == null) { lastErr = "${label}通道请求失败（网络不通或超时）"; continue }
             val code = response.code
             val bodyStr = runCatching { response.body?.string() }.getOrNull() ?: ""
             response.close()
             if (!response.isSuccessful) {
                 lastErr = "${label}通道 HTTP $code：${httpStatusHint(code)}"
-                // 401/403 明确鉴权失败，换通道也一样，直接返回
-                if (code == 401 || code == 403) return SyncResult(0, lastErr)
+                if (code == 401 || code == 403) return FetchResult(error = lastErr)
                 continue
             }
             if (bodyStr.isBlank()) { lastErr = "${label}通道返回空响应"; continue }
-
-            // 解析：优先 OpenAI data[]，兼容 Ollama models[]
             return try {
                 val root = strictJson.parseToJsonElement(bodyStr).jsonObject
                 val data = root["data"]?.jsonArray ?: root["models"]?.jsonArray
-                if (data == null) {
-                    SyncResult(0, "返回格式无法识别（期望 OpenAI data[] 或 Ollama models[]），响应前200字符：${bodyStr.take(200)}")
-                } else {
-                    var count = 0
-                    for (item in data) {
-                        val obj = item.jsonObject
-                        val modelId = obj["id"]?.jsonPrimitive?.content ?: obj["name"]?.jsonPrimitive?.content ?: continue
-                        val display = obj["display_name"]?.jsonPrimitive?.content ?: obj["name"]?.jsonPrimitive?.content ?: modelId
-                        if (database.getModelByKey(providerId, modelId) == null) {
-                            // ★ v1.271 根因修复：上游 /v1/models 返回里提取真实 context_window，
-                            //   不再用 AiModel 默认值 4096（旧版 668 个模型全被 4096 占位值污染，
-                            //   导致长对话被硬截断、模型不断丢上文）。
-                            //   兼容 OpenAI 的 context_length / max_context_length / max_tokens 三种字段名。
-                            val ctxRaw = obj["context_window"]?.jsonPrimitive?.content
-                                ?: obj["context_length"]?.jsonPrimitive?.content
-                                ?: obj["max_context_length"]?.jsonPrimitive?.content
-                                ?: obj["max_tokens"]?.jsonPrimitive?.content
-                            val ctx = ctxRaw?.toIntOrNull()?.takeIf { it > 0 } ?: 4096
-                            database.addModel(AiModel(
-                                providerId = providerId, modelId = modelId,
-                                displayName = display, syncStatus = "Synced",
-                                contextWindow = ctx
-                            ))
-                            count++
-                        }
-                    }
-                    SyncResult(count)
+                    ?: return FetchResult(error = "返回格式无法识别（期望 OpenAI data[] 或 Ollama models[]），响应前200字符：${bodyStr.take(200)}")
+                val list = data.mapNotNull { item ->
+                    val obj = item.jsonObject
+                    val modelId = obj["id"]?.jsonPrimitive?.content ?: obj["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                    val display = obj["display_name"]?.jsonPrimitive?.content ?: obj["name"]?.jsonPrimitive?.content ?: modelId
+                    val ctxRaw = obj["context_window"]?.jsonPrimitive?.content
+                        ?: obj["context_length"]?.jsonPrimitive?.content
+                        ?: obj["max_context_length"]?.jsonPrimitive?.content
+                        ?: obj["max_tokens"]?.jsonPrimitive?.content
+                    val ctx = ctxRaw?.toIntOrNull()?.takeIf { it > 0 } ?: 4096
+                    val exist = database.getModelByKey(providerId, modelId)
+                    UpstreamModel(modelId, display, ctx, exist != null, exist?.isEnabled ?: false)
                 }
+                FetchResult(models = list, channel = label)
             } catch (e: Exception) {
-                SyncResult(0, "解析响应失败：${e.message?.take(100)}")
+                FetchResult(error = "解析响应失败：${e.message?.take(100)}")
             }
         }
-        return SyncResult(0, lastErr)
+        return FetchResult(error = lastErr)
+    }
+
+    /**
+     * ★ v1.318.16 按勾选批量添加模型（获取→测速→勾选→添加 的最后一步）。
+     * @param items 形如 [{modelId, displayName, contextWindow}]
+     * @return 实际新增数量与明细
+     */
+    fun addProviderModels(database: Database, providerId: Long, items: List<Map<String, Any?>>, user: com.qitong.gateway.model.User?): Map<String, Any?> {
+        val provider = database.getProviderById(providerId) ?: return mapOf("added" to 0, "error" to "服务商不存在")
+        var added = 0
+        val skipped = mutableListOf<String>()
+        for (it in items) {
+            val modelId = (it["modelId"] as? String)?.trim().orEmpty()
+            if (modelId.isBlank()) continue
+            if (database.getModelByKey(providerId, modelId) != null) { skipped.add(modelId); continue }
+            val display = (it["displayName"] as? String)?.takeIf { d -> d.isNotBlank() } ?: modelId
+            val ctx = (it["contextWindow"] as? Number)?.toInt()?.takeIf { c -> c > 0 } ?: 4096
+            val enabled = (it["isEnabled"] as? Boolean) ?: true
+            database.addModel(AiModel(
+                providerId = providerId, modelId = modelId, displayName = display,
+                syncStatus = "Synced", contextWindow = ctx, isEnabled = enabled,
+                // ★ v1.318.16 归属继承：同步/添加的模型跟服务商走同一归属，不再产出「无主私密」模型
+                ownerId = provider.ownerId,
+                isPublic = provider.isPublic || provider.ownerId == 0L,
+                useProxy = provider.ownerId != 0L
+            ))
+            added++
+        }
+        return mapOf(
+            "added" to added,
+            "skipped" to skipped,
+            "total" to items.size,
+            "by" to (user?.username ?: "system")
+        )
+    }
+
+    /**
+     * 同步服务商模型列表（调上游 /v1/models）
+     * ★ v1.166 修复「服务商无法获取模型」：直连优先+代理兜底双通道；区分 HTTP 状态码/网络异常/解析失败；
+     *   兼容 OpenAI data[] 与 Ollama models[] 两种返回格式；返回具体错误原因
+     * ★ v1.318.16 新增模型继承服务商归属（ownerId/isPublic），修「同步出来的 p数字 模型普通 key 看不到」
+     */
+    suspend fun syncProviderModels(database: Database, providerId: Long): SyncResult {
+        val provider = database.getProviderById(providerId) ?: return SyncResult(0, "服务商不存在")
+        val fetch = fetchUpstreamModels(database, providerId)
+        if (fetch.error != null) return SyncResult(0, fetch.error)
+        var count = 0
+        for (u in fetch.models) {
+            if (u.exists) continue
+            database.addModel(AiModel(
+                providerId = providerId, modelId = u.modelId,
+                displayName = u.displayName, syncStatus = "Synced",
+                contextWindow = u.contextWindow,
+                ownerId = provider.ownerId,
+                isPublic = provider.isPublic || provider.ownerId == 0L,
+                useProxy = provider.ownerId != 0L
+            ))
+            count++
+        }
+        return SyncResult(count)
     }
 
     private fun httpStatusHint(code: Int): String = when (code) {
@@ -530,6 +581,28 @@ private fun providerToMap(p: Provider) = mapOf(
                 "successCount" to it.successCount
             )
         }
+    }
+
+    /**
+     * ★ v1.318.16 对「上游清单里但还没入库」的模型做一次纯文本探针测速（不写 healthCache、不改模型、不落库）。
+     * 供「获取模型」弹窗里逐个手动测速用：先看谁通、再勾选谁入库。
+     */
+    suspend fun probeUpstreamModel(database: Database, providerId: Long, modelId: String): Map<String, Any?> {
+        val provider = database.getProviderById(providerId)
+            ?: return mapOf("modelId" to modelId, "providerId" to providerId, "isHealthy" to false, "msg" to "服务商不存在")
+        if (modelId.isBlank()) return mapOf("modelId" to modelId, "providerId" to providerId, "isHealthy" to false, "msg" to "模型名为空")
+        val temp = AiModel(providerId = providerId, modelId = modelId, displayName = modelId, syncStatus = "Probing")
+        val h = runCatching { GatewayScheduler.measureModel(temp, provider) }
+            .getOrElse { GatewayScheduler.ModelHealth(modelId, providerId, Long.MAX_VALUE, -1, 0.0, -1, 0, System.currentTimeMillis(), false, failReason = "探针异常") }
+        return mapOf(
+            "modelId" to modelId,
+            "providerId" to providerId,
+            "isHealthy" to h.isHealthy,
+            "ttftMs" to h.ttftMs,
+            "tps" to h.tps,
+            "totalMs" to h.totalMs,
+            "failReason" to h.failReason
+        )
     }
 
     /**
@@ -665,7 +738,7 @@ private fun providerToMap(p: Provider) = mapOf(
     fun getSpeedTestModels(database: Database, user: com.qitong.gateway.model.User?, scope: String = "ranked"): List<Map<String, Any?>> {
         val all = database.getModels()
         val visible = if (user?.role == "admin") all
-        else if (user != null) all.filter { m -> m.isPublic || m.ownerId == user.id }
+        else if (user != null) all.filter { m -> com.qitong.gateway.http.ModelVisibility.canSee(database, m, user.id, false) }
         else all.filter { it.isPublic }
         // ★ v1.277 测速页不再一股脑铺全部模型（669 行“未测过”没法看，老版是排行榜）：
         //   ranked（默认）= 有测速记录的（健康/失败）+ 已启用的，按 健康优先 → TPS 降序 → 耗时升序 排行
@@ -1296,7 +1369,7 @@ private fun providerToMap(p: Provider) = mapOf(
         val proxy = GatewayProxy(database)
         val allModels = database.getEnabledModels()
         val visibleModels = if (user?.role == "admin") allModels
-            else if (userId > 0) allModels.filter { it.isPublic || it.ownerId == userId }
+            else if (userId > 0) allModels.filter { com.qitong.gateway.http.ModelVisibility.canSee(database, it, userId, false) }
             else allModels.filter { it.isPublic }
         // ★ v1.166 大脑绑定（qtai-sj 专用配置）最高优先：用户绑定了大脑模型 → 无论是否喊人格名都优先用大脑模型
         // 对齐原APP：qtai-sj 专用配置（qtai_brain）决定 qtai-sj 用哪个模型，其次强制池，再活跃，最后智能路由

@@ -3452,9 +3452,19 @@ fun updateUserLogin(id: Long) {
         runCatching { stmt("ALTER TABLE models ADD COLUMN supports_tool INTEGER NOT NULL DEFAULT 0") }
         // ★ v1.173 模型按用户隐藏表（启动即建，防首次访问 no such table）
         runCatching { stmt("CREATE TABLE IF NOT EXISTS model_hidden (user_id INTEGER NOT NULL, model_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, model_id))") }
+        // ★ v1.318.16 一次性数据治理：历史「同步模型」入库时未写归属，产出 39 个 owner_id=0 && is_public=0
+        //   的「无主私密」已启用模型 —— 它们对管理员可见、对普通用户的 API Key 完全不可见（/v1/models 少一半）。
+        //   这里把它们标为公用（系统模型），让已有模型立刻恢复可见；只执行一次（gateway_config 打标）。
+        runCatching {
+            if (getConfig("migrate_v131816_sys_models_public", "0") != "1") {
+                stmt("UPDATE models SET is_public=1 WHERE owner_id=0 AND is_public=0 AND is_enabled=1")
+                setConfig("migrate_v131816_sys_models_public", "1")
+            }
+        }
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                Triple("v1.318.16", "获取模型→手动测速→勾选→添加；修 p数字模型普通 key 看不到", "①服务商「获取模型」流程重做（用户诉求：不要一键全灌）：服务商行新增「获取模型」按钮 → 调 POST /api/providers/{id}/fetch-models 只拉上游 /v1/models 清单不入库 → 弹窗里逐个或「全部测速（仅新模型）」(POST /api/providers/{id}/probe-model，纯探针不写健康缓存不落库) → 快速选择「只选测速通的」→ 「添加勾选的模型」(POST /api/providers/{id}/add-models)。已在库的模型标「已在库」不重复添加，测速通的自动勾上；老「一键同步」按钮保留为兼容入口。②根因修复 /v1/models「p数字 ID 有的不显示」：线上实测同一库管理员看到 57 条、普通用户的 Key 只看到 18 条 —— 39 个已启用模型是 owner_id=0 且 is_public=0 的「无主私密」状态（syncProviderModels 入库时没写归属，AiModel 默认 ownerId=0 / isPublic=false），而 /v1/models 与转发侧固定过滤 isPublic||ownerId==自己||authorized，把它们全部挡掉。③修法：新增 ModelVisibility 统一可见性判定（管理员全见 / 无属主请求全见 / 公用可见 / 私有仅属主与授权人 / **系统模型 owner_id=0 默认对全体用户可见**，可用 gateway_config system_model_visible=false 关掉回退严格口径），替换 8 处各自写死的过滤（/v1/models、主转发模型池、customAlias 反查、通道前缀反查、单模型测速鉴权、测速排行、测速页清单、沙箱 speedtest_rank、配置导出、AI 对话可见模型）；同步/批量添加新模型一律继承服务商归属（ownerId=provider.ownerId，isPublic=provider.isPublic||ownerId==0）。④一次性数据治理：启动迁移 migrateMultimodal 里把历史 owner_id=0 && is_public=0 的已启用模型标为公用（gateway_config migrate_v131816_sys_models_public 打标只跑一次）。⑤连带修复：测速与多通道探针原来固定用 sharedClient 直连，v1.318.15 的「绑定代理」根本没覆盖到它们（绑定代理的服务商一测速必超时失败），现全部统一走 UpstreamClient.getClientForProvider。"),
                 Triple("v1.318.15", "代理设置上线（HTTP/HTTPS/SOCKS5 + 绑定服务商多选）",
                     "①新增「代理设置」页（导航项 proxies，位于「智能体运维」分组）：可新建/编辑/启停/删除/测连通的出站代理，支持 HTTP · HTTPS · SOCKS5，可选填代理认证账号密码（保存后密码不回显，编辑留空保持原密码）。②绑定服务商多选：一个代理可同时勾选多个服务商，被绑定的服务商出站请求一律走该代理；同一服务商命中多条已启用代理时取 id 最小的那条；未勾选任何服务商则该代理不参与出站。③四条出站路径统一生效：主转发、调度大脑、连接预热、拉取服务商模型列表与测速全部走同一「按服务商→绑定代理」判定（UpstreamClient.getClientForProvider + 启动时注入的代理解析钩子），不再只有主转发走代理。④代理客户端按档案缓存为独立 OkHttpClient，构建时不再临时改写全局 currentConfig，杜绝并发下 A 服务商的代理套到 B 的请求上；代理变更后自动清缓存立即生效。⑤权限收紧：代理属基础设施敏感信息（地址/端口/账号），仅管理员可读可改可测，普通用户读到的代理列表为空。⑥服务商模型同步（/v1/models）：绑定了代理的服务商先走绑定代理，再回落直连与旧代理开关。"),
                 Triple("v1.318.14", "官网首页恢复 + 入口纯前端分流", "①问题根因：v1.313「页面层不再鉴权」把 get(\"/\") 直接改成返回 WebUi.devHtml()，官网首页 landingHtml() 从此无人调用成死代码，未登录访客也落进控制台壳，站长以为「官网没了/被和谐了」。②修复：新增显式路径 /landing 返回官网首页；get(\"/\") 改为返回 WebUi.portalHtml() 纯前端分流门户——localStorage 有 qt_token 就 location.replace('/admin')，没有就去 '/landing'。服务端依旧不做任何鉴权，完全遵守 v1.313 铁律（在拿不到身份的页面请求上做判断只会把管理员锁在门外）。③兜底：无 JS 环境时门户直接列出「进入控制台 / 查看官网首页」两个按钮，绝不白屏。④官网内容补齐：新增「MCP 工具对接」功能卡与「✅ 支持 MCP 对接」徽章，机器人接入卡片补写说明。⑤入口清单：/ 门户 · /landing 官网 · /admin 控制台 · /dev 开发者面板 · /app 用户壳 · /login 登录。"),
