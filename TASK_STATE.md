@@ -368,3 +368,33 @@
 
 ### 本轮新踩坑
 - 见 PITFALLS.md **A86**（sdcard 仓库 `reset --hard` 拖坏工作区）与 **A87**（jar mtime 比源码旧误报）
+
+---
+
+## ✅ v1.318.14（2026-12-28）官网首页恢复 + 入口纯前端分流
+
+### 起因
+练桐反馈「官网首页 和 SOCKS5 代理绑定服务商 多选绑定 节点 好像没了 是不是被和谐了」。取证后分成两件事：
+- **官网首页 = 真回归**：v1.313「页面层不再鉴权」把 `get("/")` 改成直接发 `WebUi.devHtml()`，`landingHtml()` 从此无人调用（死代码）。
+- **代理绑定服务商多选 + 节点 = Docker 版从未实现**：`Socks5SocketFactory` / `UpstreamClient.setProxy` 都在，但 `setProxy(` 全库 0 处调用；Git 查全历史（`-S'socks5'`、`-S'setProxy'`、`-S'proxyHost'`）全只命中 `a625fada`（v3.18.22 开源导入）。APP 端有（ProxyProfile + 关于页代理设置按钮）。
+
+### 本轮（A 阶段）实现
+| 文件 | 改动 |
+|---|---|
+| `WebUi.kt` | 新增 `portalHtml()` 纯前端分流门户（有 qt_token → /admin，无 → /landing，无 JS 时给两个按钮）；官网首页补「MCP 工具对接」卡片 + 「✅ 支持 MCP 对接」徐章；机器人卡片补说明 |
+| `Main.kt` | 新增 `get("/landing")` 返回 `WebUi.landingHtml()`；`get("/")` 改返回 `WebUi.portalHtml()`（仍零服务端鉴权，遵守 v1.313 铁律） |
+| `Models.kt` / `build.gradle.kts` | 1.318.13 → **1.318.14** |
+| `Database.kt` / `README.md` | 补 v1.318.14 更新日志 |
+
+### 验证
+- 编译 BUILD SUCCESSFUL 3m16s（EXIT=0）
+- 本地冒烟（/tmp/smoke131814，WEB_PORT=18094）：`/` 200 含 `location.replace`/title「綦桐AI网关」；`/landing` 200 8398B title「綦桐AI网关 · AI API 中转与管理平台」；`/admin` 200 634609B；`/api/status` version=1.318.14
+- JS 校验：`scripts/check_adminjs.py` 全通过；`tools/check_admin_js.py http://127.0.0.1:18094` 511119 字符通过
+- 线上：version=1.318.14、jar sha256 `6a40c78e...70874d0a` 双吻合、容器 healthy；线上 `/` 门户、`/landing` 200 8389
+
+### 发布数据
+- GitHub master `345659a`（本地 `f6d5154e`，tree `c1f381a4` 与远端一致）、tag `v1.318.14`、Release `500506989`
+- 四件套：`DockerQiTongGateway-v1.318.14-{src,jar,bundle}.zip` + `.sha256`
+
+### 下一步（B 阶段，待做）
+代理（HTTP/HTTPS/SOCKS5）绑定服务商多选 + 面板管理页，把 APP 的代理体系搬到 Docker 版。

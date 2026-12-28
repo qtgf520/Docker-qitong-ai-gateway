@@ -765,3 +765,15 @@
 - ssh 里 `python3 -c "...{'tag_name':'v1.318.13'}..."` 多层引号嵌套 → docker shell 层提前剥引号 → SyntaxError。
 - **稳做法**：本地写 `rel.py` + `rel_body.md` → scp 上服务器 → `ssh 'python3 /tmp/rel.py'`，脚本读 `/root/.git-credentials` 取 token，不回显。
 - Release 已存在时 API 返 422，从响应体重提 `"id"` 即可。
+
+## A89 · v1.313「页面层不鉴权」顺手把官网首页连带删掉了（v1.318.14）
+- `get("/")` 改成无条件 `devHtml()` 后，`WebUi.landingHtml()` 就没人调了 —— 代码还在、线上永远看不到（未登录访客也落进后台壳）。
+- 教训：改路由时必须 grep 被替掉的返回函数是否还有别的调用方；否则「死代码」= 「事实下线」。
+- 修法（保持铁律）：`/` 改成纯前端分流门户（localStorage 有 qt_token → /admin，无 → /landing），官网独立到 `/landing`。
+- 门户必须给无 JS 兜底按钮（两个 <a>），否则 JS 被禁用时白屏。
+- 自检：`curl -s / | grep -o '<title>[^<]*'` 与 `curl -s -o /dev/null -w '%{http_code} %{size_download}' /landing` 两个必看。
+
+## A90 · 代理能力「内核常在、入口从未接」（v1.318.14 排查结论）
+- `Socks5SocketFactory` / `UpstreamClient.setProxy` 均存在，但 `setProxy(` 全库 0 处调用 → `currentConfig` 永远 null → 模型表 `use_proxy` 空转。
+- 判「是不是被和谐」的正确姿势：`git log --all -S'<关键字>'` 看引入/删除提交——本次全只命中 `a625fada`（v3.18.22 开源导入），说明 Docker 版从未实现过，不是被删。
+- APP 端（v3.18.51）有：`GatewayViewModel.ProxyProfile`（HTTP/SOCKS5/VMESS/SS/VLESS）+ 关于页「代理设置」按钮 + 模型级「走代理」开关。
