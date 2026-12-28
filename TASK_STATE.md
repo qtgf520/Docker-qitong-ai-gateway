@@ -1,3 +1,37 @@
+## ✅ v1.318.16（获取模型→手动测速→勾选→添加；统一模型可见性修 p数字模型 key 看不到）
+> 记录时间：2026-12-29 02:40 / 线上已验证 healthy
+
+需求来源（v1.318.15 轮）：綦桐「下一个升级内容 服务商 获取模型 添加模型 我觉得可以 获取 并手动测速 选择添加到模型列表 然后 OpenAI 列表 p数字 ID 好像 有的不显示 需要你来优化一下 我睡觉了 直接部署你自己测试完」。
+
+### 排查结论（线上只读取证）
+- 线上库（/opt/qitong-gateway/data/gateway.db）：`models where is_enabled=1` 56 条，服务商 10 个启用。
+- 同一个库：管理员/owner=0 key 拉 `/v1/models` = **57 条**；普通 user 的 key = **18 条** ← 「有的 p数字 ID 不显示」的真根因。
+- `select owner_id,is_public,count(*) from models where is_enabled=1 group by 1,2` → **`0|0|39`、`0|1|17`**：39 个已启用模型是 `owner_id=0 && is_public=0` 的「无主私密」。
+- 成因：`AdminApi.syncProviderModels` 里 `database.addModel(AiModel(providerId=..., modelId=..., displayName=..., contextWindow=...))` 没写归属，AiModel 默认 `ownerId=0 / isPublic=false`；而 `/v1/models`、GatewayProxy 主转发、测速等 8 处都写死 `isPublic || ownerId==自己 || authorized` → 把这些模型全挡了。
+- 全部 provider 的 `custom_id` 均为空 → `chLabel = P{id}`；严格比对（extId 精确匹配）MISSING=0，证明不是 `customId` 前缀解析问题。
+- 附带发现：模型「隐藏」测试生效（对应 user 隐藏 1 条 → 57→58）；`system_model_visible=false` 对已迁移为公用的模型无影响（预期行为，只对未来无主模型生效）。
+
+### 本版落地
+- 新增 `http/ModelVisibility.kt`：统一可见性判定 `canSee(database, model, ownerId, isAdmin)`（管理员全见 / 无属主请求全见 / 公用可见 / 私有仅属主+授权人 / **系统模型 owner_id=0 默认对全体用户可见**，`gateway_config system_model_visible=false` 可关）；`systemModelsVisible()`。
+- 替换 8 处写死过滤：Main.kt `/v1/models`、单模型测速鉴权、`/api/speedtest/rank`、配置导出 models、`/api/gateway/*` 排行榜视图；GatewayProxy.kt 主转发模型池、customAlias 反查、通道前缀反查；AdminApi.kt 模型清单、`getSpeedTestModels`、AI 对话 visibleModels；sandbox/V155Ext2.kt speedtest_rank。
+- `AdminApi.kt`：抽出 `fetchUpstreamModels()`（只获取不入库，复用三通道：绑定代理→直连→代理；OpenAI data[] / Ollama models[]；解析 context_window 等）；`addProviderModels()` 按勾选批量添加（**归属继承** `ownerId=provider.ownerId`、`isPublic=provider.isPublic||ownerId==0`）；`syncProviderModels()` 改为复用 fetch 并继承归属；新增 `probeUpstreamModel()` 探针测速（不写 healthCache 不落库）。
+- `Main.kt` 新增 3 个端点：`POST /api/providers/{id}/fetch-models`、`POST /api/providers/{id}/probe-model`、`POST /api/providers/{id}/add-models`（均 `canManageResource(P_MANAGE, provider.ownerId)` 鉴权）。
+- `GatewayScheduler.kt`：`measureModel` 与 tool/多模态探针原来固定用 `sharedClient` 直连 → 改走 `UpstreamClient.getClientForProvider(provider.id, model.useProxy, true)`（修 v1.318.15 漏掉的测速通道）。
+- 启动迁移 `Database.migrateMultimodal()`：一次性把 `owner_id=0 && is_public=0 && is_enabled=1` 标为公用（`migrate_v131816_sys_models_public=1` 打标只跑一次）。
+- 前端：新建 `AdminJs11.kt`（`fetchProviderModels` / `fmRender` / `fmToggle` / `fmSelAll` / `fmQuickSel` / `fmProbe` / `fmProbeAll` / `fmAddSelected`，弹窗内「全部测速(仅新模型)」「只选测速通的」「添加勾选的模型」）；`WebUi.adminJs()` 拼接 AdminJs11；`AdminJs1.kt` 服务商行新增「获取模型」按钮（原「同步」保留为「一键同步」）。
+
+### 验证（真实输出）
+- `python3 scripts/check_adminjs.py` 全部通过（AdminJs11 8033 字符）；`python3 tools/check_admin_js.py http://127.0.0.1:18095` 真实页面拼接 **526929 字符** 通过
+- `BUILD SUCCESSFUL in 4m 9s` EXIT=0；产物 `build/libs/qitong-gateway-1.318.16-all.jar` 40698453B，sha256 `39effdd53e16b58a2c715f7a3d8db4bbec38edacc08cf4bc41b4402c9cff4234`
+- 本地冒烟（18095/18895，库副本 /tmp/smoke131816）：启动迁移后 `owner0 pub0 enabled` 39→**0**、`is_public=1 enabled` 17→**56**；普通 user key（13/19/24）`/v1/models` 18→**57 条** ✅；`fetch-models` 「获取到 7 个模型（其中 5 个已在库）」；`probe-model` 正常 183.0t/s 2487ms；`add-models` 添加 1 个 → `owner_id=0,is_public=1,is_enabled=1` ✅；普通用户 session 打这两个端点 → **403** ✅；隐藏模型过滤 57→58 生效 ✅
+- 线上：scp 40698453B 双端 sha256 吻合；`docker compose restart` → Started；`curl /api/status` → `version=1.318.16`（jar 复核 sha256 一致）；线上 `owner0 pub0 enabled`=0、普通 key 57 条；线上 fetch-models 200「获取到 7 个模型（其中 5 个已在库）」、probe-model 200「正常 104.0t/s 2947ms」（临时 session 用完即删）；线上 `/admin` 含 fetchProviderModels×2、fmAddSelected/fmProbeAll；`docker logs` 无 exception
+- Git：本地 commit `97fb54bd`（tree `8efbb9e7f28305582ec955144e1e640c60691665`）、tag `v1.318.16`（对象 9e5fc31c）；服务器中转 `git am --3way` → 远端 master `a7d525e`（tree 一致）；tag 推送成功；Release id=`501308043`
+- 备份：本版 10 个 `.bak` 落 `backup/`（含 GatewayScheduler.kt 与 WebUi.kt 后补），已清 125 个过期备份（7 天 / 同类只留 3），现备 88 个
+
+### 踩坑（写入 PITFALLS A92）
+- edit_file 替换 `Triple("v1.318.15", ...)` 头部时误把 v1.318.15 的 Triple 头吃掉 → 要恢复：grep 捕出 `getClientForProvider。"),` 后的行首缩进，再用「旧串+新增 Triple 头」整体替换，别只换半截。
+- 备份时机：GatewayScheduler.kt / WebUi.kt 是改完才想起备份 → 用 `git show HEAD:<path> > backup/备份_时间_v131816_<name>.bak` 补救（确保备份里是未改版本）。
+
 ## ✅ v1.318.15（代理设置上线：HTTP / HTTPS / SOCKS5 + 绑定服务商多选）
 > 记录时间：2026-12-28 17:37 / 线上已验证 healthy
 

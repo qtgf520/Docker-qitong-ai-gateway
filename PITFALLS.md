@@ -784,3 +784,16 @@
 - **`pkill -f` 会杀掉自己**：`pkill -f 'qitong-gateway-1.318.15-all.jar'` 的匹配串出现在该命令自身的命令行里，proot 下直接把自己打掉（`vpid 1: terminated with signal 15`）。改用 `ps -eo pid,args | grep X | grep -v grep | awk '{print $1}'` 再逐个 kill。
 - **代理解析钩子统一入口**：`UpstreamClient.getClientForProvider(providerId, useProxy, stream)` + Main 启动时注入 `setProxyResolver`；主转发/调度大脑/连接预热/拉服务商模型/测速全部走它，否则只有主转发走代理，用户体感「绑定没生效」。
 - **客户端构建不能再改全局**：旧 `getClientForProxy` 临时改 `currentConfig` 再还原，高并发会把 A 服务商的代理套到 B 请求。改成 `createClientWith(config)` 无副作用构建。
+
+## A92 · v1.318.16 「p数字模型有的不显示」的根因与通用教训
+- 现象：同库 `/v1/models`，管理员 57 条、普通 user key 只 18 条。查法不要先猜前缀解析，先跑
+  `select owner_id,is_public,count(*) from models where is_enabled=1 group by 1,2` —— 直接出 `0|0|39`。
+- 根因：同步入库 `addModel(AiModel(...))` 没传 ownerId/isPublic，AiModel 默认 `ownerId=0 / isPublic=false`，
+  而全站过滤写的是 `isPublic || ownerId==自己 || authorizedUsers` → 无主私密模型连普通用户都看不到（除了管理员和 owner<=0 的请求）。
+- 教训：凡是「新建对象」必须显式继承父对象归属（服务商→模型）。改前先用 SQL 商表看分布，不要凭代码猜。
+- 修法：统一 `ModelVisibility.canSee()` 一处判定 + 系统模型(owner_id=0)默认对全体用户可见（可配关闭）+ 数据一次性迁移。
+- 反向坑：写完 `system_model_visible=false` 再测发现条数不变，别当 bug —— 迁移已把 39 条标 is_public=1，开关只对未来的无主模型生效。
+- 第二条根因：`GatewayScheduler.measureModel` 与 tool/多模态探针原来固定用 `sharedClient`（直连），
+  上一版 v1.318.15 声称「测速也走绑定代理」实际没改到 → 上线后要逐条 grep 确认每条出站路径都用了 `getClientForProvider`。
+- 备份补救：改完才想起备份时，用 `git show HEAD:<path> > backup/备份_时间_vN_<name>.bak` 抓未改版，
+  不要复制当前文件（那备出来的是改后版，回滚时会带回改动）。
