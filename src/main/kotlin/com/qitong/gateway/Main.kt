@@ -147,6 +147,22 @@ fun main(args: Array<String>) {
     """.trimIndent())
 
     val database = Database(dbPath)
+    // ★ v1.318.15 代理绑定注入：UpstreamClient 通过该钩子查「该服务商绑定了哪个代理」，
+    //   主转发 / 测速 / 调度大脑 / 连接预热 四条出站路径共用同一判定。
+    runCatching {
+        com.qitong.gateway.network.UpstreamClient.setProxyResolver { providerId ->
+            database.findProxyForProvider(providerId)?.let { row ->
+                com.qitong.gateway.network.UpstreamClient.ProxyConfig(
+                    type = (row["type"] as? String) ?: "HTTP",
+                    host = (row["host"] as? String) ?: "",
+                    port = ((row["port"] as? Number)?.toInt()) ?: 0,
+                    username = (row["username"] as? String) ?: "",
+                    password = (row["password"] as? String) ?: "",
+                    enabled = true
+                )
+            }
+        }
+    }.onFailure { e -> System.err.println("[Gateway] 代理解析钩子注入失败: ${e.message}") }
     // ★ v1.232 P0-B Agent 运行持久化：挂载落盘 + 启动时把上次崩溃残留的 running 标记为 interrupted
     runCatching {
         com.qitong.gateway.http.AgentRunTracker.attach(database)
@@ -3372,6 +3388,99 @@ fun Application.moduleWeb(database: Database) {
                 )
             }
             AdminApi.ok(call, mapOf("nodes" to list, "mcpEnabled" to enabled), "ok")
+        }
+
+        // ===== ★ v1.318.15 代理配置（HTTP/HTTPS/SOCKS5）+ 绑定服务商多选 =====
+        get("/api/proxies") {
+            val u = call.requireAuth(database) ?: return@get
+            // ★ v1.318.15 代理属基础设施敏感信息（地址/端口/账号），仅管理员可读；普通用户只回空列表不泄露
+            val isAdmin = u.role == "admin"
+            val list = if (isAdmin) database.getProxyProfiles() else emptyList<Map<String, Any?>>()
+            // 服务商下拉候选（管理员全量 / 普通用户只看可见的）
+            val provs = AdminApi.getVisibleProviders(database, u).map { any ->
+                val m = any as? Map<*, *>
+                mapOf("id" to (m?.get("id") ?: 0L), "name" to (m?.get("name") ?: ""), "baseUrl" to (m?.get("baseUrl") ?: ""))
+            }
+            AdminApi.ok(call, mapOf("proxies" to list, "providers" to provs, "isAdmin" to isAdmin), "ok")
+        }
+        post("/api/proxies") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理代理", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val type = (body["type"]?.jsonPrimitive?.content?.trim().orEmpty()).ifBlank { "HTTP" }.uppercase()
+            val host = body["host"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val port = body["port"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
+            val username = body["username"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val passwordRaw = body["password"]?.jsonPrimitive?.content ?: "__KEEP__"
+            val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
+            // 绑定服务商：支持数组或逗号分隔字符串
+            val bindRaw = body["bindProviders"]?.toString() ?: ""
+            val bindIds = Regex("\\d+").findAll(bindRaw).map { it.value }.toList().distinct().joinToString(",")
+            val remark = body["remark"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (name.isBlank() || host.isBlank() || port <= 0) {
+                AdminApi.fail(call, "请填写代理名称、地址与端口", 400); return@post
+            }
+            if (type !in listOf("HTTP", "HTTPS", "SOCKS5", "SOCKS")) {
+                AdminApi.fail(call, "代理类型只支持 HTTP / HTTPS / SOCKS5", 400); return@post
+            }
+            val newId = database.saveProxyProfile(id, name, type, host, port, username, passwordRaw, enabled, bindIds, remark)
+            com.qitong.gateway.network.UpstreamClient.clearProxyCache()
+            database.addOpLog(u.id, u.username, if (id > 0) "编辑代理" else "新增代理",
+                "$name $type://$host:$port 绑定服务商=[${bindIds.ifBlank { "未绑定" }}]", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("id" to newId, "bindProviders" to bindIds), "代理已保存")
+        }
+        post("/api/proxies/delete") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理代理", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            if (id <= 0) { AdminApi.fail(call, "id 必填", 400); return@post }
+            database.deleteProxyProfile(id)
+            com.qitong.gateway.network.UpstreamClient.clearProxyCache()
+            database.addOpLog(u.id, u.username, "删除代理", "id=$id", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("id" to id), "代理已删除")
+        }
+        post("/api/proxies/toggle") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理代理", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
+            if (id <= 0) { AdminApi.fail(call, "id 必填", 400); return@post }
+            database.setProxyProfileEnabled(id, enabled)
+            com.qitong.gateway.network.UpstreamClient.clearProxyCache()
+            AdminApi.ok(call, mapOf("id" to id, "enabled" to enabled), if (enabled) "代理已启用" else "代理已停用")
+        }
+        post("/api/proxies/test") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员可测试代理", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+            val row = database.getProxyProfileRaw(id)
+            if (row == null) { AdminApi.fail(call, "代理不存在", 404); return@post }
+            val pCfg = com.qitong.gateway.network.UpstreamClient.ProxyConfig(
+                type = (row["type"] as? String) ?: "HTTP",
+                host = (row["host"] as? String) ?: "",
+                port = ((row["port"] as? Number)?.toInt()) ?: 0,
+                username = (row["username"] as? String) ?: "",
+                password = (row["password"] as? String) ?: "",
+                enabled = true
+            )
+            // 连通性探测：经代理请求一个轻量目标，能拿到 HTTP 响应即算通
+            val t0 = System.currentTimeMillis()
+            val probeUrl = body["url"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { "http://api.openai.com/" }
+            val result = runCatching {
+                val cli = com.qitong.gateway.network.UpstreamClient.getClientForProxy(pCfg, true)
+                val req = okhttp3.Request.Builder().url(probeUrl).head().build()
+                cli.newCall(req).execute().use { resp -> resp.code }
+            }
+            val ms = System.currentTimeMillis() - t0
+            result.fold(
+                onSuccess = { code -> AdminApi.ok(call, mapOf("reachable" to true, "httpCode" to code, "ms" to ms, "url" to probeUrl), "代理连通（HTTP $code，${ms}ms）") },
+                onFailure = { e -> AdminApi.fail(call, "代理不通：${e.message ?: e.javaClass.simpleName}（${ms}ms）", 200) }
+            )
         }
 
         // ===== 工作流（可做任何事的自动化：触发条件 -> 动作序列；qtai-sj 可创建/修改/执行） =====

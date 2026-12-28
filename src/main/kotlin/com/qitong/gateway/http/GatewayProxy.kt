@@ -1580,7 +1580,14 @@ val targetModel = usedList[idx]
             sanitizeRequestBody(bodyStr)
         }
 
-        val client = com.qitong.gateway.network.UpstreamClient.getClient(useProxy = targetModel.useProxy, stream = stream)
+        // ★ v1.318.15 代理接入：按服务商查绑定的代理档案；命中就用该代理的客户端，没命中沿用旧逻辑
+        //   v1.318.15 补充：改为调用统一入口 getClientForProvider（代理解析钩子在 Main 注入），
+        //   避免这里有第二份重复的 ProxyConfig 组装逻辑。
+        val client = runCatching {
+            com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, targetModel.useProxy, stream)
+        }.getOrElse {
+            com.qitong.gateway.network.UpstreamClient.getClient(useProxy = targetModel.useProxy, stream = stream)
+        }
         val uploadBytes = finalBody.toByteArray(Charsets.UTF_8).size.toLong()
 
         // ★ v1.318.9 【多 key 池改造】对齐用户需求「key 线路可以多线路同时连 / 上游卡了自动等待重试」

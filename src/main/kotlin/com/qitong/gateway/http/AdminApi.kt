@@ -433,10 +433,14 @@ private fun providerToMap(p: Provider) = mapOf(
         val url = (provider.resolvedBaseUrl.trimEnd('/')) + "/v1/models"
 
         // 双通道：直连优先（聊天转发大多数走直连），失败再走代理兜底，保证同步与转发通道一致
-        val clients = listOf(
-            "直连" to com.qitong.gateway.network.UpstreamClient.getClient(false),
-            "代理" to com.qitong.gateway.network.UpstreamClient.getClient(true)
-        )
+        // ★ v1.318.15 代理通道：服务商绑定了代理 → 先走绑定代理，再回落直连/旧代理开关
+        val clients = buildList {
+            if (com.qitong.gateway.network.UpstreamClient.hasProxyForProvider(providerId)) {
+                add("绑定代理" to com.qitong.gateway.network.UpstreamClient.getClientForProvider(providerId, false, true))
+            }
+            add("直连" to com.qitong.gateway.network.UpstreamClient.getClient(false))
+            add("代理" to com.qitong.gateway.network.UpstreamClient.getClient(true))
+        }
 
         var lastErr = "网络连接失败"
         for ((label, client) in clients) {
@@ -1319,7 +1323,7 @@ private fun providerToMap(p: Provider) = mapOf(
                 val chatPath = provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"
                 val finalBody = proxy.sanitizeRequestBody(requestBody.toString())
                     .replace("\"model\":\"qtai-sj\"", "\"model\":\"${targetModel.modelId}\"")
-                val client = com.qitong.gateway.network.UpstreamClient.getClient(targetModel.useProxy)
+                val client = com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, targetModel.useProxy, true)
                 val req = okhttp3.Request.Builder()
                     .url("$upstreamUrl$chatPath")
                     .post(finalBody.toByteArray(Charsets.UTF_8).toRequestBody(JSON_CT))

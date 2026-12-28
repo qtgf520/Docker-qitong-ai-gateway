@@ -219,7 +219,7 @@ object SmartDispatcher {
 
         return withContext(Dispatchers.IO) {
             try {
-                val client = com.qitong.gateway.network.UpstreamClient.getClient(useProxy = brainModel.useProxy)
+                val client = com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, brainModel.useProxy)
                     .newBuilder()
                     .connectTimeout(6, TimeUnit.SECONDS)
                     .readTimeout(12, TimeUnit.SECONDS)

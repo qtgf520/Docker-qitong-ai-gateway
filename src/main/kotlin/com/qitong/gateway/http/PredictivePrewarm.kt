@@ -205,7 +205,7 @@ object PredictivePrewarm {
             val path = provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"
             val url = "$base$path"
             // newBuilder 保留共享 connectionPool/dispatcher，仅收紧超时（5s 快速失败不阻塞）
-            val client = UpstreamClient.getClient(useProxy = model.useProxy)
+            val client = UpstreamClient.getClientForProvider(provider.id, model.useProxy)
                 .newBuilder()
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(5, TimeUnit.SECONDS)

@@ -801,6 +801,25 @@ class Database(private val dbPath: String) {
                     created_at INTEGER NOT NULL DEFAULT 0
                 )"""
             )
+            // ★ v1.318.15 代理配置表（HTTP/HTTPS/SOCKS5）
+            //   一个代理可绑定多个服务商（bind_providers 存逗号分隔的 provider id），
+            //   命中绑定的服务商请求自动走该代理；多个代理命中时按 id 升序取第一个启用项。
+            //   密钥字段 password 属敏感信息，接口返回时一律脱敏。
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS proxy_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL DEFAULT '',
+                    type TEXT NOT NULL DEFAULT 'HTTP',
+                    host TEXT NOT NULL DEFAULT '',
+                    port INTEGER NOT NULL DEFAULT 0,
+                    username TEXT NOT NULL DEFAULT '',
+                    password TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    bind_providers TEXT NOT NULL DEFAULT '',
+                    remark TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
             // 工作流（可做任何事的自动化：触发条件 -> 动作序列，qtai-sj 可创建/修改/执行）
             st.executeUpdate(
                 """CREATE TABLE IF NOT EXISTS workflows (
@@ -3436,6 +3455,8 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                Triple("v1.318.15", "代理设置上线（HTTP/HTTPS/SOCKS5 + 绑定服务商多选）",
+                    "①新增「代理设置」页（导航项 proxies，位于「智能体运维」分组）：可新建/编辑/启停/删除/测连通的出站代理，支持 HTTP · HTTPS · SOCKS5，可选填代理认证账号密码（保存后密码不回显，编辑留空保持原密码）。②绑定服务商多选：一个代理可同时勾选多个服务商，被绑定的服务商出站请求一律走该代理；同一服务商命中多条已启用代理时取 id 最小的那条；未勾选任何服务商则该代理不参与出站。③四条出站路径统一生效：主转发、调度大脑、连接预热、拉取服务商模型列表与测速全部走同一「按服务商→绑定代理」判定（UpstreamClient.getClientForProvider + 启动时注入的代理解析钩子），不再只有主转发走代理。④代理客户端按档案缓存为独立 OkHttpClient，构建时不再临时改写全局 currentConfig，杜绝并发下 A 服务商的代理套到 B 的请求上；代理变更后自动清缓存立即生效。⑤权限收紧：代理属基础设施敏感信息（地址/端口/账号），仅管理员可读可改可测，普通用户读到的代理列表为空。⑥服务商模型同步（/v1/models）：绑定了代理的服务商先走绑定代理，再回落直连与旧代理开关。"),
                 Triple("v1.318.14", "官网首页恢复 + 入口纯前端分流", "①问题根因：v1.313「页面层不再鉴权」把 get(\"/\") 直接改成返回 WebUi.devHtml()，官网首页 landingHtml() 从此无人调用成死代码，未登录访客也落进控制台壳，站长以为「官网没了/被和谐了」。②修复：新增显式路径 /landing 返回官网首页；get(\"/\") 改为返回 WebUi.portalHtml() 纯前端分流门户——localStorage 有 qt_token 就 location.replace('/admin')，没有就去 '/landing'。服务端依旧不做任何鉴权，完全遵守 v1.313 铁律（在拿不到身份的页面请求上做判断只会把管理员锁在门外）。③兜底：无 JS 环境时门户直接列出「进入控制台 / 查看官网首页」两个按钮，绝不白屏。④官网内容补齐：新增「MCP 工具对接」功能卡与「✅ 支持 MCP 对接」徽章，机器人接入卡片补写说明。⑤入口清单：/ 门户 · /landing 官网 · /admin 控制台 · /dev 开发者面板 · /app 用户壳 · /login 登录。"),
                 Triple("v1.318.13", "MCP 账号授权码打通 + 全站 MCP 管理 + 节点 MCP 标记", "①6 位账号授权码（新表 mcp_tokens）：网页个人中心一码通用——群里发「账号授权码 123456」即绑定登录，MCP 客户端填 Authorization: Bearer 123456 即按你的身份调用本站 MCP；支持生成/轮换/停用/删除，记录最近使用时间。旧的「QQ 绑定码」文案与一次性 5 分钟码保留兼容。②MCP 鉴权升级：两处 /mcp 端点（网关端口 18889 与 Web 端口）统一按 6 位授权码 → API Key → 会话 顺序解析身份；不带任何凭证改为「匿名只读降级」（可查询 tools/list 与只读工具，写/改类一律拒绝并提示怎么拿授权码），不再直接 401。③账号上下文自动注入：initialize 的 instructions、tools/list 与 tools/call 响应都附 _context（用户名/角色/余额/可用工具范围），外部 Agent 每次发话自动带上，不用再问「我是谁」。④工具清单按身份裁剪：匿名=只读且非管理员专属；普通用户去掉管理员专属；管理员全量。⑤后台 MCP 管理页重做：新增「本站 MCP 服务」卡片（管理开关一关全站拒绝、接入地址一键复制、工具总览四类计数、查看全部工具清单），新增「我的账号授权码」卡片（生成/轮换/停用/删除/最近使用），服务器列表加全选与批量启用/停用/删除。⑥首页节点卡片：标题加「本站支持 MCP 对接」徽章，每个节点行下都给出该节点的 MCP 地址（同域名 /mcp）可一键复制。⑦SandboxEngine 动态 MCP 工具（服务器名__工具名）此前落到 else 支被当成 user/read 放行，现显式提级 user/modify 与 mcp_call 口径一致。"),
                 Triple("v1.314.0", "调度大脑升级：会看战绩预判、不按速度乱切、返回体自己体检", "①真实战绩分档（根因）：原来只有总成功率，一个模型纯文本很稳、带 tools 就崩，总账被摊平看不出来。ModelUsageStats 现在按需求分档记录 toolCalls/toolOk、visionCalls/visionOk、audioCalls/audioOk，并单记 emptyReply（200 空回复）、truncated（finish_reason=length）、toolMiss（带工具没发起调用）。综合分也改成分档：工具请求里该档成功率占 70%、总成功率占 30%（样本≥3 才启用）。②返回体自判（新增 inspectResponse）：HTTP 200 不再等于成功。空回复、tool_choice=required 却没 tool_calls → 判硬失败，直接换下一个模型，绝不把假成功发给用户；tool_choice=auto 模型选择直接回答 → 只记软信号不打断；finish_reason=length → 记截断。连续 2 次语义失败自动撤销该模型 TOOL 实测位（degradeChannel），等探针复测恢复，避免它继续被当“能干活”。③切换护栏（新增 applyStickyGuard）：当前模型健康、满足本次能力、没连续失败时，挑战者综合分必须领先 ≥12 分（qtai_sj_switch_margin，可配）才允许换；当前模型该档成功率≥80% 时阈值自动再抬 50%——越稳越不折腾。日志打印保持/切换的真实分数对比，不再“快一点就换”。④大脑提示词加三条硬规则：标了 current 的模型稳定就继续用、禁止为 ttft 换人；toolCalls≥3 且 toolRate<0.5 的工具请求一律不选；emptyReply/truncated 多的只做最后备选。候选数据新增 toolRate/visionRate/emptyReply/truncated/toolMiss/current。⑤通道标记持久化（真 bug）：healthCache 是内存，管家补测出来的工具/图片通道位只 merge 不落盘，重启就没了（speed_history 只有全量测速才写）。新增 cap_channel_mask_v1 独立掩码配置，merge/degrade 后 15 秒节流落盘，启动 warmup 时与 speed_history 按位并集恢复。⑥巡检补测做到极致：工具通道不再看声明，池内缺位就真探（声明会骗人、探针不会）；新增图片通道复测（supportsVision 缺位即补一张 1x1 PNG 探针）；单轮补测上限默认 10 个（qtai_sj_steward_mask_probe_max），工具 6 小时、图片 24 小时各一套节流；巡检摘要分列工具/图片实测通过名单。⑦后台管家卡片新增：图片复测间隔、单轮补测上限、切换护栏开关、允许切换的最低分差。"),
@@ -4330,6 +4351,74 @@ Triple("v1.191", "说了不做根治（意图识别扩大 + 真执行才标完�
         stmt("DELETE FROM mcp_tokens WHERE owner_id=?", ownerId)
         return ensureMcpToken(ownerId, label)
     }
+
+    // ============ ★ v1.318.15 代理配置（HTTP/HTTPS/SOCKS5 + 绑定服务商） ============
+
+    fun getProxyProfiles(): List<Map<String, Any?>> =
+        query("SELECT * FROM proxy_profiles ORDER BY id").map { row ->
+            mapOf(
+                "id" to ((row["id"] as Number).toLong()),
+                "name" to (row["name"] as? String ?: ""),
+                "type" to (row["type"] as? String ?: "HTTP"),
+                "host" to (row["host"] as? String ?: ""),
+                "port" to ((row["port"] as? Number)?.toInt() ?: 0),
+                "username" to (row["username"] as? String ?: ""),
+                // 密码不外泄：只回传是否已设置
+                "hasPassword" to !(row["password"] as? String ?: "").isNullOrBlank(),
+                "enabled" to ((row["enabled"] as? Number)?.toInt() == 1),
+                "bindProviders" to (row["bind_providers"] as? String ?: ""),
+                "remark" to (row["remark"] as? String ?: ""),
+                "createdAt" to ((row["created_at"] as? Number)?.toLong() ?: 0)
+            )
+        }
+
+    /** 新增/编辑代理。password 传 "__KEEP__" 表示保持原密码不变（编辑时没重填密码） */
+    fun saveProxyProfile(
+        id: Long?, name: String, type: String, host: String, port: Int,
+        username: String, password: String, enabled: Boolean, bindProviders: String, remark: String
+    ): Long {
+        val now = System.currentTimeMillis()
+        if (id != null && id > 0) {
+            if (password == "__KEEP__") {
+                stmt(
+                    "UPDATE proxy_profiles SET name=?, type=?, host=?, port=?, username=?, enabled=?, bind_providers=?, remark=? WHERE id=?",
+                    name, type, host, port, username, if (enabled) 1 else 0, bindProviders, remark, id
+                )
+            } else {
+                stmt(
+                    "UPDATE proxy_profiles SET name=?, type=?, host=?, port=?, username=?, password=?, enabled=?, bind_providers=?, remark=? WHERE id=?",
+                    name, type, host, port, username, password, if (enabled) 1 else 0, bindProviders, remark, id
+                )
+            }
+            return id
+        }
+        stmt(
+            "INSERT INTO proxy_profiles (name,type,host,port,username,password,enabled,bind_providers,remark,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            name, type, host, port, username, password, if (enabled) 1 else 0, bindProviders, remark, now
+        )
+        return queryOne("SELECT id FROM proxy_profiles ORDER BY id DESC LIMIT 1") ?: 0
+    }
+
+    fun deleteProxyProfile(id: Long) { stmt("DELETE FROM proxy_profiles WHERE id=?", id) }
+    fun setProxyProfileEnabled(id: Long, enabled: Boolean) {
+        stmt("UPDATE proxy_profiles SET enabled=? WHERE id=?", if (enabled) 1 else 0, id)
+    }
+
+    /** 按服务商 id 找命中的代理（enabled=1 且 bind_providers 含该 id，按 id 升序第一个） */
+    fun findProxyForProvider(providerId: Long): Map<String, Any?>? {
+        if (providerId <= 0) return null
+        val rows = query("SELECT * FROM proxy_profiles WHERE enabled=1 ORDER BY id")
+        for (row in rows) {
+            val bind = (row["bind_providers"] as? String ?: "")
+            val ids = bind.split(",", " ").mapNotNull { it.trim().toLongOrNull() }
+            if (ids.contains(providerId)) return row
+        }
+        return null
+    }
+
+    /** 取单个代理的原始行（含明文密码，仅供服务端内部使用，禁止直接返回给前端） */
+    fun getProxyProfileRaw(id: Long): Map<String, Any?>? =
+        query("SELECT * FROM proxy_profiles WHERE id=?", id).firstOrNull()
 
 
     // ============ 工作流（可做任何事） ============

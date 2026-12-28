@@ -1372,5 +1372,120 @@ window.chBroadcast = function(){
  });
 };
 
+// ===== ★ v1.318.15 代理设置（HTTP / HTTPS / SOCKS5）+ 绑定服务商多选 =====
+var proxiesCache = [], proxiesProviders = [], proxiesIsAdmin = false;
+loaders.proxies = function(){
+ var box = $('view-proxies'); if(!box) return;
+ box.innerHTML = '<div class="card"><h3>🌐 代理设置 <span style="font-size:12px;color:var(--muted)">出站代理（HTTP / HTTPS / SOCKS5），可多选绑定服务商：被绑定的服务商请求一律走该代理</span></h3>' +
+  '<div class="action-bar"><button class="btn" onclick="proxyOpenEdit(0)">+ 新建代理</button>' +
+  '<button class="btn-ghost" onclick="loaders.proxies()">刷新</button>' +
+  '<span id="proxyHint" style="font-size:12px;color:var(--muted)">加载中…</span></div>' +
+  '<div id="proxyList"><div style="color:var(--muted);padding:16px">加载中…</div></div></div>' +
+  '<div class="card"><h3>📖 使用说明</h3><div style="font-size:12px;color:var(--muted);line-height:1.9">' +
+  '① 一个代理可同时绑定多个服务商（勾选即可）；同一服务商命中多条已启用代理时，取 id 最小的那条；<br>' +
+  '② 未勾选任何服务商 = 该代理不参与出站，仅保存备用；<br>' +
+  '③ 代理停用后绑定关系保留，重新启用即恢复；<br>' +
+  '④ 账号密码只用于代理认证，密码保存后不回显，编辑时留空表示保持原密码不变。</div></div>';
+ api('/api/proxies').then(function(r){
+  if(!r || r.code !== 0){ var b=$('proxyList'); if(b) b.innerHTML = '<div style="color:var(--red);padding:16px">'+esc((r&&r.msg)||'加载失败')+'</div>'; return; }
+  var d = r.data || {};
+  proxiesCache = d.proxies || [];
+  proxiesProviders = d.providers || [];
+  proxiesIsAdmin = !!d.isAdmin;
+  proxyRenderList();
+ });
+};
+// 渲染代理列表
+function proxyRenderList(){
+ var el = $('proxyList'); if(!el) return;
+ var hint = $('proxyHint'); if(hint) hint.textContent = '共 ' + proxiesCache.length + ' 条代理 · 服务商 ' + proxiesProviders.length + ' 个';
+ if(!proxiesCache.length){ el.innerHTML = '<div style="color:var(--muted)">还没有代理。点「+ 新建代理」添加 HTTP / HTTPS / SOCKS5 代理，并勾选要绑定走代理的服务商。</div>'; return; }
+ var pmap = {}; proxiesProviders.forEach(function(p){ pmap[String(p.id)] = p.name || ('#'+p.id); });
+ var rows = proxiesCache.map(function(p){
+  var ids = String(p.bindProviders || '').split(',').filter(function(x){ return x.trim(); });
+  var tags = ids.length ? ids.map(function(i){ return '<span class="badge blue" style="margin:1px 2px">'+esc(pmap[i.trim()] || ('#'+i.trim()))+'</span>'; }).join('') : '<span class="badge gray">未绑定</span>';
+  return '<tr>' +
+   '<td><b>'+esc(p.name)+'</b>' + (p.remark?'<div style="font-size:11px;color:var(--muted)">'+esc(p.remark)+'</div>':'') + '</td>' +
+   '<td><span class="badge purple">'+esc(p.type)+'</span></td>' +
+   '<td style="font-size:12px">'+esc(p.host)+':'+esc(p.port) + (p.username?'<div style="font-size:11px;color:var(--muted)">账号 '+esc(p.username)+(p.hasPassword?' · 已设密码':'')+'</div>':'') + '</td>' +
+   '<td>' + tags + '</td>' +
+   '<td>' + (p.enabled?'<span class="badge green">启用</span>':'<span class="badge gray">停用</span>') + '</td>' +
+   '<td style="white-space:nowrap">' +
+    '<button class="btn-ghost btn-sm" onclick="proxyTest('+p.id+')">测连通</button> ' +
+    '<button class="btn-ghost btn-sm" onclick="proxyToggle('+p.id+','+(p.enabled?'false':'true')+')">'+(p.enabled?'停用':'启用')+'</button> ' +
+    '<button class="btn-ghost btn-sm" onclick="proxyOpenEdit('+p.id+')">编辑</button> ' +
+    '<button class="btn-ghost btn-sm" style="color:var(--red)" onclick="proxyDel('+p.id+')">删</button></td></tr>';
+ }).join('');
+ el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>代理</th><th>类型</th><th>地址</th><th>绑定服务商</th><th>状态</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+}
+// 新建 / 编辑弹窗（服务商多选复选框）
+window.proxyOpenEdit = function(id){
+ var p = null;
+ for(var i=0;i<proxiesCache.length;i++){ if(Number(proxiesCache[i].id) === Number(id)) p = proxiesCache[i]; }
+ var bound = p ? String(p.bindProviders||'').split(',').map(function(x){ return x.trim(); }).filter(function(x){ return x; }) : [];
+ var checks = proxiesProviders.length ? proxiesProviders.map(function(pv){
+   var on = bound.indexOf(String(pv.id)) >= 0;
+   return '<label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;margin:2px 14px 2px 0">' +
+    '<input type="checkbox" class="proxy-prov" value="'+pv.id+'"'+(on?' checked':'')+(proxiesIsAdmin?'':' disabled')+'> ' +
+    esc(pv.name||('#'+pv.id)) + '<span style="font-size:11px;color:var(--muted)">#'+pv.id+'</span></label>';
+ }).join('') : '<span style="font-size:12px;color:var(--muted)">暂无服务商，先到「服务商」页添加</span>';
+ var types = ['HTTP','HTTPS','SOCKS5'];
+ var curType = p ? String(p.type||'HTTP').toUpperCase() : 'HTTP';
+ var typeOpts = types.map(function(t){ return '<option value="'+t+'"'+(curType===t?' selected':'')+'>'+t+'</option>'; }).join('');
+ openModal(p ? ('编辑代理 · '+p.name) : '新建代理',
+  '<div class="form-row"><label>代理名称 *</label><input id="pxName" class="input" value="'+esc(p?p.name:'')+'" placeholder="如：香港线路1"></div>' +
+  '<div class="form-row"><label>代理类型</label><select id="pxType" class="input">'+typeOpts+'</select></div>' +
+  '<div class="form-row"><label>代理地址 *</label><input id="pxHost" class="input" value="'+esc(p?p.host:'')+'" placeholder="127.0.0.1 或 proxy.example.com"></div>' +
+  '<div class="form-row"><label>端口 *</label><input id="pxPort" class="input" type="number" value="'+esc(p?p.port:'')+'" placeholder="1080 / 8080"></div>' +
+  '<div class="form-row"><label>账号（可选）</label><input id="pxUser" class="input" value="'+esc(p?p.username:'')+'" placeholder="代理认证用户名"></div>' +
+  '<div class="form-row"><label>密码（可选）</label><input id="pxPass" class="input" type="password" value="" placeholder="'+(p&&p.hasPassword?'已设置，留空表示不修改':'代理认证密码')+'"></div>' +
+  '<div class="form-row"><label>绑定服务商（多选，绑定后该服务商请求走此代理）</label>' +
+   '<div style="display:flex;flex-wrap:wrap;max-height:180px;overflow:auto;padding:6px;border:1px solid var(--border);border-radius:8px">'+checks+'</div></div>' +
+  '<div class="form-row"><label><input type="checkbox" id="pxEnabled"'+(p&&!p.enabled?'':' checked')+'> 启用该代理</label></div>' +
+  '<div class="form-row"><label>备注（可选）</label><input id="pxRemark" class="input" value="'+esc(p?p.remark:'')+'" placeholder="例如：只给某服务商走"></div>',
+  function(){ proxySave(p ? Number(p.id) : 0, p && p.hasPassword); }, {});
+};
+// 保存代理
+function proxySave(id, hasPwd){
+ var name = $('pxName').value.trim(), host = $('pxHost').value.trim(), port = Number($('pxPort').value || 0);
+ if(!name || !host || port <= 0){ toast('请填写代理名称、地址与端口', false); return; }
+ var ids = [];
+ document.querySelectorAll('.proxy-prov:checked').forEach(function(x){ ids.push(Number(x.value)); });
+ var passRaw = $('pxPass').value;
+ var pass = (hasPwd && !passRaw) ? '__KEEP__' : passRaw;
+ api('/api/proxies', { method:'POST', body: {
+   id: id, name: name, type: $('pxType').value, host: host, port: port,
+   username: $('pxUser').value.trim(), password: pass,
+   enabled: $('pxEnabled').checked, bindProviders: ids.join(','), remark: $('pxRemark').value.trim()
+ } }).then(function(r){
+  toast(r.msg||'', r.code===0);
+  if(r.code===0){ closeModal(); loaders.proxies(); }
+ });
+}
+// 启停 / 删除 / 连通性测试
+window.proxyToggle = function(id, enabled){
+ api('/api/proxies/toggle', { method:'POST', body:{ id: id, enabled: enabled } }).then(function(r){
+  toast(r.msg||'', r.code===0); if(r.code===0) loaders.proxies();
+ });
+};
+window.proxyDel = function(id){
+ if(!confirm('确认删除该代理？绑定关系会一并解除。')) return;
+ api('/api/proxies/delete', { method:'POST', body:{ id: id } }).then(function(r){
+  toast(r.msg||'', r.code===0); if(r.code===0) loaders.proxies();
+ });
+};
+window.proxyTest = function(id){
+ toast('正在测试代理连通…', true);
+ api('/api/proxies/test', { method:'POST', body:{ id: id }, timeout: 25000 }).then(function(r){
+  if(r && r.code === 0){
+   var d = r.data || {};
+   toast((r.msg||'代理连通') + '（' + (d.ms||0) + 'ms）', true);
+  } else {
+   toast((r && r.msg) || '代理不通', false);
+  }
+ });
+};
+// ★ proxypart-end
+
 """
 }

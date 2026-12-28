@@ -29,7 +29,13 @@ object UpstreamClient {
         val isValid: Boolean get() = enabled && host.isNotBlank() && port > 0
     }
 
-    private fun createClient(): OkHttpClient {
+    private fun createClient(): OkHttpClient = createClientWith(currentConfig)
+
+    /**
+     * ★ v1.318.15 无副作用版客户端构建：显式传入代理配置，不再临时改写全局 currentConfig。
+     * 旧写法在 build 时先把 currentConfig 换成 cfg 再还原，高并发下其它线程会读到别人的代理配置。
+     */
+    private fun createClientWith(config: ProxyConfig?): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)   // ★ v1.166 连接超时 60→8s：provider 网络不通立即切下一个，杜绝"发出去卡60秒"
             .readTimeout(60, TimeUnit.SECONDS)    // ★ v1.166 读超时 120→60s：流式长思考兜底；非流式走 clientShort 20s 快速失败
@@ -43,7 +49,6 @@ object UpstreamClient {
                 maxRequestsPerHost = 200
             })
 
-        val config = currentConfig
         if (config != null && config.isValid) {
             when (config.type.uppercase()) {
                 "HTTP", "HTTPS" -> {
@@ -95,6 +100,58 @@ object UpstreamClient {
     }
 
     fun getCurrentProxy(): ProxyConfig? = currentConfig
+
+    // ============ ★ v1.318.15 按代理档案构建客户端（绑定服务商多选走代理） ============
+    //   背景：老版只有 setProxy 一个全局开关，全库 0 处调用 → 代理能力空转。
+    //   现在按「代理档案」构建独立 OkHttpClient 并按 key 缓存；调用方用 getClientForProxy()。
+    private val profileClients = java.util.concurrent.ConcurrentHashMap<String, OkHttpClient>()
+
+    /** 由代理参数构建 key（不含密码明文，用 hashCode 参与区分） */
+    private fun profileKey(cfg: ProxyConfig): String =
+        "${cfg.type.uppercase()}|${cfg.host}|${cfg.port}|${cfg.username}|${cfg.password.hashCode()}"
+
+    /** 按代理配置取客户端（命中缓存复用；无效配置返回直连客户端） */
+    fun getClientForProxy(cfg: ProxyConfig?, stream: Boolean = true): OkHttpClient {
+        if (cfg == null || !cfg.isValid) return getClient(false, stream)
+        val key = profileKey(cfg)
+        val base = profileClients.getOrPut(key) {
+            createClientWith(cfg)
+        }
+        if (stream) return base
+        // 非流式：派生一个读写超时较短的子客户端（只改超时，代理设置原样继承）
+        return runCatching {
+            base.newBuilder().readTimeout(20, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build()
+        }.getOrDefault(base)
+    }
+
+    /** 清空代理客户端缓存（代理配置变更时调用） */
+    fun clearProxyCache() { profileClients.clear() }
+
+    /**
+     * ★ v1.318.15 代理解析钩子：启动时由 Main 注入（读 proxy_profiles 找该服务商绑定的代理）。
+     * 放在这里是为了让「测速 / 大脑 / 预热 / 主转发」四条出站路径共用同一套判定，
+     * 不至于只有主转发走代理、其它路径直连（那样用户会以为代理没生效）。
+     */
+    @Volatile
+    private var proxyResolver: ((Long) -> ProxyConfig?)? = null
+
+    fun setProxyResolver(resolver: (Long) -> ProxyConfig?) { proxyResolver = resolver }
+
+    /**
+     * 统一入口：按服务商 id 命中绑定代理就用代理客户端，没命中按模型 useProxy 旧开关回落。
+     * @param providerId 服务商 id（<=0 时直接按 useProxy 回落）
+     */
+    fun getClientForProvider(providerId: Long, useProxy: Boolean, stream: Boolean = true): OkHttpClient {
+        val cfg = runCatching { if (providerId > 0) proxyResolver?.invoke(providerId) else null }.getOrNull()
+        return if (cfg != null && cfg.isValid) getClientForProxy(cfg, stream)
+        else getClient(useProxy, stream)
+    }
+
+    /** 该服务商是否真的绑定了可用代理（用于 UI/日志区分「走代理」与「回落直连」） */
+    fun hasProxyForProvider(providerId: Long): Boolean {
+        val cfg = runCatching { if (providerId > 0) proxyResolver?.invoke(providerId) else null }.getOrNull()
+        return cfg != null && cfg.isValid
+    }
 
     private var directClient: OkHttpClient = createDirectClient()
 
