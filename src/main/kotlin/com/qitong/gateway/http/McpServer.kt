@@ -29,16 +29,29 @@ object McpServer {
     /**
      * 处理一条 MCP JSON-RPC 请求。
      * @param body 原始 JSON-RPC 请求体
-     * @param userId 调用者用户ID（0=未认证）
+     * @param userId 调用者用户ID（0=未认证/匿名）
      * @param isAdmin 是否管理员
+     * @param anonymous 匿名（未携带授权码）= 只读降级模式
+     * @param accountLabel 授权码标签（便于日志定位哪个码在调）
      * @return JSON-RPC 响应字符串
      */
-    fun handle(database: Database, body: String, userId: Long, isAdmin: Boolean): String {
+    fun handle(
+        database: Database,
+        body: String,
+        userId: Long,
+        isAdmin: Boolean,
+        anonymous: Boolean = userId <= 0L,
+        accountLabel: String = ""
+    ): String {
         // ★ v1.264 用 org.json 解析（项目内通用且已验证可靠；kotlinx JsonObject 索引在部分版本有坑）
         val rootObj = try {
             JSONObject(body)
         } catch (e: Exception) {
             return errorJson(null, -32700, "Parse error: ${e.message}")
+        }
+        // ★ v1.318.13 后台 MCP 管理开关：全局关闭时直接拒绝，避免外部随意对接
+        if (runCatching { database.getConfig("mcp_server_enabled", "true").toBoolean() }.getOrDefault(true) == false) {
+            return errorJson(null, -32003, "MCP 服务已由管理员关闭：请到后台「MCP 工具 → 管理开关」重新启用后再对接")
         }
         val idStr = if (rootObj.has("id") && !rootObj.isNull("id")) rootObj.opt("id").toString() else null
         val idNum = idStr?.toLongOrNull()
@@ -62,12 +75,16 @@ object McpServer {
                         put("name", JsonPrimitive(SERVER_NAME))
                         put("version", JsonPrimitive(SERVER_VERSION))
                     })
+                    // ★ v1.318.13 账号上下文自动注入：外部 Agent 握手即拿到身份/权限/额度摘要，
+                    //   之后每次发话都不必再自己问一遍「我是谁、能干什么」（对齐 APP 端体验）
+                    put("instructions", JsonPrimitive(accountContext(database, userId, isAdmin, anonymous, accountLabel)))
                 })
                 // ★ 通知类（客户端握手后发的 notifications/initialized）：无需响应体
                 "notifications/initialized", "initialized" -> ""
-                // ★ 工具清单
+                // ★ 工具清单（按身份裁剪：匿名只给只读，普通用户去掉 admin 专属，管理员全量）
                 "tools/list" -> resultJson(id, buildJsonObject {
-                    put("tools", toolsArray())
+                    put("tools", toolsArray(isAdmin, anonymous))
+                    put("_context", JsonPrimitive(accountContext(database, userId, isAdmin, anonymous, accountLabel)))
                 })
                 // ★ 工具调用
                 "tools/call" -> {
@@ -77,7 +94,15 @@ object McpServer {
                     if (toolName.isBlank()) {
                         errorJson(id, -32602, "Invalid params: missing tool name")
                     } else {
-                        val resultText = callTool(database, toolName, argsObj, userId, isAdmin)
+                        // ★ v1.318.13 匿名（不带 key 的 6 位授权码）只读降级：
+                        //   允许只读查询，写/改类工具一律拒绝并给出明确提示
+                        val resultText = if (anonymous && !isReadOnlyTool(toolName)) {
+                            "⛔ 匿名访问仅支持只读查询：工具 $toolName 属于写/改类操作。\n" +
+                                "请先在后台「个人中心 → 账号授权码」生成 6 位授权码，再以 " +
+                                "Authorization: Bearer <授权码> 调用即可获得该账号权限。"
+                        } else {
+                            callTool(database, toolName, argsObj, userId, isAdmin)
+                        }
                         resultJson(id, buildJsonObject {
                             put("content", buildJsonArray {
                                 add(buildJsonObject {
@@ -86,6 +111,9 @@ object McpServer {
                                 })
                             })
                             put("isError", JsonPrimitive(resultText.startsWith("❌") || resultText.startsWith("⛔")))
+                            // ★ v1.318.13 每次发话自动带上账号上下文（用户/角色/额度摘要），
+                            //   让外部 Agent 不必额外发问就知道当前以谁的身份在操作
+                            put("_context", JsonPrimitive(accountContext(database, userId, isAdmin, anonymous, accountLabel)))
                         })
                     }
                 }
@@ -101,8 +129,9 @@ object McpServer {
         }
     }
 
-    /** 把 SandboxEngine 的 KNOWLEDGE_JSON 转成 MCP tools 数组（含 inputSchema） */
-    private fun toolsArray(): JsonArray {
+    /** 把 SandboxEngine 的 KNOWLEDGE_JSON 转成 MCP tools 数组（含 inputSchema）
+     *  ★ v1.318.13 按身份裁剪：匿名=仅只读；普通用户=去掉 admin 专属；管理员=全量 */
+    private fun toolsArray(isAdmin: Boolean = true, anonymous: Boolean = false): JsonArray {
         return try {
             // 复用沙盒能力清单（内置函数 + 插件工具）
             val knowledge = JSONArray(SandboxEngineAccess.knowledgeJson())
@@ -115,6 +144,10 @@ object McpServer {
                 val desc = f.optString("desc", "")
                 val risk = f.optString("risk_level", "read")
                 val perm = f.optString("permission", "user")
+                // ★ v1.318.13 权限裁剪（避免把用不了的工具暴露给外部 Agent，省 token 也不误导）
+                if (anonymous && risk != "read") continue
+                if (anonymous && perm == "admin") continue
+                if (!isAdmin && perm == "admin") continue
                 val paramsArr = f.optJSONArray("params") ?: JSONArray()
                 // 组装 inputSchema
                 val props = buildJsonObject {
@@ -147,6 +180,51 @@ object McpServer {
             JsonArray(tools)
         } catch (e: Exception) {
             JsonArray(emptyList())
+        }
+    }
+
+    /** ★ v1.318.13 匿名只读判定：工具是否属于「只读」类（读能力清单里的 risk_level=read） */
+    private fun isReadOnlyTool(toolName: String): Boolean {
+        return try {
+            val knowledge = JSONArray(SandboxEngineAccess.knowledgeJson())
+            for (i in 0 until knowledge.length()) {
+                val f = knowledge.optJSONObject(i) ?: continue
+                if (f.optString("function_name", "") == toolName) {
+                    // 匿名只读 = 风险级 read 且非管理员专属
+                    return f.optString("risk_level", "read") == "read" &&
+                        f.optString("permission", "user") != "admin"
+                }
+            }
+            false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * ★ v1.318.13 账号上下文摘要（每次发话自动带上）
+     * 外部 Agent 拿到 tools/call 或 tools/list 响应即可知道当前身份、角色、额度，
+     * 不必再额外发一轮「我是谁 / 我还剩多少钱」。
+     */
+    private fun accountContext(database: Database, userId: Long, isAdmin: Boolean, anonymous: Boolean, accountLabel: String): String {
+        return try {
+            // ★ 注意：这里必须是 if...else 表达式（try 的最后一个表达式即返回值）。
+            //   早前写成「if(...){ "..." } 后面接其他语句」会把字符串丢弃，匿名仍输出登录态上下文（v1.318.13 冒烟实测抓到）。
+            if (anonymous || userId <= 0L) {
+                "当前为匿名只读访问（未携带账号授权码或 API Key）：仅可调用只读查询工具。" +
+                    "如需写入/管理能力，请在后台「个人中心 → 账号授权码」生成 6 位码，" +
+                    "并以 Authorization: Bearer <6位码> 调用。"
+            } else {
+                val u = database.getUserById(userId)
+                val name = u?.username ?: ("uid$userId")
+                val role = u?.role ?: (if (isAdmin) "admin" else "user")
+                val bal = "%.2f".format(database.getUserBalance(userId))
+                val labelPart = if (accountLabel.isNotBlank()) "（授权码标签：$accountLabel）" else ""
+                "账号上下文：用户 $name（uid=$userId，角色=$role，余额 ¥$bal）$labelPart。" +
+                    "权限范围：${if (isAdmin) "全部工具（管理员）" else "普通用户可用工具（不含管理员专属）"}。"
+            }
+        } catch (e: Exception) {
+            "账号上下文：uid=$userId（${if (isAdmin) "管理员" else "普通用户"}）"
         }
     }
 

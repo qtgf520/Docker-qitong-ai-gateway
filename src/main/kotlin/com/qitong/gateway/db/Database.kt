@@ -788,6 +788,19 @@ class Database(private val dbPath: String) {
                     created_at INTEGER NOT NULL
                 )"""
             )
+            // ★ v1.318.13 MCP 授权令牌（用户 6 位授权码 → 外部 Agent 凭此以该身份调用网关 MCP）
+            //   语义：code 6 位数字，owner_id 归属用户，label 备注（如「Claude Desktop」），
+            //        enabled 启用态，last_used_at 最近使用，created_at 创建时间。
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS mcp_tokens (
+                    code TEXT PRIMARY KEY,
+                    owner_id INTEGER NOT NULL DEFAULT 0,
+                    label TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_used_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
             // 工作流（可做任何事的自动化：触发条件 -> 动作序列，qtai-sj 可创建/修改/执行）
             st.executeUpdate(
                 """CREATE TABLE IF NOT EXISTS workflows (
@@ -3423,6 +3436,7 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                Triple("v1.318.13", "MCP 账号授权码打通 + 全站 MCP 管理 + 节点 MCP 标记", "①6 位账号授权码（新表 mcp_tokens）：网页个人中心一码通用——群里发「账号授权码 123456」即绑定登录，MCP 客户端填 Authorization: Bearer 123456 即按你的身份调用本站 MCP；支持生成/轮换/停用/删除，记录最近使用时间。旧的「QQ 绑定码」文案与一次性 5 分钟码保留兼容。②MCP 鉴权升级：两处 /mcp 端点（网关端口 18889 与 Web 端口）统一按 6 位授权码 → API Key → 会话 顺序解析身份；不带任何凭证改为「匿名只读降级」（可查询 tools/list 与只读工具，写/改类一律拒绝并提示怎么拿授权码），不再直接 401。③账号上下文自动注入：initialize 的 instructions、tools/list 与 tools/call 响应都附 _context（用户名/角色/余额/可用工具范围），外部 Agent 每次发话自动带上，不用再问「我是谁」。④工具清单按身份裁剪：匿名=只读且非管理员专属；普通用户去掉管理员专属；管理员全量。⑤后台 MCP 管理页重做：新增「本站 MCP 服务」卡片（管理开关一关全站拒绝、接入地址一键复制、工具总览四类计数、查看全部工具清单），新增「我的账号授权码」卡片（生成/轮换/停用/删除/最近使用），服务器列表加全选与批量启用/停用/删除。⑥首页节点卡片：标题加「本站支持 MCP 对接」徽章，每个节点行下都给出该节点的 MCP 地址（同域名 /mcp）可一键复制。⑦SandboxEngine 动态 MCP 工具（服务器名__工具名）此前落到 else 支被当成 user/read 放行，现显式提级 user/modify 与 mcp_call 口径一致。"),
                 Triple("v1.314.0", "调度大脑升级：会看战绩预判、不按速度乱切、返回体自己体检", "①真实战绩分档（根因）：原来只有总成功率，一个模型纯文本很稳、带 tools 就崩，总账被摊平看不出来。ModelUsageStats 现在按需求分档记录 toolCalls/toolOk、visionCalls/visionOk、audioCalls/audioOk，并单记 emptyReply（200 空回复）、truncated（finish_reason=length）、toolMiss（带工具没发起调用）。综合分也改成分档：工具请求里该档成功率占 70%、总成功率占 30%（样本≥3 才启用）。②返回体自判（新增 inspectResponse）：HTTP 200 不再等于成功。空回复、tool_choice=required 却没 tool_calls → 判硬失败，直接换下一个模型，绝不把假成功发给用户；tool_choice=auto 模型选择直接回答 → 只记软信号不打断；finish_reason=length → 记截断。连续 2 次语义失败自动撤销该模型 TOOL 实测位（degradeChannel），等探针复测恢复，避免它继续被当“能干活”。③切换护栏（新增 applyStickyGuard）：当前模型健康、满足本次能力、没连续失败时，挑战者综合分必须领先 ≥12 分（qtai_sj_switch_margin，可配）才允许换；当前模型该档成功率≥80% 时阈值自动再抬 50%——越稳越不折腾。日志打印保持/切换的真实分数对比，不再“快一点就换”。④大脑提示词加三条硬规则：标了 current 的模型稳定就继续用、禁止为 ttft 换人；toolCalls≥3 且 toolRate<0.5 的工具请求一律不选；emptyReply/truncated 多的只做最后备选。候选数据新增 toolRate/visionRate/emptyReply/truncated/toolMiss/current。⑤通道标记持久化（真 bug）：healthCache 是内存，管家补测出来的工具/图片通道位只 merge 不落盘，重启就没了（speed_history 只有全量测速才写）。新增 cap_channel_mask_v1 独立掩码配置，merge/degrade 后 15 秒节流落盘，启动 warmup 时与 speed_history 按位并集恢复。⑥巡检补测做到极致：工具通道不再看声明，池内缺位就真探（声明会骗人、探针不会）；新增图片通道复测（supportsVision 缺位即补一张 1x1 PNG 探针）；单轮补测上限默认 10 个（qtai_sj_steward_mask_probe_max），工具 6 小时、图片 24 小时各一套节流；巡检摘要分列工具/图片实测通过名单。⑦后台管家卡片新增：图片复测间隔、单轮补测上限、切换护栏开关、允许切换的最低分差。"),
                 Triple("v1.313.12", "弹窗配色重做：底部按钮条去掉纯白贴纸感", "①用户实拍取证（1260×2800 截图取色）：浅色+玻璃模式下，弹窗面板透出底下被蒙黑的页面，实测是 #D2D2D2 灰块；主体里的分组卡片是不透明浅灰 #F3F5F7；最底下按钮条又是纯白 #FFFFFF —— 灰叠灰再压一条白，三色拼接，所以「保存/取消」那块看着像贴了张白纸。②根因：.modal-foot 写死 background:var(--surface)，浅色主题 var(--surface)=#FFFFFF，它在半透明面板上就是一块不透明白条；同时玻璃模式 [data-glass=on] .modal-box 用 68% 白 + blur 叠在黑色遮罩上，整块发灰（与 v1.313.6 抽屉糊成一片同一类问题）。③修法：弹窗在玻璃模式下强制实心（与抽屉同策略），只留投影表达悬浮；.modal-foot 背景改透明、只留一条 1px 分隔线，自然继承面板色，浅色/深色/玻璃三种主题都不再有白条；标题区补一条同款细线，上下呼应。④按钮重排：取消（描边次级）在左、保存（实心主色）在右，桌面右对齐定宽，手机端保存 flex:1 撑满、取消定宽 88px、高度 42px，拇指区更好点，保留 safe-area 避让。⑤浅色弹窗分组卡片由 --inset(#F4F5F7，与页面底色同值、铺在白弹窗上发脏) 换成 --surface2(#EDF0F3)，输入框反而改白底，形成「白字段—浅灰分组—白面板」三层，层次清楚不再灰套灰。"),
                 Triple("v1.313.11", "调度大脑输出解析与归一化（不再把字段名当模型名）", "①线上实测：40 分钟内出现 2 次「大脑选了候选外的 key，作废」——小模型当大脑时普遍只回裸模型名（deepseek-flash），而校验要求完整 key（2::deepseek-flash），于是每次都作废回退确定性排序，等于大脑白烧一轮 LLM 还不起作用。现在新增 normalizeChosen：裸名按候选项后缀反查，唯一命中即补全（日志打印归一化结果）；同名多服务商存在歧义时不猜，仍按原逻辑作废。②System Prompt 增加硬性要求：key 必须原样照抄候选数组的 key 字段，不要只写模型名。③线上取证发现更深的坑：大脑回的内容若走正则兜底，旧正则会先把 JSON 字段名 key 当成模型名，日志表现为「大脑选了候选外的 key，作废」——解析层先归一半角/全角引号，再按 \"key\":\"值\" 精确取值，最后才退回 x::y 与裸模型名（并排除 key/why/model 等保留词）。"),
@@ -4240,6 +4254,82 @@ Triple("v1.191", "说了不做根治（意图识别扩大 + 真执行才标完�
         return queryOne("SELECT id FROM mcp_configs ORDER BY id DESC LIMIT 1") ?: 0
     }
     fun deleteMcpConfig(id: Long) { stmt("DELETE FROM mcp_configs WHERE id=?", id) }
+
+    // ============ ★ v1.318.13 MCP 授权令牌（6 位账号授权码） ============
+
+    /** 生成（或复用）某用户的 MCP 授权码：6 位数字，全局唯一，返回码字符串 */
+    fun ensureMcpToken(ownerId: Long, label: String = ""): String {
+        // 已有可用码且启用 → 直接复用（避免每次点都换码，外部 Agent 配置不用反复改）
+        val exist = query(
+            "SELECT code FROM mcp_tokens WHERE owner_id=? AND enabled=1 ORDER BY created_at LIMIT 1", ownerId
+        ).firstOrNull()?.get("code") as? String
+        if (!exist.isNullOrBlank()) {
+            if (label.isNotBlank()) stmt("UPDATE mcp_tokens SET label=? WHERE code=?", label, exist)
+            return exist
+        }
+        // 生成 6 位唯一码（最多重试 20 次防碰撞）
+        var code = ""
+        var tries = 0
+        while (tries < 20) {
+            code = (100000 + (Math.random() * 900000).toInt()).toString()
+            val dup = queryOne("SELECT COUNT(*) FROM mcp_tokens WHERE code=?", code) ?: 0L
+            if (dup == 0L) break
+            tries++
+        }
+        stmt(
+            "INSERT INTO mcp_tokens (code, owner_id, label, enabled, last_used_at, created_at) VALUES (?,?,?,?,?,?)",
+            code, ownerId, label, 1, 0L, System.currentTimeMillis()
+        )
+        return code
+    }
+
+    /** 列出某用户的全部 MCP 授权码（管理员传 0 = 看全部） */
+    fun getMcpTokens(ownerId: Long = 0): List<Map<String, Any?>> {
+        val sql = if (ownerId > 0) "SELECT * FROM mcp_tokens WHERE owner_id=? ORDER BY created_at DESC"
+        else "SELECT * FROM mcp_tokens ORDER BY created_at DESC"
+        val rows = if (ownerId > 0) query(sql, ownerId) else query(sql)
+        return rows.map { row ->
+            mapOf(
+                "code" to (row["code"] as? String ?: ""),
+                "ownerId" to ((row["owner_id"] as? Number)?.toLong() ?: 0L),
+                "label" to (row["label"] as? String ?: ""),
+                "enabled" to (((row["enabled"] as? Number)?.toInt() ?: 0) == 1),
+                "lastUsedAt" to ((row["last_used_at"] as? Number)?.toLong() ?: 0L),
+                "createdAt" to ((row["created_at"] as? Number)?.toLong() ?: 0L)
+            )
+        }
+    }
+
+    /**
+     * ★ v1.318.13 用 6 位授权码换身份。
+     * 返回 Triple(userId, isAdmin, label)；码不存在/已停用返回 null。
+     * 命中后写 last_used_at（供后台看到「谁在用」）。
+     */
+    fun resolveMcpToken(code: String): Triple<Long, Boolean, String>? {
+        val c = code.trim()
+        if (c.length != 6 || !c.all { it.isDigit() }) return null
+        val row = query("SELECT * FROM mcp_tokens WHERE code=? AND enabled=1", c).firstOrNull() ?: return null
+        val ownerId = (row["owner_id"] as? Number)?.toLong() ?: 0L
+        if (ownerId <= 0) return null
+        val u = getUserById(ownerId) ?: return null
+        runCatching { stmt("UPDATE mcp_tokens SET last_used_at=? WHERE code=?", System.currentTimeMillis(), c) }
+        return Triple(u.id, u.role == "admin", (row["label"] as? String ?: ""))
+    }
+
+    /** 停用/启用某个授权码（管理员） */
+    fun setMcpTokenEnabled(code: String, enabled: Boolean) {
+        stmt("UPDATE mcp_tokens SET enabled=? WHERE code=?", if (enabled) 1 else 0, code.trim())
+    }
+
+    /** 删除某个授权码 */
+    fun deleteMcpToken(code: String) { stmt("DELETE FROM mcp_tokens WHERE code=?", code.trim()) }
+
+    /** 轮换：作废旧码并立刻生成新码 */
+    fun rotateMcpToken(ownerId: Long, label: String = ""): String {
+        stmt("DELETE FROM mcp_tokens WHERE owner_id=?", ownerId)
+        return ensureMcpToken(ownerId, label)
+    }
+
 
     // ============ 工作流（可做任何事） ============
     fun getWorkflows(ownerId: Long = 0): List<Map<String, Any?>> =

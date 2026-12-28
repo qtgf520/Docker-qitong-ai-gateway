@@ -247,9 +247,97 @@ loaders.mcp = function(){
   '<button class="btn" onclick="mcpForm()">+ 对接 MCP 服务器</button>'+
   '<button class="btn-ghost" onclick="loaders.mcp()">刷新</button>'+
   '<span style="font-size:12px;color:var(--muted)">对接外部 MCP（Model Context Protocol）服务器，扩展网关能力</span></div>'+
+  '<div id="mcpSwitchCard"><div style="color:var(--muted);padding:20px">加载中…</div></div>'+
+  '<div id="mcpToolsCard"></div>'+
+  '<div id="mcpTokenCard"></div>'+
   '<div id="mcpList"><div style="color:var(--muted);padding:20px">加载中…</div></div>';
- mcpLoad();
+ mcpLoad(); mcpLoadSettings(); mcpLoadTokens();
 };
+// ★ v1.318.13 MCP 管理开关 + 工具总览（本站对外暴露的 MCP 能力）
+function mcpLoadSettings(){
+ api('/api/mcp/settings').then(function(r){
+  var el=$('mcpSwitchCard'); if(!el) return;
+  var d=(r&&r.data)||{};
+  var on=d.enabled!==false;
+  el.innerHTML='<div class="card"><h3>🔌 本站 MCP 服务 <span style="font-size:12px;color:var(--muted)">对外提供 MCP 协议接入：'+esc(d.endpoint||'/mcp')+'</span></h3>'+
+   '<div class="form-row"><label>管理开关</label>'+
+    '<label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">'+
+     '<input type="checkbox" id="mcpEnabledSwitch"'+(on?' checked':'')+(d.isAdmin?'':' disabled')+' onchange="mcpToggleSwitch(this.checked)">'+
+     '<span>'+(on?'<span class="badge green">已启用</span>':'<span class="badge gray">已停用</span>')+'</span></label>'+
+    '<div style="font-size:11px;color:var(--muted);margin-top:4px">关闭后外部所有 MCP 对接请求一律被拒绝（返回错误提示），已配置的外部服务器不受影响</div></div>'+
+   '<div class="form-row"><label>接入地址</label>'+
+    '<div class="addr-line" onclick="copyAddr(this)">'+esc(d.gatewayEndpoint||'/mcp')+' <span class="copy-tag">复制</span></div>'+
+    '<div style="font-size:11px;color:var(--muted);margin-top:4px">'+esc(d.authNote||'')+'</div></div>'+
+   '<div class="form-row"><label>可用工具总览</label>'+
+    '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
+     '<span class="badge blue">全部 '+esc(d.toolTotal||0)+' 个</span>'+
+     '<span class="badge green">匿名只读 '+esc(d.toolReadOnly||0)+' 个</span>'+
+     '<span class="badge cyan">普通用户 '+esc(d.toolUser||0)+' 个</span>'+
+     '<span class="badge purple">管理员专属 '+esc(d.toolAdminOnly||0)+' 个</span></div>'+
+    '<div style="font-size:11px;color:var(--muted);margin-top:6px">不带凭证调用只能看到并执行「匿名只读」工具；带 6 位账号授权码或 API Key 则按该账号权限放开</div></div>'+
+   '<div><button class="btn-ghost" onclick="mcpShowAllTools()">📋 查看全部工具清单</button></div>'+
+   '<div id="mcpAllTools" style="display:none;margin-top:10px;font-size:12px;line-height:1.9;color:var(--muted);max-height:320px;overflow:auto"></div>'+
+   '</div>';
+ });
+}
+function mcpToggleSwitch(on){
+ api('/api/mcp/settings',{method:'POST',body:{enabled:on}}).then(function(r){
+  toast(r.msg, r.code===0);
+  if(r.code!==0){ var s=$('mcpEnabledSwitch'); if(s) s.checked=!on; }
+  mcpLoadSettings();
+ });
+}
+function mcpShowAllTools(){
+ api('/api/mcp/tools-all').then(function(r){
+  var el=$('mcpAllTools'); if(!el) return;
+  if(el.style.display!=='none'){ el.style.display='none'; return; }
+  var list=(r&&r.data&&r.data.tools)||[];
+  if(!list.length){ el.innerHTML='<span style="color:var(--muted)">暂无工具</span>'; el.style.display=''; return; }
+  var html='<div style="margin-bottom:6px;color:var(--text)">共 '+list.length+' 个工具（<span style="color:var(--green)">绿=只读</span> / <span style="color:var(--purple)">紫=管理员专属</span>）</div>';
+  html+=list.map(function(t){
+   var color=t.permission==='admin'?'var(--purple)':'var(--green)';
+   return '<div style="padding:2px 0"><code style="color:var(--cyan)">'+esc(t.name)+'</code> <span style="color:'+color+';font-size:11px">['+esc(t.permission)+'/'+esc(t.risk)+']</span> — '+esc(t.desc||'')+'</div>';
+  }).join('');
+  el.innerHTML=html; el.style.display='';
+ });
+}
+// ★ v1.318.13 账号授权码（6 位）管理：生成 / 停用 / 删除 / 轮换
+function mcpLoadTokens(){
+ api('/api/mcp/tokens').then(function(r){
+  var el=$('mcpTokenCard'); if(!el) return;
+  var list=(r&&r.data&&r.data.tokens)||[];
+  var rows=list.map(function(t){
+   return '<tr><td><code style="font-size:15px;letter-spacing:2px;color:var(--cyan)">'+esc(t.code)+'</code></td>'+
+    '<td>'+esc(t.label||'-')+'</td>'+
+    '<td>'+(t.enabled?'<span class="badge green">启用</span>':'<span class="badge gray">停用</span>')+'</td>'+
+    '<td>'+esc(t.lastUsedAt?new Date(t.lastUsedAt).toLocaleString():'未使用')+'</td>'+
+    '<td style="white-space:nowrap">'+
+     '<button class="btn-ghost btn-sm" onclick="copyText(\''+esc(t.code)+'\')">复制</button> '+
+     '<button class="btn-ghost btn-sm" onclick="mcpTokenToggle(\''+esc(t.code)+'\','+(t.enabled?'false':'true')+')">'+(t.enabled?'停用':'启用')+'</button> '+
+     '<button class="btn-ghost btn-sm danger" onclick="mcpTokenDel(\''+esc(t.code)+'\')">删</button></td></tr>';
+  }).join('');
+  el.innerHTML='<div class="card"><h3>🔑 我的账号授权码 <span style="font-size:12px;color:var(--muted)">6 位数字：群内绑定 + MCP 对接通用</span></h3>'+
+   '<div style="margin-bottom:8px"><button class="btn" style="width:auto;padding:8px 18px;margin-top:0" onclick="mcpTokenGen(false)">+ 生成授权码</button> '+
+   '<button class="btn-ghost" onclick="mcpTokenGen(true)">🔄 轮换（旧码立即失效）</button></div>'+
+   (rows?'<div class="table-wrap"><table><thead><tr><th>授权码</th><th>标签</th><th>状态</th><th>最近使用</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
+        :'<div style="color:var(--muted);font-size:12px">还没有授权码，点「+ 生成授权码」即可</div>')+
+   '<div style="font-size:11px;color:var(--muted);margin-top:8px">用法：① QQ/微信群里发「账号授权码 123456」完成绑定；② MCP 客户端填 <code>Authorization: Bearer 123456</code> 即以你的身份调用本站全部可用工具</div></div>';
+ });
+}
+function mcpTokenGen(rotate){
+ api('/api/mcp/tokens',{method:'POST',body:{rotate:!!rotate,label:'账号授权码'}}).then(function(r){
+  toast(r.msg, r.code===0); mcpLoadTokens();
+ });
+}
+function mcpTokenToggle(code,enabled){
+ api('/api/mcp/tokens/toggle',{method:'POST',body:{code:code,enabled:enabled==='true'||enabled===true}}).then(function(r){
+  toast(r.msg, r.code===0); mcpLoadTokens();
+ });
+}
+function mcpTokenDel(code){
+ if(!confirm('删除授权码 '+code+' ？（用它的地方会立即失效）')) return;
+ api('/api/mcp/tokens/'+code,{method:'DELETE'}).then(function(r){ toast(r.msg,r.code===0); mcpLoadTokens(); });
+}
 function mcpLoad(){
  api('/api/mcp').then(function(r){
   var el=$('mcpList'); if(!el) return;
@@ -257,6 +345,7 @@ function mcpLoad(){
   if(!list.length){ el.innerHTML='<div class="card" style="color:var(--muted);text-align:center;padding:30px">暂无 MCP 服务器，点「+ 对接 MCP 服务器」接入第一个</div>'; return; }
   var rows=list.map(function(m){
    return '<tr>'+
+    '<td><input type="checkbox" class="mcp-sel" value="'+m.id+'"></td>'+
     '<td><b>'+esc(m.name)+'</b></td>'+
     '<td><span class="badge blue">'+esc(m.serverType||'http')+'</span></td>'+
     '<td><code style="font-size:11px">'+esc(m.url)+'</code></td>'+
@@ -266,9 +355,16 @@ function mcpLoad(){
      '<button class="btn-ghost btn-sm" onclick="mcpTest('+m.id+')">测试</button> '+
      '<button class="btn-ghost btn-sm" onclick="mcpForm('+m.id+')">编辑</button> '+
      '<button class="btn-ghost btn-sm danger" onclick="mcpDel('+m.id+')">删</button></td></tr>'+
-    '<tr id="mcpToolsRow'+m.id+'" style="display:none"><td colspan="5"><div style="padding:10px 14px;font-size:12px;white-space:pre-wrap;color:var(--muted);background:rgba(255,255,255,.03);border-radius:6px">加载中…</div></td></tr>';
+    '<tr id="mcpToolsRow'+m.id+'" style="display:none"><td colspan="6"><div style="padding:10px 14px;font-size:12px;white-space:pre-wrap;color:var(--muted);background:rgba(255,255,255,.03);border-radius:6px">加载中…</div></td></tr>';
   }).join('');
-  el.innerHTML='<div class="card" style="box-shadow:none"><div class="table-wrap"><table><thead><tr><th>名称</th><th>类型</th><th>地址</th><th>状态</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
+  el.innerHTML='<div class="card" style="box-shadow:none">'+
+   '<div class="action-bar" style="padding:0 0 8px">'+
+    '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" id="mcpSelAll" onchange="mcpSelectAll(this.checked)"> 全选</label>'+
+    '<button class="btn-ghost btn-sm" onclick="mcpBatch(\'enable\')">批量启用</button>'+
+    '<button class="btn-ghost btn-sm" onclick="mcpBatch(\'disable\')">批量停用</button>'+
+    '<button class="btn-ghost btn-sm danger" onclick="mcpBatch(\'delete\')">批量删除</button>'+
+    '<span style="font-size:12px;color:var(--muted)">共 '+list.length+' 个 MCP 服务器</span></div>'+
+   '<div class="table-wrap"><table><thead><tr><th style="width:36px"></th><th>名称</th><th>类型</th><th>地址</th><th>状态</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
  });
 }
 // ★ v79 展开 MCP 工具列表：握手后显示可调用工具（含入参 schema / 返回结构 / 连接状态，对齐 Kai）
@@ -362,6 +458,22 @@ function mcpSetState(id, ok, err){
 function mcpDel(id){
  if(!confirm('删除该 MCP 服务器？')) return;
  api('/api/mcp/'+id,{method:'DELETE'}).then(function(r){ toast(r.msg,r.code===0); loaders.mcp(); });
+}
+// ★ v1.318.13 批量选择 + 批量启用/停用/删除
+function mcpSelectAll(on){
+ var els=document.querySelectorAll('.mcp-sel');
+ for(var i=0;i<els.length;i++) els[i].checked=!!on;
+}
+function mcpBatch(action){
+ var els=document.querySelectorAll('.mcp-sel');
+ var ids=[];
+ for(var i=0;i<els.length;i++){ if(els[i].checked) ids.push(parseInt(els[i].value,10)); }
+ if(!ids.length){ toast('请先勾选要操作的 MCP 服务器', false); return; }
+ if(action==='delete' && !confirm('批量删除选中的 '+ids.length+' 个 MCP 服务器？')) return;
+ api('/api/mcp/batch',{method:'POST',body:{action:action, ids:ids}}).then(function(r){
+  toast(r.msg, r.code===0);
+  if(r.code===0) loaders.mcp();
+ });
 }
 """.trimIndent()
 }

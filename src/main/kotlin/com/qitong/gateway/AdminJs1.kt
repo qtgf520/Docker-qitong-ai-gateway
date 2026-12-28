@@ -521,11 +521,15 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
     var proto = (n.port == 443 || n.port == 8443) ? 'https' : 'http';
     var host = n.domain + (n.port && n.port != 80 && n.port != 443 ? ':' + n.port : '');
     var addr = proto + '://' + host + '/v1';
+    // ★ v1.318.13 每个节点都标注支持 MCP 对接（同一节点域名下 /mcp 即可用）
+    var mcpAddr = proto + '://' + host + '/mcp';
     var tag = n.isDefault ? '<span style="color:var(--cyan);font-size:11px;padding:0 4px">☆默认</span>' : '';
     var country = n.country ? '<span style="color:var(--muted);font-size:11px">[' + esc(n.country) + ']</span>' : '';
     var note = n.note ? '<span style="color:var(--muted);font-size:11px">' + esc(n.note) + '</span>' : '';
     var cur = currentNode && currentNode === n.domain ? '<span style="color:var(--green);font-size:11px">·当前</span>' : '';
-    return '<div class="form-row"><label>接入实例' + tag + cur + ' ' + country + ' ' + note + '</label><div class="addr-line" onclick="copyAddr(this)">' + addr + ' <span class="copy-tag">复制</span></div></div>';
+    var mcpTag = '<span style="color:var(--purple);font-size:11px;border:1px solid var(--purple);border-radius:4px;padding:0 4px;margin-left:4px">支持 MCP</span>';
+    return '<div class="form-row"><label>接入实例' + tag + cur + ' ' + country + ' ' + note + mcpTag + '</label><div class="addr-line" onclick="copyAddr(this)">' + addr + ' <span class="copy-tag">复制</span></div>' +
+     '<div class="addr-line" style="margin-top:4px;font-size:12px" onclick="copyAddr(this)">MCP：' + mcpAddr + ' <span class="copy-tag">复制</span></div></div>';
    }).join('');
   } else {
    // 无节点：显示 IP 兜底 + 首次安装引导（提示添加节点域名）
@@ -539,7 +543,7 @@ poolHtml = '<div class="card"><h3>强制故障池 (' + pool.length + ') <span st
    nodeManageBtn = '<button class="btn-ghost" style="margin-top:8px" onclick="openNodeManage()">🌐 节点域名管理</button>';
   }
   var addrHtml = nodes.length > 0 ?
-   '<div class="card"><h3>网关接入（节点）</h3>' + nodeRows + nodeManageBtn + '</div>' :
+   '<div class="card"><h3>网关接入（节点） <span style="font-size:12px;color:var(--purple);border:1px solid var(--purple);border-radius:4px;padding:1px 6px;margin-left:6px">本站支持 MCP 对接</span></h3>' + nodeRows + nodeManageBtn + '</div>' :
    (addrHtmlPre || '') + nodeManageBtn + '</div>';
   box.innerHTML = [
     addrHtml,

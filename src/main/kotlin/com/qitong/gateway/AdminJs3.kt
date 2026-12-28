@@ -355,9 +355,9 @@ loaders.profile = function(){
     '<div class="form-row"><label><input type="checkbox" id="pfNotify"' + (p.notifyEnabled ? ' checked' : '') + '>开启邮件提醒</label><small style="color:var(--muted);display:block;margin-top:4px">余额变动 / 工单回复等发送邮件通知</small></div>',
 '<button class="btn" onclick="saveProfile()">保存个人资料</button>',
     '</div>',
-    '<div class="card"><h3>QQ 绑定码 <span style="font-size:12px;color:var(--muted)">在 QQ 群里发绑定码即可登录绑定，无需私聊</span></h3>' +
-     '<div class="form-row"><label>生成一次性绑定码（5分钟内有效）</label><button class="btn" style="width:auto;padding:8px 20px;margin-top:0" onclick="genBindCode()">生成绑定码</button></div>' +
-     '<div id="bindCodeBox" style="color:var(--muted);font-size:12px">点击「生成绑定码」→ 得到 6 位码 → 在 QQ 群里发「绑定码 123456」→ 自动绑定到当前账号</div></div>',
+    '<div class="card"><h3>账号授权码 <span style="font-size:12px;color:var(--muted)">一个 6 位码：群内绑定登录 + 外部 Agent 对接 MCP 通用</span></h3>' +
+     '<div class="form-row"><label>账号授权码（长期有效，绑上即自动获取账号信息）</label><button class="btn" style="width:auto;padding:8px 20px;margin-top:0" onclick="genBindCode()">获取账号授权码</button></div>' +
+     '<div id="bindCodeBox" style="color:var(--muted);font-size:12px">点「获取账号授权码」→ 得到 6 位码 → 在 QQ/微信群里发「账号授权码 123456」即完成绑定；同一个码填进 MCP 客户端 Authorization 头，外部 Agent 就能以你的身份调用本站 MCP 工具</div></div>',
     '<div class="card" id="quotaCard"><h3>我的额度 <span class="badge cyan">' + planName + '</span></h3>' +
      '<div id="quotaBox" style="color:var(--muted);font-size:12px">加载中...</div>' +
      '<div style="margin-top:10px;border-top:1px dashed var(--line,rgba(255,255,255,.12));padding-top:10px">' +
@@ -485,11 +485,11 @@ loaders.profile = function(){
   if(r.code===0){
    var code=r.data&&r.data.code;
    el.innerHTML = '<div style="padding:10px;background:var(--inset);border-radius:6px;text-align:center">' +
-    '<div style="font-size:11px;color:var(--muted)">你的绑定码（5分钟内有效，仅用一次）</div>' +
+    '<div style="font-size:11px;color:var(--muted)">你的账号授权码（长期有效，可反复使用）</div>' +
     '<div style="font-size:28px;font-weight:800;letter-spacing:6px;color:var(--cyan);font-family:monospace;padding:8px 0">'+esc(code)+'</div>' +
-    '<div style="font-size:12px;color:var(--muted)">在 QQ 群里发：<b>绑定码 '+esc(code)+'</b> 即可完成绑定</div>' +
+    '<div style="font-size:12px;color:var(--muted)">群里发：<b>账号授权码 '+esc(code)+'</b> 即完成绑定<br>MCP 客户端填：<b>Authorization: Bearer '+esc(code)+'</b></div>' +
     '<button class="btn" style="width:auto;padding:6px 16px;margin-top:8px" onclick="copyText(\''+esc(code)+'\')">复制</button>' +
-    '<button class="btn-ghost" style="margin-top:8px" onclick="genBindCode()">重新生成</button></div>';
+    '<button class="btn-ghost" style="margin-top:8px" onclick="genBindCode()">刷新</button></div>';
    toast(r.msg, true);
   } else toast(r.msg||'生成失败', false);
  });

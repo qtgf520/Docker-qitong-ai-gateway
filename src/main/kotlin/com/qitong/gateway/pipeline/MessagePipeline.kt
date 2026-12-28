@@ -75,12 +75,12 @@ class WhitelistStage : MessageStage {
         if (ctx.isAdmin || ctx.userId > 0) return StageResult(StageAction.CONTINUE)
         // 未绑定：仅放行绑定相关指令
         val t = ctx.text.trim()
-        val pass = t.startsWith("绑定账号") || t.startsWith("绑定码 ") ||
-            t == "绑定码" || t == "我的账号" || t == "退出账号" || t == "解绑"
+        val pass = t.startsWith("绑定账号") || t.startsWith("账号授权码") || t.startsWith("授权码") ||
+            t.startsWith("绑定码") || t == "我的账号" || t == "退出账号" || t == "解绑"
         if (!pass) {
             state.blocked = true
             state.blockReason = "未绑定账号"
-            state.reply = "🔓 当前未绑定网关账号\n发「绑定账号」或网页生成绑定码后发「绑定码 123456」"
+            state.reply = "🔓 当前未绑定网关账号\n到网页个人中心复制「账号授权码」，群里发「账号授权码 123456」即可绑定；也可发「绑定账号」用账号密码登录"
             return StageResult(StageAction.STOP, state.reply, "未绑定")
         }
         return StageResult(StageAction.CONTINUE)

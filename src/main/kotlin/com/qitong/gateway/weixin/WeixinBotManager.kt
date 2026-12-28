@@ -370,11 +370,22 @@ object WeixinBotManager {
             }
         }
 
-        // 绑定码
-        if (t.startsWith("绑定码 ", true)) {
-            val code = t.substringAfter(" ").trim()
+        // ★ v1.318.13 账号授权码绑定（兼容旧一次性绑定码）
+        val wxKey = listOf("账号授权码", "授权码", "绑定码").firstOrNull { t.startsWith(it, true) }
+        if (wxKey != null) {
+            val code = t.removePrefix(wxKey).trim().trimStart(':', '：', ' ').filter { c -> c.isDigit() }
+            if (code.length != 6) { send("⚠️ 授权码是 6 位数字，请到网页个人中心「账号授权码」复制后再发"); return }
+            val tokenHit = d.resolveMcpToken(code)
+            if (tokenHit != null) {
+                val u = d.getUserById(tokenHit.first) ?: run { send("❌ 授权码归属账号不存在"); return }
+                d.setWeixinUserBound(msg.from, u.id)
+                if (u.role == "admin" || u.role == "agent") d.setWeixinUserPerm(msg.from, 3)
+                val bal = d.getUserBalance(u.id)
+                send("✅ 微信绑定成功，已自动获取账号信息：\n👤 账号: ${u.username}\n🎭 角色: ${u.role}\n💰 余额: ¥${"%.2f".format(bal)}")
+                return
+            }
             val cfg = d.getConfig("qq_bind_code_$code", "")
-            if (cfg.isBlank()) { send("❌ 绑定码无效或已使用"); return }
+            if (cfg.isBlank()) { send("❌ 授权码无效，请到网页个人中心「账号授权码」复制最新 6 位码"); return }
             val parts = cfg.split("|"); val userId = parts.getOrNull(0)?.toLongOrNull() ?: 0
             val expireAt = parts.getOrNull(1)?.toLongOrNull() ?: 0
             if (userId <= 0 || System.currentTimeMillis() > expireAt) { d.setConfig("qq_bind_code_$code", ""); send("❌ 绑定码已过期"); return }

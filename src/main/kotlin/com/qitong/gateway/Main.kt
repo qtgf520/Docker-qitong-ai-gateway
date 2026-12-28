@@ -777,34 +777,17 @@ fun Application.moduleGateway(database: Database) {
             val bodyFinal = runCatching {
                 String(call.receive<ByteArray>(), Charsets.UTF_8)
             }.getOrElse { runCatching { call.receiveText() }.getOrElse { "" } }
-            var userId = 0L
-            var isAdmin = false
-            runCatching {
-                val auth = call.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
-                if (auth.startsWith("sk-")) {
-                    val entry = database.getApiKeys().firstOrNull { it.key == auth && it.enabled }
-                    if (entry != null) {
-                        val ownerId = entry.ownerId
-                        userId = if (ownerId > 0) ownerId else database.getUserByUsername("admin")?.id ?: 0L
-                        isAdmin = database.getUserById(userId)?.role == "admin"
-                    }
-                }
-            }
-            if (userId == 0L) {
-                // ★ v1.264 修复：认证失败直接返回 JSON-RPC 错误（原把错误串当 body 传 handle 掩盖真因）
-                call.respondText(
-                    """{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"未认证：Authorization 头需携带网关 API Key（Bearer sk-xxx）"}}""",
-                    ContentType.Application.Json, HttpStatusCode.Unauthorized
-                )
-                return@post
-            }
-            val resp = com.qitong.gateway.http.McpServer.handle(database, bodyFinal, userId, isAdmin)
+            // ★ v1.318.13 统一身份解析：6 位账号授权码 → API Key(sk-) → 匿名只读降级
+            val ma = resolveMcpAuth(database, call)
+            val resp = com.qitong.gateway.http.McpServer.handle(
+                database, bodyFinal, ma.userId, ma.isAdmin, ma.anonymous, ma.label
+            )
             if (resp.isBlank()) { call.respondText("", ContentType.Application.Json, HttpStatusCode.NoContent); return@post }
             call.respondText(resp, ContentType.Application.Json)
         }
         get("/mcp") {
             call.respondText(
-                "{\"name\":\"qitong-gateway-mcp\",\"version\":\"" + com.qitong.gateway.model.AppInfo.version + "\",\"transport\":\"http-jsonrpc\",\"endpoint\":\"POST /mcp\",\"auth\":\"Authorization: Bearer <网关API Key>\",\"tools\":\"POST {jsonrpc:2.0,method:tools/list}\"}",
+                "{\"name\":\"qitong-gateway-mcp\",\"version\":\"" + com.qitong.gateway.model.AppInfo.version + "\",\"transport\":\"http-jsonrpc\",\"endpoint\":\"POST /mcp\",\"auth\":\"Authorization: Bearer <6位账号授权码|网关API Key>（不带凭证=匿名只读）\",\"tools\":\"POST {jsonrpc:2.0,method:tools/list}\"}",
                 ContentType.Application.Json
             )
         }
@@ -3150,33 +3133,20 @@ fun Application.moduleWeb(database: Database) {
         post("/mcp") {
             // ★ v1.264 用 receive<ByteArray>() 读原始字节（moduleWeb 装了 ContentNegotiation，receiveText 读不到 body）
             val body = runCatching { String(call.receive<ByteArray>(), Charsets.UTF_8) }.getOrElse { "" }
-            // 鉴权：先尝试 API Key（sk-xxx），再尝试会话 Cookie/Header
-            var userId = 0L
-            var isAdmin = false
-            runCatching {
-                val auth = call.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
-                if (auth.startsWith("sk-")) {
-                    val entry = database.getApiKeys().firstOrNull { it.key == auth && it.enabled }
-                    if (entry != null) {
-                        val ownerId = entry.ownerId
-                        userId = if (ownerId > 0) ownerId else database.getUserByUsername("admin")?.id ?: 0L
-                        isAdmin = database.getUserById(userId)?.role == "admin"
-                    }
-                }
-            }
+            // ★ v1.318.13 鉴权顺序：6 位账号授权码 → API Key（sk-xxx）→ 会话 Cookie/Header → 匿名只读降级
+            //   注意：这里用 authUser（无副作用）而不是 requireAuth——后者会在未登录时直接回 401，
+            //   而匿名只读降级要求「不带凭证也能查」，所以必须走无副作用的读取
+            val ma = resolveMcpAuth(database, call)
+            var userId = ma.userId
+            var isAdmin = ma.isAdmin
             if (userId == 0L) {
-                val u = call.requireAuth(database)
+                val u = call.authUser(database)
                 if (u != null) { userId = u.id; isAdmin = u.role == "admin" }
             }
-            if (userId == 0L) {
-                // ★ v1.264 修复：认证失败直接返回 JSON-RPC 错误（原代码把错误串当 body 传给 handle，导致报 missing method 掩盖真因）
-                call.respondText(
-                    """{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"未认证：请在 Authorization 头携带网关 API Key（Bearer sk-xxx）"}}""",
-                    ContentType.Application.Json, HttpStatusCode.Unauthorized
-                )
-                return@post
-            }
-            val resp = com.qitong.gateway.http.McpServer.handle(database, body, userId, isAdmin)
+            val resp = com.qitong.gateway.http.McpServer.handle(
+                database, body, userId, isAdmin,
+                anonymous = userId <= 0L, accountLabel = ma.label
+            )
             // 通知类请求无需响应体（返回 204）
             if (resp.isBlank()) { call.respondText("", ContentType.Application.Json, HttpStatusCode.NoContent); return@post }
             call.respondText(resp, ContentType.Application.Json)
@@ -3184,7 +3154,7 @@ fun Application.moduleWeb(database: Database) {
         // GET /mcp 用于探活/说明（部分客户端会先 GET）
         get("/mcp") {
             call.respondText(
-                "{\"name\":\"qitong-gateway-mcp\",\"version\":\"" + com.qitong.gateway.model.AppInfo.version + "\",\"transport\":\"http-jsonrpc\",\"endpoint\":\"POST /mcp\",\"note\":\"需携带 Authorization: Bearer <网关API Key>\"}",
+                "{\"name\":\"qitong-gateway-mcp\",\"version\":\"" + com.qitong.gateway.model.AppInfo.version + "\",\"transport\":\"http-jsonrpc\",\"endpoint\":\"POST /mcp\",\"note\":\"需携带 Authorization: Bearer <6位账号授权码|网关API Key>；不带凭证=匿名只读查询\"}",
                 ContentType.Application.Json
             )
         }
@@ -3249,6 +3219,153 @@ fun Application.moduleWeb(database: Database) {
             val okFlag: Boolean = r.optBoolean("ok")
             val errMsg: String = r.optString("error")
             AdminApi.ok(call, mapOf("tools" to toolsJson, "ok" to okFlag, "error" to errMsg), "ok")
+        }
+
+        // ===== ★ v1.318.13 MCP 总开关 + 工具总览（本站作为 MCP 服务端对外暴露的能力） =====
+        get("/api/mcp/settings") {
+            val u = call.requireAuth(database) ?: return@get
+            val enabled = database.getConfig("mcp_server_enabled", "true").toBoolean()
+            val knowledge = runCatching { org.json.JSONArray(com.qitong.gateway.sandbox.SandboxEngine.KNOWLEDGE_JSON) }.getOrNull()
+            val total = knowledge?.length() ?: 0
+            var readOnly = 0; var adminOnly = 0; var userAll = 0
+            if (knowledge != null) {
+                for (i in 0 until knowledge.length()) {
+                    val f = knowledge.optJSONObject(i) ?: continue
+                    if (f.optString("risk_level", "read") == "read" && f.optString("permission", "user") != "admin") readOnly++
+                    if (f.optString("permission", "user") == "admin") adminOnly++ else userAll++
+                }
+            }
+            val gwPort = database.getConfig("gateway_port", "18889")
+            val reqHost = call.request.headers["Host"] ?: ""
+            val domain = reqHost.substringBefore(":").trim()
+            AdminApi.ok(call, mapOf(
+                "enabled" to enabled,
+                "toolTotal" to total,
+                "toolReadOnly" to readOnly,
+                "toolAdminOnly" to adminOnly,
+                "toolUser" to userAll,
+                "endpoint" to "/mcp",
+                "gatewayEndpoint" to "http://<节点域名>:$gwPort/mcp",
+                "currentHost" to domain,
+                "authNote" to "不带凭证=匿名只读查询；带 Authorization: Bearer <6位账号授权码> = 按该账号权限操作",
+                "isAdmin" to (u.role == "admin")
+            ), "ok")
+        }
+        post("/api/mcp/settings") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()
+            if (enabled == null) { AdminApi.fail(call, "enabled 必填（true/false）", 400); return@post }
+            database.setConfig("mcp_server_enabled", if (enabled) "true" else "false")
+            database.addOpLog(u.id, u.username, "MCP 管理开关", if (enabled) "启用" else "停用", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("enabled" to enabled), if (enabled) "MCP 服务已启用" else "MCP 服务已停用（外部接入将返回 403）")
+        }
+        // ===== ★ v1.318.13 账号授权码（6 位）管理：自己的码，管理员可看全部 =====
+        get("/api/mcp/tokens") {
+            val u = call.requireAuth(database) ?: return@get
+            val all = call.request.queryParameters["all"] == "1" && u.role == "admin"
+            val list = database.getMcpTokens(if (all) 0L else u.id)
+            AdminApi.ok(call, mapOf("tokens" to list, "all" to all), "ok")
+        }
+        post("/api/mcp/tokens") {
+            val u = call.requireAuth(database) ?: return@post
+            val body = call.receive<JsonObject>()
+            val rotate = body["rotate"]?.jsonPrimitive?.content?.toBoolean() ?: false
+            val label = body["label"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val code = if (rotate) database.rotateMcpToken(u.id, label) else database.ensureMcpToken(u.id, label)
+            database.addOpLog(u.id, u.username, if (rotate) "轮换 MCP 授权码" else "生成 MCP 授权码", "标签=$label", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("code" to code, "rotated" to rotate),
+                if (rotate) "授权码已轮换（旧码立即失效）" else "授权码已就绪（6 位，可长期使用）")
+        }
+        post("/api/mcp/tokens/toggle") {
+            val u = call.requireAuth(database) ?: return@post
+            val body = call.receive<JsonObject>()
+            val code = body["code"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
+            if (code.length != 6 || !code.all { it.isDigit() }) { AdminApi.fail(call, "授权码格式错误（需 6 位数字）", 400); return@post }
+            val owner = database.getMcpTokens(0L).firstOrNull { it["code"] == code }?.get("ownerId") as? Long ?: 0L
+            if (owner != u.id && u.role != "admin") { AdminApi.fail(call, "只能操作自己的授权码", 403); return@post }
+            database.setMcpTokenEnabled(code, enabled)
+            AdminApi.ok(call, null, if (enabled) "授权码已启用" else "授权码已停用")
+        }
+        delete("/api/mcp/tokens/{code}") {
+            val u = call.requireAuth(database) ?: return@delete
+            val code = call.parameters["code"]?.trim().orEmpty()
+            if (code.length != 6 || !code.all { it.isDigit() }) { AdminApi.fail(call, "授权码格式错误", 400); return@delete }
+            val owner = database.getMcpTokens(0L).firstOrNull { it["code"] == code }?.get("ownerId") as? Long ?: 0L
+            if (owner != u.id && u.role != "admin") { AdminApi.fail(call, "只能删除自己的授权码", 403); return@delete }
+            database.deleteMcpToken(code)
+            AdminApi.ok(call, null, "授权码已删除")
+        }
+        // ===== ★ v1.318.13 MCP 全部工具清单（后台「查看全部工具清单」用） =====
+        get("/api/mcp/tools-all") {
+            val u = call.requireAuth(database) ?: return@get
+            val knowledge = runCatching { org.json.JSONArray(com.qitong.gateway.sandbox.SandboxEngine.KNOWLEDGE_JSON) }.getOrNull()
+            val tools = mutableListOf<Map<String, Any?>>()
+            if (knowledge != null) {
+                for (i in 0 until knowledge.length()) {
+                    val f = knowledge.optJSONObject(i) ?: continue
+                    val name = f.optString("function_name", "")
+                    if (name.isBlank()) continue
+                    tools.add(mapOf(
+                        "name" to name,
+                        "desc" to f.optString("desc", ""),
+                        "permission" to f.optString("permission", "user"),
+                        "risk" to f.optString("risk_level", "read")
+                    ))
+                }
+            }
+            AdminApi.ok(call, mapOf("tools" to tools, "count" to tools.size), "ok")
+        }
+        // ===== ★ v1.318.13 MCP 服务器批量操作（批量启用/停用/删除） =====
+        post("/api/mcp/batch") {
+            val u = call.requireAuth(database) ?: return@post
+            if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
+            val body = call.receive<JsonObject>()
+            val action = body["action"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val ids = body["ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content.toLongOrNull() } ?: emptyList()
+            if (ids.isEmpty()) { AdminApi.fail(call, "请先勾选要操作的 MCP 服务器", 400); return@post }
+            val all = database.getMcpConfigs()
+            var okCount = 0
+            for (id in ids) {
+                val cfg = all.firstOrNull { (it["id"] as? Number)?.toLong() == id } ?: continue
+                when (action) {
+                    "enable", "disable" -> {
+                        database.saveMcpConfig(id, cfg["name"] as? String ?: "", cfg["serverType"] as? String ?: "http",
+                            cfg["url"] as? String ?: "", cfg["authToken"] as? String ?: "", action == "enable")
+                        okCount++
+                    }
+                    "delete" -> { database.deleteMcpConfig(id); okCount++ }
+                    else -> { AdminApi.fail(call, "不支持的批量动作：$action", 400); return@post }
+                }
+            }
+            val label = when (action) { "enable" -> "批量启用"; "disable" -> "批量停用"; else -> "批量删除" }
+            database.addOpLog(u.id, u.username, "$label MCP 服务器", "$okCount 个", call.request.local.remoteHost)
+            AdminApi.ok(call, mapOf("count" to okCount), "$label 完成（$okCount 个）")
+        }
+
+        // ===== ★ v1.318.13 节点 MCP 地址（首页每个节点都标注支持 MCP 对接） =====
+        get("/api/mcp/nodes") {
+            val u = call.requireAuth(database) ?: return@get
+            val enabled = database.getConfig("mcp_server_enabled", "true").toBoolean()
+            val gwPort = database.getConfig("gateway_port", "18889")
+            val list = database.getEnabledNodeDomains().map { n ->
+                val domain = n["domain"] as? String ?: ""
+                val port = n["port"] as? Int ?: 80
+                val proto = if (port == 443 || port == 8443) "https" else "http"
+                val host = if (port == 80 || port == 443) domain else "$domain:$port"
+                mapOf(
+                    "id" to (n["id"] as? Long ?: 0L),
+                    "domain" to domain,
+                    "isDefault" to ((n["isDefault"] as? Boolean) == true),
+                    "v1" to "$proto://$host/v1",
+                    "mcp" to "$proto://$host/mcp",
+                    "mcpGatewayPort" to "http://$domain:$gwPort/mcp",
+                    "mcpSupported" to enabled
+                )
+            }
+            AdminApi.ok(call, mapOf("nodes" to list, "mcpEnabled" to enabled), "ok")
         }
 
         // ===== 工作流（可做任何事的自动化：触发条件 -> 动作序列；qtai-sj 可创建/修改/执行） =====
@@ -4308,14 +4425,12 @@ fun Application.moduleWeb(database: Database) {
             database.addOpLog(u.id, u.username, "更新个人中心", "邮箱/昵称", call.request.local.remoteHost)
             AdminApi.ok(call, null, "个人资料已更新")
         }
-        // ★ v52 生成 QQ 绑定码（网页端生成，群里发「绑定码 xxxx」绑定，无需私聊）
+        // ★ v1.318.13 账号授权码（原「QQ 绑定码」）：统一成 6 位长期码，一个码同时用于
+        //   ① 在 QQ/微信群发「账号授权码 123456」绑定登录  ② 外部 Agent 以 Authorization: Bearer 123456 调 MCP
         post("/api/me/bind-code") {
             val u = call.requireAuth(database) ?: return@post
-            // 6 位随机码 + 5 分钟过期
-            val code = (100000 + (Math.random() * 900000).toInt()).toString()
-            val expireAt = System.currentTimeMillis() + 5 * 60 * 1000L
-            database.setConfig("qq_bind_code_$code", "${u.id}|$expireAt")
-            AdminApi.ok(call, mapOf("code" to code, "expireSeconds" to 300), "绑定码已生成（5分钟内有效，群里发「绑定码 $code」完成绑定）")
+            val code = database.ensureMcpToken(u.id, "账号授权码")
+            AdminApi.ok(call, mapOf("code" to code, "account" to u.username, "role" to u.role), "账号授权码已就绪（长期有效，群内发「账号授权码 $code」完成绑定）")
         }
         // 限流配置：读取（QPS/每日配额，0=不限）
         get("/api/me/rate") {
@@ -6187,4 +6302,51 @@ fun openAIErrorRaw(status: Int, message: String, type: String = "invalid_request
             put("code", if (code != null) JsonPrimitive(code) else JsonNull)
         })
     }.toString()
+}
+
+/**
+ * ★ v1.318.13 统一 MCP 身份解析（网关端口 18889 与 Web 端口两处 /mcp 共用）
+ *
+ * 支持的凭据形态（按优先级）：
+ *  1) 6 位账号授权码：`Authorization: Bearer 123456` / 请求头 `X-MCP-Token: 123456` / 查询参数 `?code=123456`
+ *     → 以该码归属账号的身份行事（role 是 admin 就有管理员权限），并写 last_used_at
+ *  2) 网关 API Key：`Authorization: Bearer sk-xxx`
+ *     → 以 Key 归属账号的身份行事（原有行为，保持兼容）
+ *  3) 都不带 → 匿名只读：userId=0、anonymous=true，仅允许只读查询工具
+ *
+ * 返回 McpAuth(userId, isAdmin, anonymous, label)
+ */
+data class McpAuth(val userId: Long, val isAdmin: Boolean, val anonymous: Boolean = false, val label: String = "")
+
+fun resolveMcpAuth(
+    database: com.qitong.gateway.db.Database,
+    call: io.ktor.server.application.ApplicationCall
+): McpAuth {
+    return try {
+        val bearer = call.request.headers["Authorization"]?.let { h ->
+            if (h.startsWith("Bearer ", true)) h.substring(7).trim() else h.trim()
+        }.orEmpty()
+        val headerToken = call.request.headers["X-MCP-Token"]?.trim().orEmpty()
+        val queryCode = (call.request.queryParameters["code"] ?: call.request.queryParameters["token"])?.trim().orEmpty()
+        // ① 6 位授权码（优先级最高：显式传递给 MCP 的账号授权码）
+        val code = listOf(headerToken, bearer, queryCode).firstOrNull { it.length == 6 && it.all { c -> c.isDigit() } }.orEmpty()
+        if (code.isNotBlank()) {
+            val r = database.resolveMcpToken(code)
+            if (r != null) return McpAuth(r.first, r.second, anonymous = false, label = r.third)
+        }
+        // ② 网关 API Key（sk-xxx）
+        if (bearer.startsWith("sk-")) {
+            val entry = database.getApiKeys().firstOrNull { it.key == bearer && it.enabled }
+            if (entry != null) {
+                val ownerId = entry.ownerId
+                val uid = if (ownerId > 0) ownerId else database.getUserByUsername("admin")?.id ?: 0L
+                val admin = database.getUserById(uid)?.role == "admin"
+                return McpAuth(uid, admin, anonymous = uid <= 0L, label = "api_key")
+            }
+        }
+        // ③ 匿名只读
+        McpAuth(0L, false, anonymous = true, label = "")
+    } catch (e: Exception) {
+        McpAuth(0L, false, anonymous = true, label = "")
+    }
 }

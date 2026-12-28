@@ -1127,3 +1127,52 @@ if (preBytes.isNotEmpty()) {
 2. 手机本地直连 GitHub 不通 → 走服务器 `clone --depth=1` + `git am --3way` + push，**以 tree 哈希相等判内容等价**（服务器 committer 时间不同会生成新 SHA）。
 3. `cp -rn /tmp/gwobj/* .git/objects/` 回拷会报 `Symbolic link loop`（proot l2s 临时文件），属噪声，对象实际已拷进去（`git log` 正常即说明对象可用）。
 
+
+---
+
+## 23. v1.318.13 变更记录（2026-12-28）：MCP 账号授权码打通 + 全站 MCP 管理 + 节点 MCP 标记
+
+### 23.1 需求（用户原话要点）
+1. MCP key 验证用**账号下 6 位数**验证，验证后**每次发话自动带上上下文**；MCP 可全部添加/删除；后台加一个**MCP 管理开关**，展示包含了哪些工具；QQ 绑定码改成**账号授权码绑定**（群里发授权码即可登录绑定，无需私聊，绑上自动获取账号信息）；别的机器人对接 MCP 需获取对方信息，**默认可以不带 key，不带 key 也能查询（只读）**。
+2. 全部功能升级维护；后台全部设置；根据用户权限（6 位码或 key 绑定）才能具体权限操控；添加/删除/编辑/批量全都要；**MCP 功能要在首页标记「本站支持 MCP 对接」，且节点下面每个节点都支持**。
+3. **md 版本更新要写上**（README + DEV_GUIDE 双写）。
+
+### 23.2 设计取舍（方案对比）
+| 维度 | 方案 A（采用）：统一 6 位授权码表 `mcp_tokens` | 方案 B：复用 `gateway_config` 的 `qq_bind_code_*` |
+|---|---|---|
+| 生命周期 | 长期有效、可轮换/停用/删除 | 一次性 5 分钟，过期即废 |
+| 可追溯 | `last_used_at` 记录谁在用 | 无 |
+| 一码多用 | 群绑定 + MCP 对接通用 | 只能绑定 |
+| 迁移风险 | 新表，旧逻辑保留兼容分支 | 需改造既有键格式，易冲突 |
+
+**结论**：采用 A，并为老「一次性绑定码」保留回落解析，老流程零影响。
+
+### 23.3 改动清单
+| 文件 | 改动 |
+|---|---|
+| `model/Models.kt` | `AppInfo.version` → `1.318.13` |
+| `build.gradle.kts` | `version = "1.318.13"` |
+| `db/Database.kt` | 新增 `mcp_tokens` 表 + 6 个方法（`ensureMcpToken` / `getMcpTokens` / `resolveMcpToken` / `setMcpTokenEnabled` / `deleteMcpToken` / `rotateMcpToken`）；追加 v1.318.13 更新日志 |
+| `http/McpServer.kt` | `handle()` 增 `anonymous` / `accountLabel` 参数；全局开关校验（`mcp_server_enabled`）；`instructions` + `_context` 账号上下文注入；`toolsArray(isAdmin, anonymous)` 按身份裁剪；新增 `isReadOnlyTool()` / `accountContext()` |
+| `Main.kt` | 新增 `resolveMcpAuth()` + `McpAuth`（6 位码 → API Key → 会话 → 匿名只读）；两处 `/mcp` 鉴权改造；新增 `/api/mcp/settings`（GET/POST）、`/api/mcp/tools-all`、`/api/mcp/tokens`（GET/POST）、`/api/mcp/tokens/toggle`、`DELETE /api/mcp/tokens/{code}`、`/api/mcp/batch`、`/api/mcp/nodes`；`/api/me/bind-code` 改为发长期授权码 |
+| `sandbox/SandboxEngine.kt` | 动态 MCP 工具（含 `__`）权限提级为 `user/modify` |
+| `qq/QqBotManager.kt` | `bind_code` 优先按授权码解析（回落旧码）；`matchBuiltin` 支持「账号授权码 / 授权码 / 绑定码」三种前缀 |
+| `weixin/WeixinBotManager.kt` | 同上改造 |
+| `pipeline/MessagePipeline.kt` / `PipelineGate.kt` | 白名单放行「账号授权码/授权码/绑定码」前缀，提示文案更新 |
+| `AdminJs3.kt` | 个人中心卡片改「账号授权码」，文案与渲染全面改写（含 MCP 用法提示） |
+| `AdminJs6.kt` | MCP 页重做：管理开关卡片 + 工具总览 + 全部工具清单 + 授权码管理卡片 + 服务器列表全选/批量 |
+| `AdminJs1.kt` | 首页节点卡片加「本站支持 MCP 对接」徽章，每个节点行下给出 `/mcp` 地址 |
+| `README.md` | 新增 v1.318.13 更新日志段 |
+
+### 23.4 安全口径（新增铁律）
+1. **匿名 = 只读**：`userId <= 0` 时 `tools/list` 只给 `risk_level=read && permission!=admin` 的工具；`tools/call` 命中非只读工具直接返回 `⛔` 提示，不执行。
+2. **6 位码 = 完整账号身份**：`resolveMcpToken` 校验 6 位纯数字 + enabled=1 + 归属用户存在，命中写 `last_used_at`；`isAdmin` 取自用户 role，**不是硬编码**。
+3. **管理开关关闭 → 全站拒绝**：`mcp_server_enabled=false` 时 `handle()` 首秒返回 JSON-RPC `-32003`，任何凭证都进不来。
+4. **授权码只能操作自己的**：`/api/mcp/tokens/toggle` 与 `DELETE` 校验 `owner == u.id || u.role == admin`。
+
+### 23.5 验证要点
+- `tools/list` 三态：匿名（只读子集）/ 普通用户 / 管理员，数量递减关系正确。
+- `tools/call` 匿名调写工具 → `isError=true` + `⛔` 文案。
+- 6 位码鉴权：带码 → `_context` 出现用户名/角色/余额。
+- 管理开关关闭后 `/mcp` 返回 -32003。
+- 后台 5 个新端点全部 200（管理员），普通用户访问 `/api/mcp/settings` POST 403。

@@ -719,7 +719,9 @@ E. 同一工具同一参数不要重复调用；查询类拿到的数据直接�
     /** suspend 版本（SkillExecutor.execute 是 suspend） */
     suspend fun executeSuspend(fn: String, args: Map<String, String>, isAdmin: Boolean, userId: Long, db: Database, channel: String = "qq"): String {
         // 权限表：函数 -> (最低权限, 风险)
-        val perm = when (fn) {
+        // ★ v1.318.13 动态 MCP 工具（形如「服务器名__工具名」）此前落到 else 分支被当成 user/read，
+        //   等于普通用户对外部 MCP 工具无限制直调；显式提级为 user/modify，与 mcp_call 口径一致
+        val perm = if (fn.contains("__")) "user" to "modify" else when (fn) {
             "gateway_status", "speed_ranking", "active_model", "traffic_total", "token_total",
             "user_balance", "qq_points_rank", "help", "web_search", "heartbeat_status", "heartbeat_check", "sys_health",
             "weather_now", "translate", "news_top",  // ★ v1.218 实用内置：天气/翻译/新闻（user/read）
