@@ -323,3 +323,48 @@
 - Git：master `fc7b240`、tag `v1.318.12`、Release 499703253
 - 备份：DockerQiTongGateway-v1.318.12-{src,jar,bundle}.zip + .sha256（留 12/11/10）
 - 冒烟：兜底 SSE 带 `data: ` 前缀 ✅ / JSON→SSE 本地转换 ✅
+
+---
+
+## ✅ v1.318.13（2026-12-28）MCP 账号授权码 / 权限分级 / 后台管理
+
+### 需求（练桐原话要点）
+1. MCP key 验证 → 用账号下 6 位数字验证，验证后每次发话自动带上下文
+2. MCP 工具全部可添加删除，后台加 MCP 管理开关，显示包含哪些工具
+3. QQ 绑定码 → 改成「账号授权码绑定」，群里直接发码即可绑定
+4. 后台全部设置按用户权限（6 位码 / key）分级操控，添加删除编辑批量都要有
+5. MCP 功能要在首页标记「本站支持 MCP 对接」，每个节点下都支持
+
+### 实现
+| 模块 | 改动 |
+|---|---|
+| `McpServer.kt` | `handle(database, body, userId, isAdmin, anonymous, accountLabel)`；全局开关校验返 -32003；`instructions` + `_context` 注入；`toolsArray(isAdmin, anonymous)` 按身份裁剪；新增 `isReadOnlyTool()` / `accountContext()` |
+| `Main.kt` | 新增 `McpAuth` data class + `resolveMcpAuth()`（6 位码 → sk- Key → 会话 → 匿名只读）；两处 `/mcp`（Web 18080 / 网关 18889）统一鉴权；新增 7 个端点；`/api/me/bind-code` 改长期授权码 |
+| `Database.kt` | 新建 `mcp_tokens` 表 + 6 个方法：`ensureMcpToken` / `getMcpTokens` / `resolveMcpToken` / `setMcpTokenEnabled` / `deleteMcpToken` / `rotateMcpToken` |
+| `SandboxEngine.kt` | `fn.contains("__")` 动态 MCP 工具权限提级 `user/modify` |
+| `QqBotManager/WeixinBotManager/MessagePipeline/PipelineGate` | 支持「账号授权码 / 授权码 / 绑定码」三种前缀，优先 `resolveMcpToken`，旧一次性码保留回落 |
+| `AdminJs1/3/6.kt` | MCP 页重建（服务卡片 + 工具总览 + 授权码卡片 + 全选批量）；个人中心改「账号授权码」；首页节点加 MCP 对接徐章 |
+
+### 新增端点
+- `GET/POST /api/mcp/settings` — 管理开关 + 统计
+- `GET /api/mcp/tools-all` — 164 个工具全量
+- `GET/POST /api/mcp/tokens`、`POST /api/mcp/tokens/toggle`、`DELETE /api/mcp/tokens/{code}`
+- `POST /api/mcp/batch` — action=enable/disable/delete
+- `GET /api/mcp/nodes` — 各节点 /mcp 地址
+
+### 三级工具数
+匿名只读 **38** < 普通用户 **65** < 管理员 **164**
+
+### 发布数据
+- GitHub：master `9ee1e02a`、tag `v1.318.13`、Release `500374500`
+- 本地 HEAD：`08a4a1be`（tree `7019a001` 与远端 `9ee1e02a` 完全一致）
+- 线上：`version=1.318.13`、jar sha256 `2ec01e8ec5b166725fbcf64e667b7aabb3c6fb94c3f5f817cc0a4c813bc1efa0`、容器 healthy
+- 备份四件套：`DockerQiTongGateway-v1.318.13-{src,jar,bundle}.zip` + `.sha256`
+
+### 验证
+- 本地冒烟 28 项全绿（独立 DB `/tmp/smoke131813`）
+- `scripts/check_adminjs.py` 通过；`tools/check_admin_js.py http://127.0.0.1:18093` 通过（511119 字符）
+- 三次编译：失败（Long/Int 比较）→ 成功 4m22s → 成功 2m40s → 成功 1m13s（accountContext if/else 修复）
+
+### 本轮新踩坑
+- 见 PITFALLS.md **A86**（sdcard 仓库 `reset --hard` 拖坏工作区）与 **A87**（jar mtime 比源码旧误报）

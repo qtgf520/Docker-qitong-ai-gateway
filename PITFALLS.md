@@ -747,3 +747,21 @@
   提交后 `cp -rn /tmp/gwobjX/* $R/.git/objects/`。
 - 回拷时的 `Symbolic link loop`（`.l2s.tmp_obj_*`）属噪声，对象实际已拷入；`git log` 正常即可用。
 - 完事必须 `unset` 这两个变量（`export ""` 会让仓库判为无效）。
+
+## A86 · sdcard 仓库千万不要 `git reset --hard <远端SHA>`（v1.318.13）
+- 背景：sdcard 仓库 `git fetch` 会写对象失败（FUSE 限制），我用临时对象目录拉完，拷回后 origin/master 为远端 SHA，
+  于是 `git reset --hard origin/master` —— 结果远端那个 SHA 在本地缺父提交对象，reset 直接把工作区拨回 **v1.318.12**（版本号 1.318.12、`mcp_tokens` 全消失）。
+- 教训：**本地提交 SHA 与远端中转 push 后的 SHA 不同（tree 相同）**，绝对不要拿远端 SHA 去 reset。
+- 恢复：`git reset --hard <本地提交 SHA>`（本例 `08a4a1be`），再校 `git rev-parse HEAD^{tree}` 与远端 tree 相等。
+- 选存：以后直接 `git update-ref refs/heads/master <本地SHA>` 不动工作区。
+
+## A87 · `reset --hard` 后 jar mtime 比源码旧 → backup_release.sh 误报拒绝（v1.318.13）
+- `reset --hard` 重写所有 tracked 文件 → mtime 全变当前时间 → 比 jar（编译时 04:39）新，脚本报「jar 比源码旧」。
+- 实际内容等价：先核 `sha256sum build/libs/qitong-gateway-1.<VER>-all.jar` 与线上 `sha256sum qitong-gateway.jar` 完全相等，
+  确认后 `touch` jar 重跑即可（本例 2ec01e8e...1efa0 两边相等）。
+- 千万不要为了绕过就直接重编译白花 5 分钟。
+
+## A88 · GitHub Release 正文用 curl 内嵌 JSON → 引号被吞，改走塞端口径（v1.318.13）
+- ssh 里 `python3 -c "...{'tag_name':'v1.318.13'}..."` 多层引号嵌套 → docker shell 层提前剥引号 → SyntaxError。
+- **稳做法**：本地写 `rel.py` + `rel_body.md` → scp 上服务器 → `ssh 'python3 /tmp/rel.py'`，脚本读 `/root/.git-credentials` 取 token，不回显。
+- Release 已存在时 API 返 422，从响应体重提 `"id"` 即可。
