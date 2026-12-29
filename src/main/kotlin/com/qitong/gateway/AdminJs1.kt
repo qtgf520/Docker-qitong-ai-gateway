@@ -83,6 +83,10 @@ function api(url, opts){
  var headers = { 'Authorization': 'Bearer ' + token };
  var body = opts.body;
  if(body && typeof body === 'object'){ headers['Content-Type'] = 'application/json'; body = JSON.stringify(body); }
+ // ★ v1.318.20 修复「选了服务商仍报缺少服务商」致命 bug：调用方传 JSON.stringify(x) 字符串时
+ //   typeof body === 'object' 为假 → 不设 Content-Type → Ktor receive<JsonObject>() 反序列化失败 → 后端拿到空对象
+ //   历史报应面：多key 添加 Key/积分池保存、agent-v2 状态、记忆批量删除 等 9 处调用全部静默失败
+ else if(typeof body === 'string' && body.length){ headers['Content-Type'] = 'application/json'; }
  // ★ v1.218 修复「加载中一直显示」：fetch 默认无超时，网络挂起时 promise 永不 resolve → 占位加载文案永不替换
  //   加 15s 超时 AbortController，超时返回明确的网络错误标志（调用方可自行判断展示错误占位）
  return new Promise(function(resolve){

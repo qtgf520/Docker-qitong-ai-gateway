@@ -1,3 +1,21 @@
+## ✅ v1.318.20（修「选了服务商仍报缺少服务商」：前端 api() 字符串 body 未带 Content-Type）
+
+> 记录时间：2026-12-29 22:50 / 用户原话：「自己看 啥原因 继续修 我都选了 还是报错 无服务商？ 有毒吧」
+
+**截图取证**：弹窗里“所属服务商”已选「綦桐合作商1rrx (P2)」、API Key 已填，点保存仍弹「缺少服务商（请先在弹窗里选择所属服务商）」—— 这句是后端 MultiKeyManager.saveKey 的文案，证明后端收到的是空对象。
+
+**根因（两层）**
+1. 前端 `api()`：只对 `typeof body === 'object'` 才 JSON.stringify 并加 `Content-Type: application/json`；而 `mkEditKey` 传的是 `body: JSON.stringify(body)`（字符串）→ 请求无 Content-Type。
+2. 后端：Ktor `call.receive<JsonObject>()` 在无 JSON 头/二次字符串化时抛错，`runCatching{}.getOrElse{ buildJsonObject{} }` 吞掉 → providerId=0 → 403「缺少服务商」。
+3. 为何之前快速验证通过：curl 带了 Content-Type，掩盖了浏览器端的真因。
+
+**改动文件**
+- `AdminJs1.kt` — `api()` 增加字符串 body 分支补 Content-Type
+- `Main.kt` — 新增 `ApplicationCall.receiveJsonObjectLoose()`；全部 `call.receive<JsonObject>()`（172 处）改走该函数
+- `model/Models.kt`、`build.gradle.kts` — 1.318.20
+- `db/Database.kt` — 更新日志种子新增 v1.318.20
+- `README.md`、`TASK_STATE.md`、`CHANGELOG-v1.318.20.md`
+
 ## ✅ v1.318.19（彻底修：多key 添加 403「缺少服务商」）
 
 > 记录时间：2026-12-29 22:00 / 用户原话：「为啥 添加 时还是会提示 缺少服务商 … 还是无法添加 … 快点我着急添加」

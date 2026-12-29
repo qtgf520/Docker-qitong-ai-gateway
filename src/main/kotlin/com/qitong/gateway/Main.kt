@@ -863,7 +863,7 @@ fun Application.moduleWeb(database: Database) {
 
         // 认证
         post("/api/auth/register") {
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val uname = body["username"]?.jsonPrimitive?.content ?: ""
             // ★ v1.289 安全修复：公开注册默认关闭（防任何人注册后直接用 /api/linux/* 开 shell）
             //   管理员可后台 setConfig allow_public_register=true 临时开启（需配合邀请码）
@@ -894,7 +894,7 @@ fun Application.moduleWeb(database: Database) {
             else AdminApi.fail(call, result.exceptionOrNull()?.message ?: "注册失败", 400)
         }
         post("/api/auth/login") {
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             // ★ v1.290 安全加固：登录防爆破（v1.289 之前只在第 5 次失败发告警，但不锁定 → 可无限尝试）
             //   现同一 IP 连续 5 次失败锁定 15 分钟，且在校验密码前就拦截，避免无谓的密码哈希开销。
             val clientIp = call.request.local.remoteHost
@@ -969,7 +969,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/auth/totp/bind") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val secret = body["secret"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "密钥缺失", 400); return@post }
             val code = body["code"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "验证码缺失", 400); return@post }
             if (!com.qitong.gateway.auth.Totp.verify(secret, code)) { AdminApi.fail(call, "验证码错误，请重试", 400); return@post }
@@ -979,7 +979,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/auth/totp/disable") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val code = body["code"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "验证码缺失", 400); return@post }
             if (user.totpSecret.isBlank()) { AdminApi.fail(call, "未开启两步验证", 400); return@post }
             if (!com.qitong.gateway.auth.Totp.verify(user.totpSecret, code)) { AdminApi.fail(call, "验证码错误", 400); return@post }
@@ -994,7 +994,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/auth/change-password") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val oldPwd = body["oldPassword"]?.jsonPrimitive?.content ?: ""
             val newPwd = body["newPassword"]?.jsonPrimitive?.content ?: ""
             val result = AuthManager.changePassword(database, user, oldPwd, newPwd)
@@ -1006,7 +1006,7 @@ fun Application.moduleWeb(database: Database) {
         get("/api/providers") { val u = call.requireAuth(database) ?: return@get; AdminApi.ok(call, AdminApi.getVisibleProviders(database, u)) }
         post("/api/providers") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = AdminApi.saveProvider(database, body, u)
             if (id < 0) AdminApi.fail(call, "无权限管理该服务商", 403)
             else AdminApi.ok(call, mapOf("id" to id), "保存成功")
@@ -1089,7 +1089,7 @@ fun Application.moduleWeb(database: Database) {
             if (provider == null || (!AdminApi.canManageResource(u, AdminApi.Perm.P_MANAGE, provider.ownerId))) {
                 AdminApi.fail(call, "无权限向该服务商添加模型", 403); return@post
             }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val items = body["items"]?.jsonArray?.mapNotNull { el ->
                 runCatching {
                     val o = el.jsonObject
@@ -1121,7 +1121,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/multikey/keys") {
             val u = call.requireAuth(database) ?: return@post
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val (id, msg) = com.qitong.gateway.http.MultiKeyManager.saveKey(database, body, u)
             if (id < 0) AdminApi.fail(call, msg, 403)
             else AdminApi.ok(call, mapOf("id" to id), msg)
@@ -1144,7 +1144,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/multikey/pools") {
             val u = call.requireAuth(database) ?: return@post
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val (id, msg) = com.qitong.gateway.http.MultiKeyManager.savePool(database, body, u)
             if (id < 0) AdminApi.fail(call, msg, 403)
             else AdminApi.ok(call, mapOf("id" to id), msg)
@@ -1178,7 +1178,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/providers/{id}/reveal") {
             val id = call.parameters["id"]?.toLongOrNull() ?: run { AdminApi.fail(call, "服务商ID无效", 400); return@post }
             val u = call.requireAuth(database) ?: return@post
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val password = body["password"]?.jsonPrimitive?.content ?: ""
             val (ok, result) = AdminApi.revealProviderKey(database, u, id, password)
             if (!ok) { AdminApi.fail(call, result ?: "验证失败", 403); return@post }
@@ -1193,7 +1193,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/models") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = AdminApi.saveModel(database, body, u)
             if (id < 0) AdminApi.fail(call, "无权限管理该模型", 403)
             else AdminApi.ok(call, mapOf("id" to id), "保存成功")
@@ -1207,7 +1207,7 @@ fun Application.moduleWeb(database: Database) {
         // 模型启用/停用
         post("/api/models/toggle") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "模型ID无效", 400); return@post }
             val model = database.getModelById(id) ?: run { AdminApi.fail(call, "模型不存在", 404); return@post }
             if (!AdminApi.canManageResource(u, AdminApi.Perm.M_MANAGE, model.ownerId)) { AdminApi.fail(call, "无权限操作该模型", 403); return@post }
@@ -1220,7 +1220,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.173 模型按用户隐藏/显示（纯按当前用户隔离，非全局；管理员/代理/普通用户各自生效）
         post("/api/models/hide") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "模型ID无效", 400); return@post }
             val model = database.getModelById(id)
             if (model == null) { AdminApi.fail(call, "模型不存在", 404); return@post }
@@ -1239,7 +1239,7 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             // 系统级测速需权限：admin 或 system.speedtest
             if (!AdminApi.hasPerm(u, AdminApi.Perm.SYS_SPEED)) { AdminApi.fail(call, "无权限执行全局测速", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val autoClose = body["autoClose"]?.let {
                 when { it is JsonPrimitive && it.isString -> it.content == "true" || it.content == "1"; else -> false }
             } ?: false
@@ -1254,7 +1254,7 @@ fun Application.moduleWeb(database: Database) {
             if (provider == null || (!AdminApi.canManageResource(u, AdminApi.Perm.P_MANAGE, provider.ownerId))) {
                 AdminApi.fail(call, "无权限测速该服务商模型", 403); return@post
             }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val modelId = body["modelId"]?.jsonPrimitive?.content ?: ""
             if (modelId.isBlank()) { AdminApi.fail(call, "模型名不能为空", 400); return@post }
             val r = AdminApi.probeUpstreamModel(database, id, modelId)
@@ -1292,7 +1292,7 @@ fun Application.moduleWeb(database: Database) {
         // 单模型测速（前端逐个调用，测一个显示一个，对齐原APP缓冲流式刷新）
         post("/api/speedtest/one") {
             val u = call.requireAuth(database) ?: return@post
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val providerId = body["providerId"]?.jsonPrimitive?.content?.toLongOrNull() ?: -1
             val modelId = body["modelId"]?.jsonPrimitive?.content ?: ""
             // 权限：管理员可测全部；普通用户只能测自己可见的模型（公用+自己的）
@@ -1320,7 +1320,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.285 测速目标 CRUD：添加（模型不存在则自动入库）→ 可选立即测速；删除/修改复用 /api/models
         post("/api/speedtest/targets") {
             val u = call.requireAuth(database) ?: return@post
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             fun flag(k: String, def: Boolean): Boolean = body[k]?.let {
                 when { it is JsonPrimitive -> it.content == "true" || it.content == "1"; else -> def }
             } ?: def
@@ -1361,7 +1361,7 @@ fun Application.moduleWeb(database: Database) {
             if (SpeedTaskRunner.state.running) { AdminApi.ok(call, SpeedTaskRunner.snapshot(), "测速已在运行中"); return@post }
             val models = AdminApi.getSpeedTestModels(database, u, "all")
             if (models.isEmpty()) { AdminApi.fail(call, "暂无待测速的模型", 400); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             // ★ v1.231 统一用 content 判断：JSON 布尔 true 的 content="true"、字符串 "true" 也是 "true"、数字 1 是 "1"
             fun boolOf(k: String, def: Boolean): Boolean = body[k]?.let {
                 when {
@@ -1471,7 +1471,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/failover/toggle") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val en = body["enabled"]?.let { it is JsonPrimitive && (it.content == "true" || it.content == "1") } ?: true
             database.setConfig("auto_failover", en.toString())
             database.addOpLog(u.id, u.username, "故障切换", "自动故障转移 ${if (en) "开启" else "关闭"}", call.request.local.remoteHost)
@@ -1480,7 +1480,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.255 手动切换活跃模型
         post("/api/failover/switch") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val key = body["modelKey"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (key.isBlank()) { AdminApi.fail(call, "modelKey 不能为空", 400); return@post }
             val pid = key.substringBefore("::").toLongOrNull()
@@ -1517,7 +1517,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.107 按 API Key label 删除用量（普通用户只能删自己的；管理员可删任意）
         post("/api/usage/clear-key") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val label = body["label"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "密钥标识无效", 400); return@post }
             val n = if (u.role == "admin") database.deleteTokenUsageByApiKey(label)
                 else database.deleteTokenUsageByApiKey(label, u.id)
@@ -1526,7 +1526,7 @@ fun Application.moduleWeb(database: Database) {
         // 删除单条用量记录：普通用户只能删自己的；管理员可删任何
         post("/api/usage/delete") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "记录ID无效", 400); return@post }
             val ok = if (u.role == "admin") database.deleteTokenUsage(id)
                 else database.deleteTokenUsage(id, u.id)
@@ -1536,7 +1536,7 @@ fun Application.moduleWeb(database: Database) {
         // 按模型清理用量：普通用户删自己该模型；管理员删任意
         post("/api/usage/clear-model") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val modelKey = body["modelKey"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "模型Key无效", 400); return@post }
             val n = if (u.role == "admin") database.deleteTokenUsageByModel(modelKey)
                 else database.deleteTokenUsageByModel(modelKey, u.id)
@@ -1558,7 +1558,7 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             // 修改系统配置需权限：admin 或 system.config
             if (!AdminApi.hasPerm(u, AdminApi.Perm.SYS_CONFIG)) { AdminApi.fail(call, "无权限修改系统配置", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             AdminApi.setConfigs(database, body)
             AdminApi.ok(call, null, "已保存")
         }
@@ -1641,7 +1641,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/prices") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可维护价格表", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val modelId = body["modelId"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "模型ID不能为空", 400); return@post }
             val inputPrice = body["inputPrice"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
             val outputPrice = body["outputPrice"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: (inputPrice * com.qitong.gateway.http.PricingTable.OUTPUT_MULTIPLIER)
@@ -1677,7 +1677,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/model-mappings") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val alias = body["alias"]?.jsonPrimitive?.content?.trim() ?: run { AdminApi.fail(call, "映射名不能为空", 400); return@post }
             val targets = body["targets"]?.jsonPrimitive?.content?.trim() ?: run { AdminApi.fail(call, "目标模型不能为空", 400); return@post }
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
@@ -1711,7 +1711,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/pricing-rules") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val name = body["name"]?.jsonPrimitive?.content?.trim() ?: run { AdminApi.fail(call, "规则名不能为空", 400); return@post }
             val modelPattern = body["modelPattern"]?.jsonPrimitive?.content?.trim() ?: ""
@@ -1748,7 +1748,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/channel-groups") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content?.trim() ?: run { AdminApi.fail(call, "组名不能为空", 400); return@post }
             val description = body["description"]?.jsonPrimitive?.content?.trim() ?: ""
             database.saveChannelGroup(name, description)
@@ -1766,7 +1766,7 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
             val id = call.parameters["id"]?.toLongOrNull() ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val group = body["group"]?.jsonPrimitive?.content?.trim() ?: ""
             val m = database.getModelById(id) ?: run { AdminApi.fail(call, "模型不存在", 404); return@post }
             database.updateModel(m.copy(channelGroup = group))
@@ -1794,7 +1794,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/backups/restore") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content ?: ""
             if (name.isBlank()) { AdminApi.fail(call, "备份名不能为空", 400); return@post }
             val ok = runCatching { com.qitong.gateway.monitor.BackupManager.restore(name, database.dbPath()) }.getOrDefault(false)
@@ -1806,7 +1806,7 @@ fun Application.moduleWeb(database: Database) {
         get("/api/keys") { val u = call.requireAuth(database) ?: return@get; AdminApi.ok(call, AdminApi.getVisibleApiKeys(database, u)) }
         post("/api/keys") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             if (AdminApi.addApiKey(database, body, u)) AdminApi.ok(call, null, "添加成功")
             else AdminApi.fail(call, "密钥已存在或无效", 400)
         }
@@ -1821,7 +1821,7 @@ fun Application.moduleWeb(database: Database) {
         get("/api/rules") { val u = call.requireAuth(database) ?: return@get; AdminApi.ok(call, AdminApi.getVisibleRules(database, u)) }
         post("/api/rules") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = AdminApi.saveRule(database, body, u)
             if (id < 0) AdminApi.fail(call, "无权限管理该规则", 403)
             else AdminApi.ok(call, mapOf("id" to id), "保存成功")
@@ -1874,7 +1874,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/mp/bots") {
             val u = call.requireAuth(database) ?: return@post
             if (!requireAdminMp(u)) { AdminApi.fail(call, "仅管理员可管理公众号", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             // 编辑时不留空覆盖：token/secret 未填则保留原值
             val old = if (id > 0) database.getMpBotById(id) else null
@@ -1930,7 +1930,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/mp/keywords") {
             val u = call.requireAuth(database) ?: return@post
             if (!requireAdminMp(u)) { AdminApi.fail(call, "仅管理员可管理公众号", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val kid = database.saveMpKeyword(mapOf(
                 "id" to id,
@@ -1977,7 +1977,7 @@ fun Application.moduleWeb(database: Database) {
         // 新建知识库
         post("/api/kb/bases") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (name.isBlank()) { AdminApi.fail(call, "知识库名称不能为空", 400); return@post }
             val description = body["description"]?.jsonPrimitive?.content ?: ""
@@ -1993,7 +1993,7 @@ fun Application.moduleWeb(database: Database) {
             val kb = database.getKbBaseById(id) ?: run { AdminApi.fail(call, "知识库不存在", 404); return@post }
             // 权限：管理员或 owner
             if (u.role != "admin" && (kb["ownerId"] as? Long) != u.id) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (name.isBlank()) { AdminApi.fail(call, "名称不能为空", 400); return@post }
             val description = body["description"]?.jsonPrimitive?.content ?: ""
@@ -2021,7 +2021,7 @@ fun Application.moduleWeb(database: Database) {
         // 上传文档到知识库（文本内容直接入库分块；接收 JSON {kbId, title, content}）
         post("/api/kb/docs") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val kbId = body["kbId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (kbId <= 0) { AdminApi.fail(call, "缺少 kbId", 400); return@post }
             val title = body["title"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -2040,7 +2040,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.246 上传文件到知识库（JSON + Base64，支持 PDF/DOCX/TXT/MD；前端选文件自动转 Base64）
         post("/api/kb/upload") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val kbId = body["kbId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (kbId <= 0) { AdminApi.fail(call, "缺少 kbId", 400); return@post }
             val kb = database.getKbBaseById(kbId) ?: run { AdminApi.fail(call, "知识库不存在", 404); return@post }
@@ -2099,7 +2099,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/kb/embedding") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val model = body["model"]?.jsonPrimitive?.content?.trim().orEmpty()
             database.setConfig("kb_embedding_model", model)
             val active = com.qitong.gateway.kb.KBEngine.resolveEmbeddingModel(database)
@@ -2108,7 +2108,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/kb/reindex") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val kbId = body["kbId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (kbId <= 0) { AdminApi.fail(call, "缺少 kbId", 400); return@post }
             val (n, msg) = com.qitong.gateway.kb.KBEngine.reindex(database, kbId)
@@ -2124,7 +2124,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/channels") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (name.isBlank()) { AdminApi.fail(call, "渠道名称不能为空", 400); return@post }
@@ -2161,7 +2161,7 @@ fun Application.moduleWeb(database: Database) {
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
             val id = call.parameters["id"]?.toLongOrNull() ?: return@post
             val ch = database.getChannelById(id) ?: run { AdminApi.fail(call, "渠道不存在", 404); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val text = body["text"]?.jsonPrimitive?.content ?: ""
             if (text.isBlank()) { AdminApi.fail(call, "消息内容不能为空", 400); return@post }
             val (ok, detail) = com.qitong.gateway.platform.ChannelManager.send(ch, text)
@@ -2183,7 +2183,7 @@ fun Application.moduleWeb(database: Database) {
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
             val channelId = call.parameters["id"]?.toLongOrNull() ?: return@post
             if (database.getChannelById(channelId) == null) { AdminApi.fail(call, "渠道不存在", 404); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { "定时推送" }
             val cron = body["cron"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -2247,7 +2247,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/channels/broadcast") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val text = body["text"]?.jsonPrimitive?.content ?: ""
             if (text.isBlank()) { AdminApi.fail(call, "消息内容不能为空", 400); return@post }
             val ids = body["ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull?.toLongOrNull() } ?: emptyList()
@@ -2361,7 +2361,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/bots") {
             val u = call.requireAuth(database) ?: return@post
             if (!requireAdminQQ(u)) { AdminApi.fail(call, "仅管理员可管理QQ机器人", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val appid = body["appid"]?.jsonPrimitive?.content?.trim().orEmpty()
             var token = body["token"]?.jsonPrimitive?.content?.trim().orEmpty()
             var appSecret = body["appSecret"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -2426,7 +2426,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/groups/update") {
             val u = call.requireAuth(database) ?: return@post
             if (!requireAdminQQ(u)) { AdminApi.fail(call, "仅管理员可修改群配置", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val groupOpenid = body["groupOpenid"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (groupOpenid.isBlank()) { AdminApi.fail(call, "groupOpenid 不能为空", 400); return@post }
             val aiEnabled = body["aiEnabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()
@@ -2462,7 +2462,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/users/perm-group") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             val groupOpenid = body["groupOpenid"]?.jsonPrimitive?.content?.trim().orEmpty()
             val level = body["level"]?.jsonPrimitive?.content?.toIntOrNull() ?: 1
@@ -2481,7 +2481,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/weixin/users/perm") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (openid.isBlank()) { AdminApi.fail(call, "openid 不能为空", 400); return@post }
             val level = body["level"]?.jsonPrimitive?.content?.toIntOrNull() ?: 1
@@ -2492,7 +2492,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/weixin/users/update") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (openid.isBlank()) { AdminApi.fail(call, "openid 不能为空", 400); return@post }
             val displayName = body["displayName"]?.jsonPrimitive?.content?.trim()
@@ -2557,7 +2557,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/weixin/qrcode/confirm") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val qrcode = body["qrcode"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (qrcode.isBlank()) { AdminApi.fail(call, "缺少 qrcode 参数", 400); return@post }
             // 长轮询最多 5 分钟：用协程跑避免阻塞请求线程（简化：直接同步最多 35s 轮询几轮，前端定时刷新）
@@ -2566,7 +2566,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/weixin/bots") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0
             // ★ v70 编辑保存不覆盖 token：botToken 为空且已存在 → 保留原 token（防止编辑后机器人死）
             val old = if (id > 0) database.getWeixinBotById(id) else null
@@ -2677,7 +2677,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/platform/settings") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val channel = body["channel"]?.jsonPrimitive?.content ?: ""
             if (channel !in listOf("qq", "weixin", "mp")) { AdminApi.fail(call, "channel 必须是 qq/weixin/mp", 400); return@post }
             val updates = mutableMapOf<String, Any?>()
@@ -2717,7 +2717,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/platform/messages/clear") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrNull()
+            val body: JsonObject? = runCatching { call.receiveJsonObjectLoose() }.getOrNull()
             val channel = body?.get("channel")?.jsonPrimitive?.content ?: ""
             val n = database.clearPlatformMessages(channel)
             AdminApi.ok(call, null, "已清空 $n 条消息记录")
@@ -2739,7 +2739,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/plugins/test") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val text = body["text"]?.jsonPrimitive?.content ?: ""
             val channel = body["channel"]?.jsonPrimitive?.content ?: "qq"
             val r = com.qitong.gateway.plugin.PluginManager.onMessage(text, channel, "test_user", "test_group", "测试同学")
@@ -2764,7 +2764,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/plugins/invoke") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (name.isBlank()) { AdminApi.fail(call, "缺少工具名", 400); return@post }
             val argsObj = body["args"]?.jsonObject
@@ -2781,7 +2781,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/plugins/toggle") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content ?: ""
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBoolean() ?: true
             val ok = com.qitong.gateway.plugin.PluginManager.setEnabled(id, enabled)
@@ -2791,7 +2791,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/plugins/remove") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content ?: ""
             val ok = com.qitong.gateway.plugin.PluginManager.remove(id)
             if (ok) AdminApi.ok(call, null, "插件已卸载")
@@ -2800,7 +2800,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/plugins/install") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val url = body["url"]?.jsonPrimitive?.content ?: ""
             val msg = com.qitong.gateway.plugin.PluginManager.installFromUrl(url)
             if (msg.startsWith("✅")) AdminApi.ok(call, null, msg) else AdminApi.fail(call, msg)
@@ -2809,7 +2809,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/plugins/market") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val url = body["url"]?.jsonPrimitive?.content ?: ""
             val install = body["install"]?.jsonPrimitive?.content?.toBoolean() == true
             AdminApi.ok(call, null, com.qitong.gateway.plugin.PluginManager.marketPull(url, install))
@@ -2824,7 +2824,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/tg/bot") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val token = body["botToken"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (token.isBlank()) { AdminApi.fail(call, "botToken 必填（Telegram @BotFather 创建）", 400); return@post }
             val cur = database.getConfig("tg_bots", "").split(",").filter { it.isNotBlank() }.toMutableList()
@@ -2868,7 +2868,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/create") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val label = body["label"]?.jsonPrimitive?.content?.trim().orEmpty()
             val ttl = body["ttlMinutes"]?.jsonPrimitive?.content?.toIntOrNull() ?: 30
             // ★ v79 沙盒用户隔离：创建时记录归属人
@@ -2881,7 +2881,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/set-ttl") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content.orEmpty()
             val ttl = body["ttlMinutes"]?.jsonPrimitive?.content?.toIntOrNull() ?: 30
             if (id.isBlank()) { AdminApi.fail(call, "会话ID无效", 400); return@post }
@@ -2900,7 +2900,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/linux/install") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可安装系统", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val distroId = body["distroId"]?.jsonPrimitive?.content?.trim().orEmpty()
             val (okd, msg) = com.qitong.gateway.http.LinuxSystemManager.install(distroId)
             if (okd) AdminApi.ok(call, null, msg) else AdminApi.fail(call, msg, 400)
@@ -2908,7 +2908,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/linux/remove") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可卸载系统", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val distroId = body["distroId"]?.jsonPrimitive?.content?.trim().orEmpty()
             val (okd, msg) = com.qitong.gateway.http.LinuxSystemManager.remove(distroId)
             if (okd) AdminApi.ok(call, null, msg) else AdminApi.fail(call, msg, 400)
@@ -2922,7 +2922,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/linux/create") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val distroId = body["distroId"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (distroId.isBlank()) { AdminApi.fail(call, "请选择系统（如 alpine/debian）", 400); return@post }
             val label = body["label"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -2932,7 +2932,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/linux/exec") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
             val cmd = body["cmd"]?.jsonPrimitive?.content.orEmpty()
             if (id.isBlank()) { AdminApi.fail(call, "会话ID无效", 400); return@post }
@@ -2943,7 +2943,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/linux/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (id.isBlank()) { AdminApi.fail(call, "会话ID无效", 400); return@post }
             if (!com.qitong.gateway.http.LinuxSystemManager.canAccess(id, u.id)) { AdminApi.fail(call, "无权操作", 403); return@post }
@@ -2955,7 +2955,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/linux/set-permanent") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
             val permanent = body["permanent"]?.let {
                 when { it is JsonPrimitive -> it.content == "true" || it.content == "1"; else -> false }
@@ -2976,7 +2976,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/ai-exec") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val req = body["req"]?.jsonPrimitive?.content?.trim().orEmpty()
             val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (req.isBlank()) { AdminApi.fail(call, "请描述你的需求", 400); return@post }
@@ -2999,7 +2999,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/exec") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content.orEmpty()
             val cmd = body["cmd"]?.jsonPrimitive?.content.orEmpty()
             if (id.isBlank()) { AdminApi.fail(call, "会话ID无效", 400); return@post }
@@ -3013,7 +3013,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/close") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content.orEmpty()
             // ★ v79 归属校验
             val closed = if (id.isBlank()) { com.qitong.gateway.http.TerminalManager.closeAll(); true }
@@ -3026,7 +3026,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/run-async") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val cmd = body["cmd"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (cmd.isBlank()) { AdminApi.fail(call, "命令为空", 400); return@post }
             val msg = com.qitong.gateway.http.TerminalManager.startAsync(cmd)
@@ -3118,7 +3118,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/async-stop") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (id.isBlank()) { AdminApi.fail(call, "缺少 id", 400); return@post }
             val (found, msg) = com.qitong.gateway.http.TerminalManager.stopAsync(id)
@@ -3136,7 +3136,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/file/read") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val path = body["path"]?.jsonPrimitive?.content.orEmpty()
             if (path.isBlank()) { AdminApi.fail(call, "路径为空", 400); return@post }
             val (ok, out) = com.qitong.gateway.http.TerminalManager.readFile(path)
@@ -3146,7 +3146,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/file/write") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val path = body["path"]?.jsonPrimitive?.content.orEmpty()
             val content = body["content"]?.jsonPrimitive?.content.orEmpty()
             if (path.isBlank()) { AdminApi.fail(call, "路径为空", 400); return@post }
@@ -3158,7 +3158,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/file/glob") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val path = body["path"]?.jsonPrimitive?.content ?: "/data/qitong"
             val kw = body["keyword"]?.jsonPrimitive?.content.orEmpty()
             val (ok, out) = com.qitong.gateway.http.TerminalManager.globFiles(path, kw)
@@ -3169,7 +3169,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/file/rename") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val path = body["path"]?.jsonPrimitive?.content.orEmpty()
             val newName = body["newName"]?.jsonPrimitive?.content.orEmpty()
             if (path.isBlank() || newName.isBlank()) { AdminApi.fail(call, "路径/新名称不能为空", 400); return@post }
@@ -3181,7 +3181,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/file/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val path = body["path"]?.jsonPrimitive?.content.orEmpty()
             if (path.isBlank()) { AdminApi.fail(call, "路径为空", 400); return@post }
             val (ok, out) = com.qitong.gateway.http.TerminalManager.deleteFile(path)
@@ -3198,7 +3198,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/ssh/save") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val cfg = com.qitong.gateway.http.TerminalManager.SshConfig(
                 name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty(),
                 host = body["host"]?.jsonPrimitive?.content?.trim().orEmpty(),
@@ -3213,14 +3213,14 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/ssh/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content.orEmpty()
             AdminApi.ok(call, null, if (com.qitong.gateway.http.TerminalManager.deleteSshConfig(name)) "已删除" else "配置不存在")
         }
         post("/api/terminal/ssh/test") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content.orEmpty()
             val (ok, out) = com.qitong.gateway.http.TerminalManager.sshTest(name)
             if (!ok) { AdminApi.fail(call, out, 400); return@post }
@@ -3229,7 +3229,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/terminal/ssh/exec") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content.orEmpty()
             val cmd = body["cmd"]?.jsonPrimitive?.content.orEmpty()
             val workdir = body["workdir"]?.jsonPrimitive?.content.orEmpty()
@@ -3246,7 +3246,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/skills") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && !AdminApi.hasPerm(u, AdminApi.Perm.SYS_SPEED)) { AdminApi.fail(call, "仅管理员可管理技能", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             val trigger = body["trigger"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -3268,7 +3268,7 @@ fun Application.moduleWeb(database: Database) {
         // 测试技能执行
         post("/api/skills/run") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val skillId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "技能ID无效", 400); return@post }
             val skill = database.getSkills(0).firstOrNull { it["id"] as Long == skillId }
                 ?: run { AdminApi.fail(call, "技能不存在", 404); return@post }
@@ -3316,7 +3316,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/mcp") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             val serverType = body["serverType"]?.jsonPrimitive?.content ?: "http"
@@ -3338,7 +3338,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/mcp/test") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val url = body["url"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (url.isBlank()) { AdminApi.fail(call, "URL必填", 400); return@post }
             val ok = try {
@@ -3402,7 +3402,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/mcp/settings") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()
             if (enabled == null) { AdminApi.fail(call, "enabled 必填（true/false）", 400); return@post }
             database.setConfig("mcp_server_enabled", if (enabled) "true" else "false")
@@ -3418,7 +3418,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/mcp/tokens") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val rotate = body["rotate"]?.jsonPrimitive?.content?.toBoolean() ?: false
             val label = body["label"]?.jsonPrimitive?.content?.trim().orEmpty()
             val code = if (rotate) database.rotateMcpToken(u.id, label) else database.ensureMcpToken(u.id, label)
@@ -3428,7 +3428,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/mcp/tokens/toggle") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val code = body["code"]?.jsonPrimitive?.content?.trim().orEmpty()
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
             if (code.length != 6 || !code.all { it.isDigit() }) { AdminApi.fail(call, "授权码格式错误（需 6 位数字）", 400); return@post }
@@ -3470,7 +3470,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/mcp/batch") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val action = body["action"]?.jsonPrimitive?.content?.trim().orEmpty()
             val ids = body["ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content.toLongOrNull() } ?: emptyList()
             if (ids.isEmpty()) { AdminApi.fail(call, "请先勾选要操作的 MCP 服务器", 400); return@post }
@@ -3532,7 +3532,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/proxies") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理代理", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             val type = (body["type"]?.jsonPrimitive?.content?.trim().orEmpty()).ifBlank { "HTTP" }.uppercase()
@@ -3560,7 +3560,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/proxies/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理代理", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (id <= 0) { AdminApi.fail(call, "id 必填", 400); return@post }
             database.deleteProxyProfile(id)
@@ -3571,7 +3571,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/proxies/toggle") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理代理", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
             if (id <= 0) { AdminApi.fail(call, "id 必填", 400); return@post }
@@ -3582,7 +3582,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/proxies/test") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可测试代理", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val row = database.getProxyProfileRaw(id)
             if (row == null) { AdminApi.fail(call, "代理不存在", 404); return@post }
@@ -3616,7 +3616,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/workflows") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             val description = body["description"]?.jsonPrimitive?.content.orEmpty()
@@ -3637,7 +3637,7 @@ fun Application.moduleWeb(database: Database) {
         // 执行工作流（逐步执行 steps JSON 数组）
         post("/api/workflows/run") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val wid = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "工作流ID无效", 400); return@post }
             val wf = database.getWorkflows(0).firstOrNull { it["id"] as Long == wid }
                 ?: run { AdminApi.fail(call, "工作流不存在", 404); return@post }
@@ -3664,7 +3664,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/automation") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull()
             val groupOpenid = body["groupOpenid"]?.jsonPrimitive?.content?.trim().orEmpty()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -3693,7 +3693,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/commands") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull()
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             val trigger = body["trigger"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -3725,7 +3725,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/plugins/upload") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val pluginName = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             val description = body["description"]?.jsonPrimitive?.content.orEmpty()
             val version = body["version"]?.jsonPrimitive?.content.orEmpty().ifBlank { "1.0.0" }
@@ -3779,7 +3779,7 @@ fun Application.moduleWeb(database: Database) {
             val name = call.parameters["name"].orEmpty()
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
             database.setQqPluginEnabled(name, enabled)
             database.addOpLog(u.id, u.username, "QQ插件", if (enabled) "启用插件 $name" else "停用插件 $name", call.request.local.remoteHost)
@@ -3790,7 +3790,7 @@ fun Application.moduleWeb(database: Database) {
             val name = call.parameters["name"].orEmpty()
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             database.updateQqPluginConfig(name,
                 body["description"]?.jsonPrimitive?.content,
                 body["version"]?.jsonPrimitive?.content,
@@ -3831,7 +3831,7 @@ fun Application.moduleWeb(database: Database) {
             val name = call.parameters["name"].orEmpty()
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val rel = body["path"]?.jsonPrimitive?.content.orEmpty()
             val content = body["content"]?.jsonPrimitive?.content.orEmpty()
             val dataDir = java.io.File(System.getenv("DATA_DIR") ?: "/data/qitong")
@@ -3853,7 +3853,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/users/perm") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             val level = body["level"]?.jsonPrimitive?.content?.toIntOrNull() ?: 1
             val flags = body["flags"]?.jsonPrimitive?.content ?: ""
@@ -3865,7 +3865,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/users/update") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (openid.isBlank()) { AdminApi.fail(call, "openid 不能为空", 400); return@post }
             database.updateQqUser(openid,
@@ -3898,7 +3898,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/logs/clear-group") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val groupOpenid = body["groupOpenid"]?.jsonPrimitive?.content.orEmpty()
             if (groupOpenid.isBlank()) { AdminApi.fail(call, "群不能为空", 400); return@post }
             database.clearQqLogsByGroup(groupOpenid)
@@ -3928,7 +3928,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/points/adjust") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             val delta = body["delta"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
             val groupOpenid = body["groupOpenid"]?.jsonPrimitive?.content ?: ""
@@ -3946,7 +3946,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/qq/users/memory/clear") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             database.clearQqBrainMemories(openid)
             AdminApi.ok(call, null, "记忆已清空")
@@ -3962,7 +3962,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/weixin/users/memory/clear") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val openid = body["openid"]?.jsonPrimitive?.content?.trim().orEmpty()
             val botId = body["botId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             database.clearWxBrainMemories(openid, botId)
@@ -3978,7 +3978,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/groups/memory/clear") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val groupOpenid = body["groupOpenid"]?.jsonPrimitive?.content?.trim().orEmpty()
             database.clearGroupBrainMemories(groupOpenid)
             AdminApi.ok(call, null, "群记忆已清空")
@@ -4002,7 +4002,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/update") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@post
             val user = database.getUserById(userId) ?: run { AdminApi.fail(call, "用户不存在", 404); return@post }
             // 代理只能管理自己的下级
@@ -4039,7 +4039,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@post
             if (userId == u.id) { AdminApi.fail(call, "不能删除自己", 400); return@post }
             // 代理只能删自己的下级
@@ -4051,7 +4051,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/create") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可直接开通账号", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val uname = body["username"]?.jsonPrimitive?.content?.trim().orEmpty()
             val pwd = body["password"]?.jsonPrimitive?.content?.orEmpty() ?: ""
             val displayName = body["displayName"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -4075,7 +4075,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/recharge") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "用户ID无效", 400); return@post }
             // 代理只能给自己的下级充值
             if (u.role != "admin" && !database.isSubordinate(u.id, userId)) { AdminApi.fail(call, "只能管理自己的下级用户", 403); return@post }
@@ -4092,7 +4092,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/deduct") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "用户ID无效", 400); return@post }
             // 代理只能给自己的下级扣款
             if (u.role != "admin" && !database.isSubordinate(u.id, userId)) { AdminApi.fail(call, "只能管理自己的下级用户", 403); return@post }
@@ -4109,7 +4109,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/set-balance") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "用户ID无效", 400); return@post }
             if (u.role != "admin" && !database.isSubordinate(u.id, userId)) { AdminApi.fail(call, "只能管理自己的下级用户", 403); return@post }
             val newBalance = body["balance"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: run { AdminApi.fail(call, "余额无效", 400); return@post }
@@ -4123,7 +4123,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/set-total-recharge") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "用户ID无效", 400); return@post }
             if (u.role != "admin" && !database.isSubordinate(u.id, userId)) { AdminApi.fail(call, "只能管理自己的下级用户", 403); return@post }
             val newTotal = body["totalRecharge"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: run { AdminApi.fail(call, "累计充值无效", 400); return@post }
@@ -4137,7 +4137,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/set-plan") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "用户ID无效", 400); return@post }
             if (u.role != "admin" && !database.isSubordinate(u.id, userId)) { AdminApi.fail(call, "只能管理自己的下级用户", 403); return@post }
             val target = database.getUserById(userId) ?: run { AdminApi.fail(call, "用户不存在", 404); return@post }
@@ -4172,7 +4172,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/users/subscribe") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin" && u.role != "agent" && !AdminApi.hasPerm(u, AdminApi.Perm.U_MANAGE)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val userId = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: u.id
             if (u.role != "admin" && !database.isSubordinate(u.id, userId) && userId != u.id) { AdminApi.fail(call, "只能管理自己的下级用户", 403); return@post }
             val target = database.getUserById(userId) ?: run { AdminApi.fail(call, "用户不存在", 404); return@post }
@@ -4212,7 +4212,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/plan/save") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val code = body["code"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (code.isBlank() || !code.matches(Regex("[a-zA-Z0-9_]{2,32}"))) { AdminApi.fail(call, "套餐标识无效（字母数字下划线 2-32 位）", 400); return@post }
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { code }
@@ -4232,7 +4232,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/plan/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val code = body["code"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (code.isBlank()) { AdminApi.fail(call, "标识无效", 400); return@post }
             if (database.deletePlanDef(code)) {
@@ -4250,7 +4250,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/sub-pack/save") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val name = body["name"]?.jsonPrimitive?.content?.trim().orEmpty()
             val modelId = body["modelId"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -4272,7 +4272,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/sub-pack/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (id <= 0) { AdminApi.fail(call, "参数无效", 400); return@post }
             if (database.deleteSubPack(id)) {
@@ -4283,7 +4283,7 @@ fun Application.moduleWeb(database: Database) {
         // 用户购买订阅包（扣自己余额；管理员可为指定用户开通）
         post("/api/sub-packs/buy") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val packId = body["packId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (packId <= 0) { AdminApi.fail(call, "请选择额度包", 400); return@post }
             val targetId = body["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: u.id
@@ -4308,7 +4308,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/subscription/update") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (id <= 0) { AdminApi.fail(call, "订单无效", 400); return@post }
             val patch = mutableMapOf<String, Any?>()
@@ -4328,7 +4328,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/subscription/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val ids = runCatching { body["ids"]!!.jsonArray.map { it.jsonPrimitive.content.toLong() } }.getOrNull()
                 ?: body["id"]?.jsonPrimitive?.content?.toLongOrNull()?.let { listOf(it) }
                 ?: emptyList()
@@ -4355,7 +4355,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.166 佣金提现申请（从余额扣减，记流水；最低 10 元）
         post("/api/me/withdraw") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val amount = body["amount"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
             if (amount < 10.0) { AdminApi.fail(call, "提现金额不能低于 ¥10", 400); return@post }
             val acct = body["account"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -4368,7 +4368,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/gen-cards") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val kind = body["kind"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { "balance" }
             val amount = body["amount"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
             val count = body["count"]?.jsonPrimitive?.content?.toIntOrNull() ?: 1
@@ -4397,7 +4397,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/cards/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val codes = (body["codes"]?.let { el ->
                 runCatching { el.jsonArray.map { it.jsonPrimitive.content } }.getOrNull()
             }) ?: body["code"]?.jsonPrimitive?.content?.let { listOf(it) } ?: emptyList()
@@ -4409,7 +4409,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.166 兑换卡密（用户）★ v1.299 支持模型额度卡
         post("/api/me/redeem") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val code = body["code"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (code.isBlank()) { AdminApi.fail(call, "请输入卡密", 400); return@post }
             val ex = database.redeemRechargeCardEx(code, u.id)
@@ -4436,7 +4436,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.296 开关：额度用完是否自动扣余额（默认关闭）
         post("/api/me/quota/debit-switch") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val allow = body["allow"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
             database.setBalanceDebitAllowed(u.id, allow)
             database.addOpLog(u.id, u.username, "余额扣费开关", if (allow) "开启" else "关闭", call.request.local.remoteHost)
@@ -4446,7 +4446,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/user/free-quota") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val targetId = body["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val limit = body["limit"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             if (targetId <= 0) { AdminApi.fail(call, "用户无效", 400); return@post }
@@ -4467,7 +4467,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/user/balance/add") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val b = call.receive<JsonObject>()
+            val b = call.receiveJsonObjectLoose()
             val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val amount = b["amount"]?.jsonPrimitive?.content?.toDoubleOrNull()
             val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -4483,7 +4483,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/user/balance/sub") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val b = call.receive<JsonObject>()
+            val b = call.receiveJsonObjectLoose()
             val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val amount = b["amount"]?.jsonPrimitive?.content?.toDoubleOrNull()
             val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -4499,7 +4499,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/user/balance/set") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val b = call.receive<JsonObject>()
+            val b = call.receiveJsonObjectLoose()
             val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val balance = b["balance"]?.jsonPrimitive?.content?.toDoubleOrNull()
             val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -4521,7 +4521,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/user/rename") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val b = call.receive<JsonObject>()
+            val b = call.receiveJsonObjectLoose()
             val targetId = b["userId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val name = b["username"]?.jsonPrimitive?.content.orEmpty()
             if (targetId <= 0) { AdminApi.fail(call, "userId 缺失", 400); return@post }
@@ -4535,7 +4535,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/admin/user/sub/quota/set") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val b = call.receive<JsonObject>()
+            val b = call.receiveJsonObjectLoose()
             val subId = b["subId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
             val remain = b["remaining"]?.jsonPrimitive?.content?.toLongOrNull()
             val reason = b["reason"]?.jsonPrimitive?.content?.trim().orEmpty()
@@ -4655,7 +4655,7 @@ fun Application.moduleWeb(database: Database) {
         // 个人中心：更新邮箱/昵称/通知开关
         post("/api/me/profile") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val email = body["email"]?.jsonPrimitive?.content ?: u.email
             val displayName = body["displayName"]?.jsonPrimitive?.content ?: u.displayName
             val notifyEnabled = body["notifyEnabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: u.notifyEnabled
@@ -4684,7 +4684,7 @@ fun Application.moduleWeb(database: Database) {
         // 限流配置：保存
         post("/api/me/rate") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val qps = body["qps"]?.jsonPrimitive?.content?.toIntOrNull() ?: 60
             val daily = body["daily"]?.jsonPrimitive?.content?.toIntOrNull() ?: 10000
             if (qps < 0 || daily < 0) { AdminApi.fail(call, "限流值不能为负数", 400); return@post }
@@ -4701,7 +4701,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/persona") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val p = com.qitong.gateway.model.Persona(
                 userId = user.id,
                 name = body["name"]?.jsonPrimitive?.content ?: "",
@@ -4841,7 +4841,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/backup/import") {
             val user = call.requireAuth(database) ?: return@post
             val isAdmin = user.role == "admin"
-            val rawBody = call.receive<JsonObject>()
+            val rawBody = call.receiveJsonObjectLoose()
             // 兼容导出文件整体结构 {code,msg,data:{...}} 与直接 {providers,...}
             val body = rawBody["data"]?.let { if (it is JsonObject) it else rawBody } ?: rawBody
             var imported = 0
@@ -4980,7 +4980,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/skills") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val name = body["name"]?.jsonPrimitive?.content?.trim() ?: ""
             val desc = body["description"]?.jsonPrimitive?.content?.trim() ?: ""
             if (name.isBlank() || desc.isBlank()) { AdminApi.fail(call, "请填写技能名称和描述", 400); return@post }
@@ -5013,7 +5013,7 @@ fun Application.moduleWeb(database: Database) {
         // 从 URL/Git raw 导入技能（支持 JSON 数组或对象格式）
         post("/api/skills/import") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val url = body["url"]?.jsonPrimitive?.content ?: ""
             if (url.isBlank()) { AdminApi.fail(call, "请输入技能URL", 400); return@post }
             // ★ v1.290 安全修复 V5（SSRF）：v1.289 之前任意登录用户可让服务器请求任意地址，
@@ -5109,7 +5109,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/memory") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val title = body["title"]?.jsonPrimitive?.content ?: ""
             val content = body["content"]?.jsonPrimitive?.content ?: ""
             val type = body["type"]?.jsonPrimitive?.content ?: "short"
@@ -5134,7 +5134,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.166 批量删除记忆（管理员可删任意来源含QQ/微信/群；普通用户只能删自己的）
         post("/api/memory/batch-delete") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val ids = body["ids"]?.jsonPrimitive?.content?.let { s ->
                 runCatching { kotlinx.serialization.json.Json.decodeFromString<List<Long>>(s) }.getOrElse { emptyList() }
             } ?: emptyList()
@@ -5168,7 +5168,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/qtai/brain") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val brain = body["brain"]?.jsonPrimitive?.content ?: ""
             database.setUserConfig(user.id, "qtai_brain", brain)
             AdminApi.ok(call, null, if (brain.isBlank()) "已解除大脑绑定" else "大脑已绑定: $brain")
@@ -5183,7 +5183,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/qtai/dispatch") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val isAdmin = user.role == "admin"
             val global = body["global"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
             if (global && !isAdmin) { AdminApi.fail(call, "仅管理员可设置全局调度", 403); return@post }
@@ -5229,7 +5229,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/agent-v2/status") {
             val user = call.requireAuth(database) ?: return@post
             if (user.role != "admin") { AdminApi.fail(call, "仅管理员可操作 Agent V2", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val r = com.qitong.gateway.agent.v2.AgentV2Runtime
             body["enabled"]?.let { database.setConfig("agent.v2.enabled", it.jsonPrimitive.content) }
             body["shadow"]?.let { database.setConfig("agent.v2.shadow", it.jsonPrimitive.content) }
@@ -5305,7 +5305,7 @@ fun Application.moduleWeb(database: Database) {
         // 验收试跑：完整走一遍 Agent 循环（不外发消息，直接回 trace）
         post("/api/agent-v2/test-run") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val text = body["text"]?.jsonPrimitive?.content ?: ""
             if (text.isBlank()) { AdminApi.fail(call, "text 不能为空", 400); return@post }
             val permName = when (body["perm"]?.jsonPrimitive?.content?.lowercase()) {
@@ -5344,7 +5344,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/memory/config") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val config = mutableMapOf<String, Any?>()
             body["enabled"]?.let { config["enabled"] = it.jsonPrimitive.content == "true" }
             body["saveMode"]?.let { config["saveMode"] = it.jsonPrimitive.content }
@@ -5367,7 +5367,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/announcements") {
             val user = call.requireAuth(database) ?: return@post
             if (user.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val title = body["title"]?.jsonPrimitive?.content ?: ""
             val content = body["content"]?.jsonPrimitive?.content ?: ""
             val isPinned = body["isPinned"]?.jsonPrimitive?.content == "true"
@@ -5379,7 +5379,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/announcements/update") {
             val user = call.requireAuth(database) ?: return@post
             if (user.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@post
             val title = body["title"]?.jsonPrimitive?.content ?: ""
             val content = body["content"]?.jsonPrimitive?.content ?: ""
@@ -5391,7 +5391,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/announcements/delete") {
             val user = call.requireAuth(database) ?: return@post
             if (user.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@post
             database.deleteAnnouncement(id)
             database.addOpLog(user.id, user.username, "删除公告", "id=$id", call.request.local.remoteHost)
@@ -5407,7 +5407,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/tickets") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val title = body["title"]?.jsonPrimitive?.content ?: ""
             if (title.isBlank()) { AdminApi.fail(call, "请填写标题", 400); return@post }
             val id = database.addTicket(user.id, title)
@@ -5433,7 +5433,7 @@ fun Application.moduleWeb(database: Database) {
             val id = call.parameters["id"]?.toLongOrNull() ?: return@post
             val isAdmin = user.role == "admin"
             if (!isAdmin && !database.isTicketOwner(id, user.id)) { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val content = body["content"]?.jsonPrimitive?.content ?: ""
             if (content.isBlank()) { AdminApi.fail(call, "消息不能为空", 400); return@post }
             database.addTicketMessage(id, user.id, if (isAdmin) "admin" else "user", content)
@@ -5444,7 +5444,7 @@ fun Application.moduleWeb(database: Database) {
             val id = call.parameters["id"]?.toLongOrNull() ?: return@post
             val isAdmin = user.role == "admin"
             if (!isAdmin) { AdminApi.fail(call, "仅管理员可变更状态", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val status = body["status"]?.jsonPrimitive?.content ?: "open"
             database.updateTicketStatus(id, status)
             AdminApi.ok(call, null, "状态已更新为 $status")
@@ -5493,7 +5493,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/notify/config") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val cfg = mutableMapOf<String, String>()
             body["dingtalk_webhook"]?.let { cfg["dingtalk_webhook"] = it.jsonPrimitive.content }
             body["email_smtp_host"]?.let { cfg["email_smtp_host"] = it.jsonPrimitive.content }
@@ -5511,7 +5511,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/notify/test") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val msg = body["message"]?.jsonPrimitive?.content ?: "【綦桐AI网关】测试通知，配置成功！"
             com.qitong.gateway.notify.NotificationManager.notify(database, "綦桐AI网关通知", msg)
             AdminApi.ok(call, null, "通知已发送（钉钉/邮箱）")
@@ -5520,7 +5520,7 @@ fun Application.moduleWeb(database: Database) {
         // action: status(状态) / setbrain(设大脑) / setactive(设活跃模型) / speedtest(测速) / toggle(启停) / forced(强制池)
         post("/api/qtai/mcp") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val action = body["action"]?.jsonPrimitive?.content ?: "status"
             when (action) {
                 "status" -> {
@@ -5584,7 +5584,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/me/language") {
             val user = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val lang = body["language"]?.jsonPrimitive?.content ?: "zh"
             database.setUserConfig(user.id, "language", lang)
             AdminApi.ok(call, null, "语言已切换")
@@ -5592,7 +5592,7 @@ fun Application.moduleWeb(database: Database) {
         // 密钥编辑（启用/停用/放模型）
         post("/api/keys/update") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val key = body["key"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "密钥无效", 400); return@post }
             val entry = database.getApiKeys().find { it.key == key } ?: run { AdminApi.fail(call, "密钥不存在", 404); return@post }
             if (!AdminApi.canManageResource(u, AdminApi.Perm.K_MANAGE, entry.ownerId)) { AdminApi.fail(call, "无权限编辑该密钥", 403); return@post }
@@ -5616,7 +5616,7 @@ fun Application.moduleWeb(database: Database) {
         get("/api/conversations") { val u = call.requireAuth(database) ?: return@get; AdminApi.ok(call, if (u.role == "admin") AdminApi.getConversations(database) else AdminApi.getConversationsForUser(database, u.id)) }
         post("/api/conversations") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             AdminApi.ok(call, mapOf("id" to AdminApi.createConversation(database, body["title"]?.jsonPrimitive?.content ?: "新对话", u.id)), "创建成功")
         }
         get("/api/conversations/{id}") {
@@ -5646,7 +5646,7 @@ fun Application.moduleWeb(database: Database) {
             if (Ownership.ownedConversationOrNull(database, id, u) == null) {
                 AdminApi.fail(call, "会话不存在", 404); return@post
             }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val title = body["title"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (title.isBlank()) { AdminApi.fail(call, "标题不能为空", 400); return@post }
             AdminApi.renameConversation(database, id, title.take(40))
@@ -5658,7 +5658,7 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             val convId = call.parameters["id"]?.toLongOrNull() ?: return@post
             val mid = call.parameters["mid"]?.toLongOrNull() ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val newContent = body["content"]?.jsonPrimitive?.content?.trim().orEmpty()
             if (newContent.isBlank()) { AdminApi.fail(call, "内容不能为空", 400); return@post }
             // ★ v1.311 P0-1 归属校验：会话必须属于本人（或管理员），消息必须属于该会话
@@ -5682,7 +5682,7 @@ fun Application.moduleWeb(database: Database) {
             if (Ownership.ownedConversationOrNull(database, convId, u) == null) {
                 AdminApi.fail(call, "会话不存在", 404); return@post
             }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val keepLast = body["keepLast"]?.jsonPrimitive?.content?.toIntOrNull() ?: 12
             val ok = database.compactContext(convId, keepLast.coerceIn(4, 50))
             if (ok) {
@@ -5694,7 +5694,7 @@ fun Application.moduleWeb(database: Database) {
         }
         post("/api/chat") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             AdminApi.ok(call, AdminApi.chat(database, body, u), "完成")
         }
         // ★ v1.128b 内置聊天 SSE 流式代理：后台登录鉴权 → 回环转发网关(127.0.0.1:18889) → SSE 字节透传
@@ -5747,7 +5747,7 @@ fun Application.moduleWeb(database: Database) {
         // 上传图片/文件（base64），返回可访问 URL
         post("/api/upload") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val filename = body["filename"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { "file" }
             val b64 = body["data"]?.jsonPrimitive?.content.orEmpty()
             val mime = body["mime"]?.jsonPrimitive?.content.orEmpty()
@@ -5982,7 +5982,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/nodes/add") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理节点域名", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val domain = body["domain"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "域名不能为空", 400); return@post }
             val port = body["port"]?.jsonPrimitive?.content?.toIntOrNull() ?: 80
             val country = body["country"]?.jsonPrimitive?.content ?: ""
@@ -5997,7 +5997,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/nodes/update") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理节点域名", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "ID无效", 400); return@post }
             val domain = body["domain"]?.jsonPrimitive?.content ?: run { AdminApi.fail(call, "域名不能为空", 400); return@post }
             val port = body["port"]?.jsonPrimitive?.content?.toIntOrNull() ?: 80
@@ -6011,7 +6011,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/nodes/delete") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理节点域名", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "ID无效", 400); return@post }
             database.deleteNodeDomain(id)
             database.addGatewayLog("node", "🗑 删除节点域名（ID=$id）")
@@ -6020,7 +6020,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/nodes/toggle") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理节点域名", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "ID无效", 400); return@post }
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
             database.setNodeDomainEnabled(id, enabled)
@@ -6029,7 +6029,7 @@ fun Application.moduleWeb(database: Database) {
         post("/api/nodes/default") {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "仅管理员可管理节点域名", 403); return@post }
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: run { AdminApi.fail(call, "ID无效", 400); return@post }
             database.setNodeDomainDefault(id)
             AdminApi.ok(call, null, "已设为默认节点")
@@ -6052,7 +6052,7 @@ fun Application.moduleWeb(database: Database) {
         // 网关启停控制：★ v1.166 仅管理员可操作全局开关；普通用户无权限（403），用户级 API 开关走独立接口
         post("/api/gateway/toggle") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val action = body["action"]?.jsonPrimitive?.content ?: "toggle"
             if (u.role != "admin") {
                 AdminApi.fail(call, "仅管理员可控制网关启停", 403); return@post
@@ -6063,7 +6063,7 @@ fun Application.moduleWeb(database: Database) {
         // ★ v1.166 用户级 API 开关（普通用户只控制自己密钥的转发，不碰全局网关）
         post("/api/gateway/user-toggle") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val action = body["action"]?.jsonPrimitive?.content ?: "toggle"
             val newState = database.getUserConfig(u.id, "api_enabled", "true") == "false"
             database.setUserConfig(u.id, "api_enabled", newState.toString())
@@ -6073,7 +6073,7 @@ fun Application.moduleWeb(database: Database) {
         // 设置活跃模型（qtai-sj 解析目标）
         post("/api/gateway/active-model") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val key = body["modelKey"]?.jsonPrimitive?.content ?: ""
             if (key.isNotBlank()) {
                 // ★ v1.311 作用域化 + 统一写层：管理员→全站语义，普通用户→只写自己的
@@ -6155,7 +6155,7 @@ fun Application.moduleWeb(database: Database) {
 
         post("/api/gateway/forced-pool") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val action = body["action"]?.jsonPrimitive?.content ?: "add"
             val modelKey = body["modelKey"]?.jsonPrimitive?.content ?: ""
             val isAdmin = u.role == "admin"
@@ -6394,7 +6394,7 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             if (u.role != "admin") { AdminApi.fail(call, "无权限", 403); return@post }
             val s = com.qitong.gateway.sandbox.QtaiSjSteward
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val action = body["action"]?.jsonPrimitive?.content ?: "save"
 
             if (action == "run") {
@@ -6480,7 +6480,7 @@ fun Application.moduleWeb(database: Database) {
         // 自动测速开关 + 间隔：管理员=全局；用户=自己的
         post("/api/gateway/auto-speedtest") {
             val u = call.requireAuth(database) ?: return@post
-            val body = call.receive<JsonObject>()
+            val body = call.receiveJsonObjectLoose()
             val enabled = body["enabled"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
             val interval = body["intervalMin"]?.jsonPrimitive?.content?.toIntOrNull() ?: 240
             val isAdmin = u.role == "admin"
@@ -6496,6 +6496,32 @@ fun Application.moduleWeb(database: Database) {
             }
         }
     }
+}
+
+/**
+ * ★ v1.318.20 宽松解析 JSON 请求体（修「选了服务商仍报缺少服务商」致命 bug）
+ *
+ * 背景：前端 `api()` 早期版本对 `body: JSON.stringify(x)`（字符串）不补 Content-Type，
+ * Ktor `call.receive<JsonObject>()` 反序列化失败 → 各接口 getOrElse 落到空对象 →
+ * 形如 providerId=0 → 后端报「缺少服务商」。多key、agent-v2、记忆批量删除等 9 处全部中招。
+ *
+ * 策略（先自己读字节，绕开 ContentNegotiation 的类型协商）：
+ *  1. 正常 JSON 对象 → 直接返回；
+ *  2. 「二次字符串化」的 JSON（body 是带引号的 JSON 字符串）→ 解包再解析；
+ *  3. 解析不了 / 空体 → 返回空对象，由下游给出中文原因，绝不抛 500。
+ */
+suspend fun io.ktor.server.application.ApplicationCall.receiveJsonObjectLoose(): JsonObject {
+    val raw = runCatching { String(receive<ByteArray>(), Charsets.UTF_8) }
+        .getOrElse { runCatching { receiveText() }.getOrElse { "" } }
+        .trim()
+    if (raw.isEmpty()) return buildJsonObject { }
+    val el = runCatching { Json.parseToJsonElement(raw) }.getOrNull()
+    if (el is JsonObject) return el
+    if (el is JsonPrimitive) {
+        val inner = runCatching { Json.parseToJsonElement(el.content) }.getOrNull()
+        if (inner is JsonObject) return inner
+    }
+    return buildJsonObject { }
 }
 
 fun io.ktor.server.application.ApplicationCall.remoteIp(): String {

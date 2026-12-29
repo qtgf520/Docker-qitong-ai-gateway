@@ -224,6 +224,13 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.318.20（修「选了服务商仍报缺少服务商」：前端 api() 字符串 body 未带 Content-Type）
+- **用户反馈**：弹窗里服务商已选、Key 已填，点保存仍弹「缺少服务商（请先在弹窗里选择所属服务商）」
+- **根因（前端，不是服务商）**：`api()` 只在 `body` 是对象时才序列化并加 `Content-Type: application/json`；而 `mkEditKey` 等 9 处调用传的是 `body: JSON.stringify(body)`（字符串）→ 请求没有 JSON 头 → 后端 Ktor `receive<JsonObject>()` 反序列化失败 → `getOrElse` 落到空对象 → `providerId=0` → 报「缺少服务商」。为何之前快速验证通过：脚本用 curl 且带了 Content-Type
+- **修法一（前端）**：`api()` 增加分支，`body` 是字符串时也补 `Content-Type: application/json`
+- **修法二（后端兜底，共 172 处）**：新增 `ApplicationCall.receiveJsonObjectLoose()`，自己读原始字节再 `Json.parseToJsonElement`，兼容「二次字符串化」的 JSON（带引号的 JSON 字符串自动解包），解析不了才回空对象不抱 500；`Main.kt` 全部 `call.receive<JsonObject>()` 统一替换
+- **连带修好**：多key 添加/编辑 Key、积分池保存、agent-v2 状态与试跑、记忆批量删除 等 9 处此前静默失败
+
 ### v1.318.19（彻底修：多key 添加 403「缺少服务商」）
 - **用户反馈**：v1.318.18 后仍提示「缺少服务商」、就是添加不了
 - 线上取证：`docker logs` 21:25~21:27 连续 **9 次 `POST /api/multikey/keys` → HTTP 403**（请求确实发出，被 v1.318.18 新加的校验拦住）

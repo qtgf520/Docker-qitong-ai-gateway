@@ -3464,6 +3464,8 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                Triple("v1.318.20", "修「选了服务商仍报缺少服务商」：前端 api() 字符串 body 未带 Content-Type 导致全站 9 处 POST 静默失败",
+                    "①用户反馈：弹窗里所属服务商已选「綦桐合作商1rrx (P2)」、API Key 也填了，点保存仍弹「缺少服务商（请先在弹窗里选择所属服务商）」。②根因（前端，不是服务商）：api() 里 `if(body && typeof body === 'object')` 才序列化并加 Content-Type；而 mkEditKey 等多处调用传的是 `body: JSON.stringify(body)`（字符串），该判断为假 → 请求没有 application/json 头 → 后端 Ktor call.receive<JsonObject>() 反序列化失败 → 各接口 getOrElse 落到空对象 → providerId=0 → 报「缺少服务商」。同一写法共 9 处（多key 添加/编辑 Key、积分池保存、agent-v2 状态与试跑、记忆批量删除等）全部中招。③修法一（前端）：api() 增加分支，body 为字符串时也补 Content-Type: application/json。④修法二（后端兜底）：新增 ApplicationCall.receiveJsonObjectLoose()，先自己读原始字节再 Json.parseToJsonElement，兼容「二次字符串化」的 JSON（带引号的 JSON 字符串自动解包），解析不了才返回空对象且不抛 500；Main.kt 全部 172 处 call.receive<JsonObject>() 统一替换为该函数。⑤验证：普通用户在弹窗里选服务商后保存成功，Key 正常入库。"),
                 Triple("v1.318.19", "多key 添加 403/无服务商彻底修好（普通用户也可挂 Key）",
                     "①用户反馈：添加 Key 仍提示无服务商/添加不了；线上日志显示 POST /api/multikey/keys 连续 9 次 403 —— 根因是 v1.318.18 把「可用服务商」按「该用户有可见模型」收紧，普通用户下拉全空，providerId 传 0 或不可用服务商 → 被新加校验拦住。②放宽：/api/multikey/providers 对任意登录用户返回全部启用服务商（管理员返回全部），不再要求模型可见性；saveKey 只保留「服务商必须真实存在」这一条硬校验，删掉模型可见性反射出的 403（key 按 owner_id 归属本人，别人看不到也用不上，放宽不影响隔离）。③前端兜底：点「+ 添加 Key」时若服务商列表尚未加载/为空，先自动拉一次接口再开弹窗，不再停在空下拉；弹窗内默认选中当前下拉值或第一个服务商。④若仍提示无服务商，说明库中没有启用中的服务商，请先到「服务商」页添加。"),
                 Triple("v1.318.18", "修「多key 添加提示无服务商」+ 多key 支持普通用户",
