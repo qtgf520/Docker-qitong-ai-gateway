@@ -1,3 +1,30 @@
+## ✅ v1.318.18（修「多key 添加提示无服务商」+ 多key 对普通用户开放）
+
+> 记录时间：2026-12-29 21:05 / 用户原话：「你继续修 添加 提示无服务商」
+
+**根因（三条，均非表面）**
+1. `mkEditKey` 里有硬拦：没在页面上方选好服务商就直接 `toast('请先在上方选择服务商')`，弹窗根本不打开 —— 而弹窗内部本来就有「所属服务商」下拉。
+2. 多key 页服务商下拉读 `/api/providers`，那是「服务商管理权限」可见集；线上 13 个服务商全为某管理员私有（owner_id=1/16/36），普通用户拿到空数组。
+3. 用户壳没有「多key」入口（`multikey` 在 DEV_PAGES 里被隐藏），「key 只本人可见」的多用户能力实际上只有管理员能用。
+
+**落地内容**
+- `MultiKeyManager.kt`：新增 `usableProviders(db,user)` 与 `canAttachTo(db,user,providerId)`；`saveKey` 增服务商存在性与可挂校验（`缺少服务商（请先在弹窗里选择所属服务商）` / `服务商不存在（可能已被删除），请重新选择` / `无权给该服务商添加 Key（X 对你不可用）` 403）。
+- `Main.kt`：新增 `GET /api/multikey/providers`（需登录，最小字段，零敏感）。
+- `AdminJs12.kt`：数据源换成 `/api/multikey/providers` → `window.mkProviders`；去掉前置硬拦；无可用服务商时给出引导卡片 + `mkReloadProviders()` 刷新；保存成功后刷新下拉计数。
+- `WebUi.kt`：用户壳侧栏新增「多key」入口。
+- `AdminJs1.kt`：`multikey` 从 DEV_PAGES 移出（双壳可用）。
+- `Database.kt`：更新日志种子新增 v1.318.18 条目。版本号：Models.kt / build.gradle.kts = 1.318.18。
+
+**真实输出验证（本地烟测 18095，v1.318.18）**
+- `GET /api/multikey/providers`（admin）= 13 个服务商，含 `mine` / `keyCount`
+- `GET /api/multikey/providers`（user18）= `[{id:2, name:"綦桐合作商1rrx", mine:false, keyCount:0}]` → 不再为空
+- user18 给 P2 加 key → `{"code":0,"msg":"已添加","data":{"id":2}}`
+- user18 给 P6 加 key → HTTP 403 `无权给该服务商添加 Key（Agnes 平台AI接口 免费 企业 对你不可用）`
+- 给不存在服务商 9999 → `服务商不存在（可能已被删除），请重新选择`
+- 不给 providerId → `缺少服务商（请先在弹窗里选择所属服务商）`
+- 真实页面拼接 JS：`✅ 后台 inline JS 语法通过，长度 545890`；`/admin` 与 `/dev` 均含 `data-page="multikey"` 与 `mkReloadProviders`；`DEV_PAGES = ['providers','models',...`
+- 编译 `BUILD SUCCESSFUL in 3m 42s`，jar `1.318.18` sha256 前缀 `ce31be59…`
+
 ## ✅ v1.318.17（多key 独立管理 + 积分池（通用/专属）+ 不放弃重试）
 > 记录时间：2026-12-29 19:45 / 线上已验证 healthy（version 1.318.17）
 

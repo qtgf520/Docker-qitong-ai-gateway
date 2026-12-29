@@ -37,6 +37,51 @@ object MultiKeyManager {
     /** 传给代理层的候选 key（id=0 表示不是多key实体，例如服务商主 key） */
     data class KeyCand(val id: Long, val key: String, val label: String, val ownerId: Long)
 
+    /**
+     * ★ v1.318.18 「可挂多 Key 的服务商」清单（给多 key 页新增/编辑弹窗用）。
+     *
+     * 为什么单独开接口，而不是复用 /api/providers：
+     *   /api/providers 返回的是「服务商管理权限」可见集（非 admin 只放 isPublic/自己/owner=0 且有 provider.manage），
+     *   线上 13 个服务商全是某管理员私有 → 普通用户拿到空数组 → 多 key 弹窗里没有可选项，直接点添加就提示「无服务商」。
+     *   多 key 语义是「用户拿自己的 key 挂到他能用的服务商上」，因此这里按「该用户能用这个服务商的模型」判定，
+     *   并且只回最小字段（id/名称/类型/我的 key 数），绝不回 apiKey / baseUrl / ownerId 等敏感信息。
+     */
+    fun usableProviders(db: Database, user: User): List<Map<String, Any?>> {
+        val isAdmin = user.role == "admin"
+        val provs = if (isAdmin) db.getProviders() else db.getVisibleProviders(user.id)
+        // 该用户可见的模型 → 覆盖到的服务商集合（含授权可见的私有服务商）
+        val visibleProviderIds: Set<Long> = runCatching {
+            val models = if (isAdmin) db.getModels() else db.getVisibleModels(user.id)
+            models.filter { com.qitong.gateway.http.ModelVisibility.canSee(db, it, user.id, isAdmin) }
+                .map { it.providerId }.toSet()
+        }.getOrElse { emptySet() }
+        val myKeyCount = HashMap<Long, Int>()
+        runCatching {
+            val ownerCond = if (isAdmin) "" else "WHERE owner_id=${user.id} OR owner_id=0 "
+            db.v2Query("SELECT provider_id, COUNT(*) AS c FROM provider_keys ${ownerCond}GROUP BY provider_id").forEach { r ->
+                myKeyCount[lng(r["provider_id"])] = lng(r["c"]).toInt()
+            }
+        }
+        return provs.filter { p ->
+            isAdmin || p.isPublic || p.ownerId == user.id || p.ownerId == 0L ||
+                visibleProviderIds.contains(p.id) || myKeyCount.containsKey(p.id)
+        }.map { p ->
+            linkedMapOf(
+                "id" to p.id,
+                "name" to p.name,
+                "customId" to p.customId,
+                "type" to p.type,
+                "isEnabled" to p.isEnabled,
+                "mine" to (p.ownerId == user.id && p.ownerId > 0),
+                "keyCount" to (myKeyCount[p.id] ?: 0)
+            )
+        }
+    }
+
+    /** 该用户能否给这个服务商挂多 Key（saveKey 兜底校验，防止任意 providerId 灌数据） */
+    fun canAttachTo(db: Database, user: User, providerId: Long): Boolean =
+        usableProviders(db, user).any { lng(it["id"]) == providerId }
+
     private fun num(v: Any?): Double = when (v) {
         is Number -> v.toDouble()
         else -> v?.toString()?.toDoubleOrNull() ?: 0.0
@@ -237,7 +282,12 @@ object MultiKeyManager {
     fun saveKey(db: Database, body: JsonObject, user: User): Pair<Long, String> {
         val id = body["id"]?.toString()?.trim('"')?.toLongOrNull() ?: 0L
         val providerId = body["providerId"]?.toString()?.trim('"')?.toLongOrNull() ?: 0L
-        if (providerId <= 0) return -1L to "缺少服务商"
+        if (providerId <= 0) return -1L to "缺少服务商（请先在弹窗里选择所属服务商）"
+        // ★ v1.318.18 服务商存在性 + 可挂权限校验：避免往任意 providerId 灌 key（也避免给已删除服务商挂孤儿 key）
+        val pvRow = runCatching { db.getProviderById(providerId) }.getOrNull()
+            ?: return -1L to "服务商不存在（可能已被删除），请重新选择"
+        if (user.role != "admin" && !canAttachTo(db, user, providerId))
+            return -1L to "无权给该服务商添加 Key（${pvRow.name} 对你不可用）"
         val existing = if (id > 0) db.v2Query("SELECT * FROM provider_keys WHERE id=?", id).firstOrNull() else null
         if (existing != null && !canSee(user, lng(existing["owner_id"]))) return -1L to "无权限修改该 Key"
         val ownerId = if (existing != null) lng(existing["owner_id"])

@@ -13,13 +13,25 @@ package com.qitong.gateway
 object AdminJs12 {
   fun js(): String = """
 // ===== ★ v1.318.17 多 key 管理页 =====
+// ★ v1.318.18 服务商数据源改为 /api/multikey/providers（按「该用户可用」判定，普通用户也能拿到自己的服务商）
+window.mkProviders = [];
 window.mkState = { providerId: 0, tab: 'keys', keys: [], pools: [], usage: [], summary: {} };
 
 loaders.multikey = function(){
   var box = $('view-multikey'); if(!box) return;
   box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:40px">加载中...</div>';
-  api('/api/providers').then(function(r){
-    state.providers = (r && r.data) || [];
+  api('/api/multikey/providers').then(function(r){
+    window.mkProviders = (r && r.data && r.data.providers) || [];
+    // 之前选中的服务商已不可用（被删/无权限）→ 复位为全部
+    var s = window.mkState;
+    if (s.providerId && !window.mkProviders.some(function(p){ return p.id === s.providerId; })) s.providerId = 0;
+    window.mkRender();
+  });
+};
+
+window.mkReloadProviders = function(){
+  api('/api/multikey/providers').then(function(r){
+    window.mkProviders = (r && r.data && r.data.providers) || [];
     window.mkRender();
   });
 };
@@ -27,13 +39,20 @@ loaders.multikey = function(){
 window.mkRender = function(){
   var box = $('view-multikey'); if(!box) return;
   var s = window.mkState;
-  var pvOpts = '<option value="0">全部服务商</option>' + (state.providers || []).map(function(p){
+  var pvOpts = '<option value="0">全部服务商</option>' + (window.mkProviders || []).map(function(p){
     return '<option value="' + p.id + '"' + (s.providerId === p.id ? ' selected' : '') + '>' + esc(p.name) + ' (P' + (p.customId || p.id) + ')</option>';
   }).join('');
   var tabs = ['keys','pools','usage'].map(function(t){
     var label = t === 'keys' ? '多 Key 列表' : (t === 'pools' ? '积分池' : '用量记录');
     return '<button class="btn' + (s.tab === t ? '' : ' btn-ghost') + ' btn-sm" onclick="mkTab(\'' + t + '\')">' + label + '</button>';
   }).join(' ');
+  var noPv = (window.mkProviders || []).length ? '' :
+    '<div class="card" style="padding:12px;border-left:3px solid var(--amber,#f59e0b);font-size:12px;color:var(--muted);line-height:1.7">' +
+      '当前账号还没有可用服务商 —— 多 Key 必须挂在某个服务商下。<br>' +
+      '① 让管理员在「服务商」页给你添加服务商，或把已有服务商的模型开放给你；<br>' +
+      '② 已下发给你的服务商如果剛被删除，请管理员重新添加。' +
+      ' <button class="btn-ghost btn-sm" style="margin-left:6px" onclick="window.mkReloadProviders()">刷新</button>' +
+    '</div>';
   box.innerHTML =
     '<div class="action-bar" style="flex-wrap:wrap;gap:8px">' +
       '<label style="font-size:12px;color:var(--muted)">选择服务商</label>' +
@@ -42,6 +61,7 @@ window.mkRender = function(){
       '<button class="btn-ghost" onclick="mkEditPool(0)" style="color:var(--cyan)">+ 新建积分池</button>' +
       '<span style="flex:1"></span>' + tabs +
     '</div>' +
+    noPv +
     '<div id="mkBody"><div style="text-align:center;color:var(--muted);padding:30px">加载中…</div></div>';
   window.mkReload();
 };
@@ -98,7 +118,7 @@ function mkBar(pct){
 window.mkDrawKeys = function(){
   var s = window.mkState;
   var body = $('mkBody'); if(!body) return;
-  function pname(id){ var p = (state.providers || []).filter(function(x){ return x.id === id; })[0]; return p ? p.name : ('P' + id); }
+  function pname(id){ var p = (window.mkProviders || []).filter(function(x){ return x.id === id; })[0]; return p ? p.name : ('P' + id); }
   var rows = s.keys.map(function(k){
     var q = k.quotaUnlimited
       ? '<span class="badge gray">不限</span>'
@@ -195,14 +215,20 @@ window.mkDrawUsage = function(){
 window.mkEditKey = function(id){
   var s = window.mkState;
   var it = (s.keys || []).filter(function(x){ return x.id === id; })[0] || {};
-  if(!id && !s.providerId){
-    toast('请先在上方选择服务商', false);
+  // ★ v1.318.18 去掉「必须先在上方选好服务商」的硬拦：弹窗里就能选服务商，默认选中下拉当前值 / 第一个
+  var pvs = window.mkProviders || [];
+  if(!id && !pvs.length){
+    toast('还没有可用服务商，请先到「服务商」页添加一个', false);
     return;
   }
-  var pvOpts = (state.providers || []).map(function(p){
-    var sel = (id ? (p.id === it.providerId) : (p.id === s.providerId)) ? ' selected' : '';
+  var defPv = id ? it.providerId : (s.providerId || (pvs[0] ? pvs[0].id : 0));
+  var pvOpts = pvs.map(function(p){
+    var sel = (p.id === defPv) ? ' selected' : '';
     return '<option value="' + p.id + '"' + sel + '>' + esc(p.name) + ' (P' + (p.customId || p.id) + ')</option>';
   }).join('');
+  if(id && it.providerId && !pvs.some(function(p){ return p.id === it.providerId; })){
+    pvOpts = '<option value="' + it.providerId + '" selected>P' + it.providerId + '（当前服务商）</option>' + pvOpts;
+  }
   var cyc = it.refreshCycle || '';
   var cycOpts = [['','不刷新'],['daily','每日刷新'],['weekly','每周刷新'],['monthly','每月刷新']].map(function(o){
     return '<option value="' + o[0] + '"' + (cyc === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
@@ -229,10 +255,10 @@ window.mkEditKey = function(id){
       autoFree: $('mkFAuto').checked,
       enabled: $('mkFEnabled').checked
     };
-    if(!body.providerId){ toast('请选择服务商', false); return; }
+    if(!body.providerId){ toast('请先在弹窗里选择所属服务商', false); return; }
     if(!id && !body.apiKey){ toast('请填写 API Key', false); return; }
     api('/api/multikey/keys', { method:'POST', body: JSON.stringify(body) }).then(function(r){
-      if(r && r.code === 0){ toast(r.msg || '已保存', true); closeModal(); window.mkReload(); }
+      if(r && r.code === 0){ toast(r.msg || '已保存', true); closeModal(); window.mkReloadProviders(); }
       else toast((r && r.msg) || '保存失败', false);
     });
   });

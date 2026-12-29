@@ -1109,6 +1109,11 @@ fun Application.moduleWeb(database: Database) {
         }
         // ===== ★ v1.318.17 多 Key 独立管理 + 积分池 + 用量日志 API =====
         // 权限：普通用户只能看/改自己的（ownerId == 自己）；管理员看全部。
+        // ★ v1.318.18 多 key 页的服务商下拉数据源：按「该用户可用的服务商」返回最小字段（不回 apiKey/baseUrl）
+        get("/api/multikey/providers") {
+            val u = call.requireAuth(database) ?: return@get
+            AdminApi.ok(call, mapOf("providers" to com.qitong.gateway.http.MultiKeyManager.usableProviders(database, u)))
+        }
         get("/api/multikey/keys") {
             val u = call.requireAuth(database) ?: return@get
             val pid = call.request.queryParameters["providerId"]?.toLongOrNull()

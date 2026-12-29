@@ -184,7 +184,8 @@ function toggleShellView(){
   toast(window.__SHELL__ === 'dev' ? '已切换到开发者面板' : '已切换到用户视角', true);
 }
 // ★ v1.311 仅开发者壳承载的运维页（用户壳里误入时引导跳转，而不是渲染空白）
-var DEV_PAGES = ['providers','multikey','models','speedtest','qqbot','weixin','mp','botsettings',
+// ★ v1.318.18 多key 页现在双壳可用（普通用户也要能管理自己的多 Key），从 DEV_PAGES 移出
+var DEV_PAGES = ['providers','models','speedtest','qqbot','weixin','mp','botsettings',
   'channels','msgcenter','agentv2','plugins','mcp','proxies','terminal','settings','announcements',
   'users','plans','cards','logs'];
 
