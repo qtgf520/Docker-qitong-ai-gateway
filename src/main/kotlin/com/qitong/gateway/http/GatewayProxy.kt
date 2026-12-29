@@ -1105,6 +1105,7 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             ).any { pp.startsWith(it) }
         }.getOrDefault(false)
         try {
+        var outerRound = 0   // ★ v1.318.17 整池重试轮次
         while (idx < usedList.size) {
 val targetModel = usedList[idx]
             val provider = database.getProviderById(targetModel.providerId)
@@ -1157,9 +1158,13 @@ val targetModel = usedList[idx]
                 //   仍失败才让外层换模型。这样「上游思考慢」不会变成「断线」。
                 // ★ v1.318.12 【对齐 APP 版默认值（缺陷C）】APP GatewayForegroundService.getSameModelRetry() 默认 2
                 //   （coerce 1..4），Docker 版原来默认 1 —— 上游偶发抖动时少等一次就判死，用户看到的就是断线。
+                // ★ v1.318.17 【用户明确要求】「重试默认 10 次，10 次里有等待时间；除非重试无果几百上千次
+                //   或官方直接强制，否则一直重试不放弃 —— 把那句『所有上游模型均不可用』留到最后」。
+                //   旧默认 2 次太少：上游抖两下就落到兜底提示，用户看到「工作跑着跑着停了」。
+                //   现在：同模型超时重试 & 限流重试默认各 10 次（可在网关设置里调 0~50）。
                 val maxSameModelRetry = runCatching {
-                    database.getConfig("same_model_retry", "2").trim().toInt()
-                }.getOrDefault(2).coerceIn(0, 4)
+                    database.getConfig("same_model_retry", "10").trim().toInt()
+                }.getOrDefault(10).coerceIn(0, 50)
                 // ★ v1.318.12 【对齐 APP 版（缺陷C）】APP backoffMs 基数 600ms、上限 4000ms；
                 //   Docker 版原来默认 1500ms，改成 600ms 与 APP 一致（首跳快、整体等待总量不降）。
                 val retryDelayMs = runCatching {
@@ -1171,9 +1176,10 @@ val targetModel = usedList[idx]
                 //   现在：429/402（限流类，等一会儿就可能恢复）也纳入「同模型等待重试」，
                 //   指数退避（delay * 2^round，上限 15s），与超时重试共用同一个重试计数。
                 //   400/404/422 这类参数错不重试（等多久都没用），直接换下一个。
+                // ★ v1.318.17 对齐用户要求：限流重试同样默认 10 次（原 2 次），退避上限 15s
                 val maxRateLimitRetry = runCatching {
-                    database.getConfig("rate_limit_retry", "2").trim().toInt()
-                }.getOrDefault(2).coerceIn(0, 4)
+                    database.getConfig("rate_limit_retry", "10").trim().toInt()
+                }.getOrDefault(10).coerceIn(0, 50)
                 var success = false
                 var attemptRound = 0
                 var rlRound = 0
@@ -1317,6 +1323,25 @@ val targetModel = usedList[idx]
                 println("[Gateway] 首选池全失败 → 扩到兜底池 ${poolExtended.size} 个继续尝试")
                 usedList = poolExtended
                 idx = 0
+            } else if (idx >= usedList.size && isInferencePath) {
+                // ★ v1.318.17 【一直重试不放弃】整池（首选+兜底）全部尝试完一轮仍失败时不直接放弃：
+                //   进入下一轮「整池重试」，间隔按轮次指数退避（默认 1s→2s→4s，上限 15s），
+                //   默认最多 3 轮（gateway_config pool_retry_rounds）。只在用户明确要求的
+                //   「重试几百上千次仍无果」前才会真正落到「所有上游模型均不可用」。
+                val maxRounds = runCatching { database.getConfig("pool_retry_rounds", "3").trim().toInt() }
+                    .getOrDefault(3).coerceIn(0, 20)
+                if (outerRound < maxRounds) {
+                    outerRound++
+                    val baseWait = runCatching { database.getConfig("upstream_retry_delay_ms", "600").trim().toLong() }
+                        .getOrDefault(600L).coerceIn(200L, 30_000L)
+                    val wait = (baseWait shl (outerRound - 1)).coerceAtMost(15_000L)
+                    println("[Gateway] 整池第 ${outerRound - 1} 轮全部失败 → 等待 ${wait}ms 后开始第 $outerRound / $maxRounds 轮整池重试")
+                    kotlinx.coroutines.delay(wait)
+                    // 下一轮把全量已启用模型都带上（含先前因冷却被过滤掉的），真正做到「一轮不行再整池重打」
+                    usedList = (attemptModels + poolExtended + models.filter { it.isEnabled && !CapabilityRouter.excluded(it, need, database) })
+                        .distinctBy { it.providerId to it.modelId }
+                    idx = 0
+                }
             }
         }
         } finally {
@@ -1596,11 +1621,23 @@ val targetModel = usedList[idx]
         //     · 失败按状态码冷却（429→60s / 401·403→10min / 402→5min / 5xx→30s / 网络→15s）；
         //     · 一次请求内可换池内其他 key **重试**，全都失败才判该模型失败。
         //   池为空/未启用时退化为单 key（行为与旧版一致）。
-        val keyCandidates = runCatching {
-            KeyPoolManager.candidates(provider.id, provider.apiKey, provider.keyPoolEnabled, provider.keyPool)
-        }.getOrDefault(emptyList()).ifEmpty {
-            listOfNotNull(provider.apiKey?.takeIf { it.isNotBlank() })
+        // ★ v1.318.17 多 Key 优先：先取「当前用户自己的多 key」→「系统多 key」→ 旧密钥池 → 服务商主 key。
+        //   多 key 余额/积分优先扣减（用户明确要求：与默认服务商 key 重叠时优先匹配多 key 的额度）。
+        //   额度耗尽的 key 会被自动跳过（额度到顶自动切别的线路/模型）。
+        val keyCandList = runCatching {
+            MultiKeyManager.keyCandidates(database, provider.id, ownerUser?.id ?: 0L, provider.apiKey, provider.keyPoolEnabled, provider.keyPool)
+        }.getOrDefault(emptyList())
+        val keyCandidates = keyCandList.map { it.key }.ifEmpty {
+            runCatching {
+                KeyPoolManager.candidates(provider.id, provider.apiKey, provider.keyPoolEnabled, provider.keyPool)
+            }.getOrDefault(emptyList()).ifEmpty {
+                listOfNotNull(provider.apiKey?.takeIf { it.isNotBlank() })
+            }
         }
+        var usedKeyId = 0L
+        var usedKeyOwner = 0L
+        val keyIdByValue: Map<String, Long> = keyCandList.associate { it.key to it.id }
+        val keyOwnerByValue: Map<String, Long> = keyCandList.associate { it.key to it.ownerId }
         // 兼容旧变量名（上下文超限重试分支仍在用）
         val effectiveKey = keyCandidates.firstOrNull()
 
@@ -1727,6 +1764,8 @@ val targetModel = usedList[idx]
                 KeyPoolManager.markSuccess(provider.id, tryKey)
                 responseOrNull = r
                 usedKey = tryKey
+                usedKeyId = keyIdByValue[tryKey] ?: 0L
+                usedKeyOwner = keyOwnerByValue[tryKey] ?: 0L
                 if (keyIdx > 0) {
                     println("[Gateway] key#${keyIdx + 1} 命中成功（前 ${keyIdx} 把失败：${keyTriedNotes.joinToString("、")}）")
                 }
@@ -2148,6 +2187,15 @@ val targetModel = usedList[idx]
 
             // 用量统计（含商业化扣费）
             recordUsage(targetModel, modelId, uploadBytes, downloadBytes, ownerUser, promptTokens, completionTokens, totalTokens, apiKeyLabel)
+            // ★ v1.318.17 多 Key / 积分池扣减 + 用量日志（user 维度，记「用了多少」）
+            runCatching {
+                val tk = if (totalTokens > 0) totalTokens.toLong()
+                    else ((downloadBytes + uploadBytes) / 4).coerceAtLeast(1L)
+                MultiKeyManager.chargeAfterUse(
+                    database, targetModel.providerId, ownerUser?.id ?: 0L,
+                    usedKeyId, targetModel.modelId, apiKeyLabel, tk
+                )
+            }
             // ★ v1.125 TPM 限流：记录实际 token 用量（供 per-minute token 限流）
             if (apiKeyLabel.isNotBlank() && totalTokens > 0) {
                 com.qitong.gateway.rate.RateLimiter.recordTokens(apiKeyLabel, totalTokens)

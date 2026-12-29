@@ -199,6 +199,8 @@ fun main(args: Array<String>) {
         }
     }
     runCatching { database.seedUpdateLogsIfEmpty() }
+    // ★ v1.318.17 多 Key 独立管理 + 积分池：确保三张表存在
+    runCatching { com.qitong.gateway.http.MultiKeyManager.ensureSchema(database) }
     // ★ v1.166 免费用户额度补全（老库 plan='free' 且 quota_limit=0 的用户补 10 万，与新注册逻辑对齐）
     runCatching {
         val fixed = database.fixFreeUserQuotas()
@@ -1104,6 +1106,57 @@ fun Application.moduleWeb(database: Database) {
             val added = (r["added"] as? Int) ?: 0
             val skipped = (r["skipped"] as? List<*>)?.size ?: 0
             AdminApi.ok(call, r, if (skipped > 0) "已添加 $added 个模型（$skipped 个已存在，跳过）" else "已添加 $added 个模型")
+        }
+        // ===== ★ v1.318.17 多 Key 独立管理 + 积分池 + 用量日志 API =====
+        // 权限：普通用户只能看/改自己的（ownerId == 自己）；管理员看全部。
+        get("/api/multikey/keys") {
+            val u = call.requireAuth(database) ?: return@get
+            val pid = call.request.queryParameters["providerId"]?.toLongOrNull()
+            AdminApi.ok(call, mapOf("keys" to com.qitong.gateway.http.MultiKeyManager.listKeys(database, pid, u)))
+        }
+        post("/api/multikey/keys") {
+            val u = call.requireAuth(database) ?: return@post
+            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val (id, msg) = com.qitong.gateway.http.MultiKeyManager.saveKey(database, body, u)
+            if (id < 0) AdminApi.fail(call, msg, 403)
+            else AdminApi.ok(call, mapOf("id" to id), msg)
+        }
+        delete("/api/multikey/keys/{id}") {
+            val u = call.requireAuth(database) ?: return@delete
+            val id = call.parameters["id"]?.toLongOrNull() ?: return@delete
+            val (ok, msg) = com.qitong.gateway.http.MultiKeyManager.deleteKey(database, id, u)
+            if (ok) AdminApi.ok(call, null, msg) else AdminApi.fail(call, msg, 403)
+        }
+        post("/api/multikey/keys/{id}/reset") {
+            val u = call.requireAuth(database) ?: return@post
+            val id = call.parameters["id"]?.toLongOrNull() ?: return@post
+            if (com.qitong.gateway.http.MultiKeyManager.resetKeyUsage(database, id, u)) AdminApi.ok(call, null, "已重置用量")
+            else AdminApi.fail(call, "无权限重置该 Key", 403)
+        }
+        get("/api/multikey/pools") {
+            val u = call.requireAuth(database) ?: return@get
+            AdminApi.ok(call, mapOf("pools" to com.qitong.gateway.http.MultiKeyManager.listPools(database, u)))
+        }
+        post("/api/multikey/pools") {
+            val u = call.requireAuth(database) ?: return@post
+            val body = runCatching { call.receive<JsonObject>() }.getOrElse { buildJsonObject { } }
+            val (id, msg) = com.qitong.gateway.http.MultiKeyManager.savePool(database, body, u)
+            if (id < 0) AdminApi.fail(call, msg, 403)
+            else AdminApi.ok(call, mapOf("id" to id), msg)
+        }
+        delete("/api/multikey/pools/{id}") {
+            val u = call.requireAuth(database) ?: return@delete
+            val id = call.parameters["id"]?.toLongOrNull() ?: return@delete
+            val (ok, msg) = com.qitong.gateway.http.MultiKeyManager.deletePool(database, id, u)
+            if (ok) AdminApi.ok(call, null, msg) else AdminApi.fail(call, msg, 403)
+        }
+        get("/api/multikey/usage") {
+            val u = call.requireAuth(database) ?: return@get
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 100
+            AdminApi.ok(call, mapOf(
+                "usage" to com.qitong.gateway.http.MultiKeyManager.usageLogs(database, u, limit),
+                "summary" to com.qitong.gateway.http.MultiKeyManager.summary(database, u)
+            ))
         }
         post("/api/providers/{id}/sync") {
             val id = call.parameters["id"]?.toLongOrNull() ?: return@post

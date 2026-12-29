@@ -184,7 +184,7 @@ function toggleShellView(){
   toast(window.__SHELL__ === 'dev' ? '已切换到开发者面板' : '已切换到用户视角', true);
 }
 // ★ v1.311 仅开发者壳承载的运维页（用户壳里误入时引导跳转，而不是渲染空白）
-var DEV_PAGES = ['providers','models','speedtest','qqbot','weixin','mp','botsettings',
+var DEV_PAGES = ['providers','multikey','models','speedtest','qqbot','weixin','mp','botsettings',
   'channels','msgcenter','agentv2','plugins','mcp','proxies','terminal','settings','announcements',
   'users','plans','cards','logs'];
 

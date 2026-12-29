@@ -1,3 +1,20 @@
+## ✅ v1.318.17（多key 独立管理 + 积分池（通用/专属）+ 不放弃重试）
+> 记录时间：2026-12-29 19:45 / 线上已验证 healthy（version 1.318.17）
+
+需求来源：綦桐「服务商 多key 单独拎出来 在服务商上面加一个 多key 然后 选择某服务商 然后 进入后 可以 单独添加 key key只能当前用户可看其他用户无权限，每个key可以设置额度 有的 有免费额度自动更新 比如 日日新」「通用积分池 所有 Free 模型可用 周期刷新·本周余额 1,198,641.4288 / 5h 窗口可用 …/120,000 99.5% / 周额度 1,200,000 / 活动固定积分 0」「所有上游模型均不可用…这个除非重试无果几百次几千次再回这句 不然就一直重试 可以默认重试10次 10里有等待时间 无缝衔接 不然 工作跑着跑着 停了」。
+
+### 落地内容
+- 新增 `http/MultiKeyManager.kt`（约 575 行）：三张表（`provider_keys` / `quota_pools` / `quota_usage_log`）建表 + 多 key CRUD + 积分池 CRUD + 惰性周期/窗口刷新 + 请求后扣减引擎 `chargeAfterUse` + 候选 Key 解析 `keyCandidates` + 用量日志。
+- 新增 `AdminJs12.kt`（约 300 行 JS，17575 字符）：多key 页面三页签（多 Key 列表 / 积分池 / 用量记录）+ 添加/编辑弹窗 + 进度条与重置时刻展示。
+- `GatewayProxy.kt`：候选 Key 改走 `MultiKeyManager.keyCandidates`（用户多 key → 系统多 key → 旧池 → 主 key）；成功记账挂 `chargeAfterUse`；`same_model_retry` 2→10、`rate_limit_retry` 2→10（可调 0~50）；新增整池重试轮次 `outerRound`（`pool_retry_rounds` 默认 3，下一轮带上全量已启用模型）。
+- `Main.kt`：8 个 `/api/multikey/*` 端点 + 启动 `MultiKeyManager.ensureSchema`；`WebUi.kt`：「多key」导航项（服务商上方）+ `view-multikey` 容器 + 拼接 AdminJs12；`AdminJs1.kt` DEV_PAGES 加 `multikey`；`Database.kt` 写 v1.318.17 更新日志。
+
+### 验证（真实输出）
+- 编译：`BUILD SUCCESSFUL in 2m 59s`（中间一次编译失败：`ownerId` 未在本作用域 → 改 `ownerUser?.id ?: 0L`；二次 1m 4s 成功）；产物 40752142B，sha256 `1f1c86bd87da238d078b9003087ccc1964e562e61871350fcdfca0800a2be626`。
+- JS：`scripts/check_adminjs.py` AdminJs1~12 全通过（AdminJs12 17575 字符）；真实页面拼接 `tools/check_admin_js.py` 544515 字符通过。
+- 本地冒烟（18095/18895，库副本 /tmp/smoke131817）：多 key 新增 → 掩码 `sk-smo****3456`；普通用户（18）列表 0 条 + 删除/改被拒（「无权限删除该 Key」「无权限修改该 Key」）；积分池创建 2 个；扣减引擎实测 `deepseek-flash-lite` 1000 → 专属池（pool2 period_used=1000），`gpt-4o` 500 → 通用池（pool1 period_used=500）；`provider_keys.quota_used=1500 / window_used=1500`；日志 `pool2:周期1000.00;`、`pool1:周期500.00;`；额度耗尽的 key 被跳过（候选只剩 main-key）、重置后重新排首位；其他用户只拿到主 key。
+- 线上：`version=1.318.17`、healthy、jar sha256 双端一致、`/admin` 含 multikey 导航 + loaders.multikey + mkDrawKeys/mkDrawPools/mkEditPool、未登录 `/api/multikey/keys` = 401；`docker compose restart` 生效；jar 备份只留 1 个。
+
 ## ✅ v1.318.16（获取模型→手动测速→勾选→添加；统一模型可见性修 p数字模型 key 看不到）
 > 记录时间：2026-12-29 02:40 / 线上已验证 healthy
 
