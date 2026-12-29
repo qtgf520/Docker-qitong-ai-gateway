@@ -1,3 +1,22 @@
+## ✅ v1.318.19（彻底修：多key 添加 403「缺少服务商」）
+
+> 记录时间：2026-12-29 22:00 / 用户原话：「为啥 添加 时还是会提示 缺少服务商 … 还是无法添加 … 快点我着急添加」
+
+**取证**：线上 `docker logs` 21:25:17~21:27:16 共 9 次 `POST /api/multikey/keys` → 403，请求已发出、被 v1.318.18 新校验拦住。
+
+**根因**：v1.318.18 的 `usableProviders` 按「该用户有可见模型」过滤，线上 13 个服务商 owner=1/16/36，普通用户可见模型极少 → 下拉基本为空 → providerId=0 → 403。
+
+**改动**
+- `http/MultiKeyManager.kt` — `usableProviders`：admin 全量 / 非 admin 全部「已启用」服务商（去模型可见性过滤）；`saveKey` 去掉 `canAttachTo` 校验，保留服务商存在性硬校验
+- `AdminJs12.kt` — `mkEditKey(id,_retry)` 列表空时自动拉取后重试；空态文案与刷新按钮
+- `model/Models.kt`、`build.gradle.kts` — 1.318.19；`db/Database.kt` — 更新日志种子新增 v1.318.19
+
+**烟测验证（本地 18095，v1.318.19）**
+- user18 `/api/multikey/providers` 返回 11 个已启用服务商
+- user18 `POST /api/multikey/keys` providerId=2 → `{"code":0,"msg":"已添加","data":{"id":3}}`
+- 缺 providerId → 中文提示；providerId=9999 → 「服务商不存在」
+- 页面拼接 JS 语法校验通过
+
 ## ✅ v1.318.18（修「多key 添加提示无服务商」+ 多key 对普通用户开放）
 
 > 记录时间：2026-12-29 21:05 / 用户原话：「你继续修 添加 提示无服务商」

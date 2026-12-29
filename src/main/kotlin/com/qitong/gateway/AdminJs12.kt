@@ -48,9 +48,9 @@ window.mkRender = function(){
   }).join(' ');
   var noPv = (window.mkProviders || []).length ? '' :
     '<div class="card" style="padding:12px;border-left:3px solid var(--amber,#f59e0b);font-size:12px;color:var(--muted);line-height:1.7">' +
-      '当前账号还没有可用服务商 —— 多 Key 必须挂在某个服务商下。<br>' +
-      '① 让管理员在「服务商」页给你添加服务商，或把已有服务商的模型开放给你；<br>' +
-      '② 已下发给你的服务商如果剛被删除，请管理员重新添加。' +
+      '当前没有任何「已启用」的服务商 —— 多 Key 必须挂在某个服务商下。<br>' +
+      '① 请管理员到「服务商」页启用一个服务商；<br>' +
+      '② 或自己到「服务商」页添加一个（会自动启用）。' +
       ' <button class="btn-ghost btn-sm" style="margin-left:6px" onclick="window.mkReloadProviders()">刷新</button>' +
     '</div>';
   box.innerHTML =
@@ -212,13 +212,22 @@ window.mkDrawUsage = function(){
     '</tbody></table></div></div>';
 };
 
-window.mkEditKey = function(id){
+window.mkEditKey = function(id, _retry){
   var s = window.mkState;
   var it = (s.keys || []).filter(function(x){ return x.id === id; })[0] || {};
-  // ★ v1.318.18 去掉「必须先在上方选好服务商」的硬拦：弹窗里就能选服务商，默认选中下拉当前值 / 第一个
+  // ★ v1.318.18 去掉「必须先在上方选好服务商」的硬拦：弹窗里就能选服务商
+  // ★ v1.318.19 服务商列表未加载 / 为空时不再直接拦人，先自动拉一次再开弹窗（避免用户停在空下拉上干瞪眼）
   var pvs = window.mkProviders || [];
+  if(!id && !pvs.length && !_retry){
+    api('/api/multikey/providers').then(function(r){
+      window.mkProviders = (r && r.data && r.data.providers) || [];
+      if(!window.mkProviders.length){ toast('还没有可挂 Key 的服务商：请先到「服务商」页添加一个', false); return; }
+      window.mkEditKey(id, true);
+    });
+    return;
+  }
   if(!id && !pvs.length){
-    toast('还没有可用服务商，请先到「服务商」页添加一个', false);
+    toast('还没有可挂 Key 的服务商：请先到「服务商」页添加一个', false);
     return;
   }
   var defPv = id ? it.providerId : (s.providerId || (pvs[0] ? pvs[0].id : 0));

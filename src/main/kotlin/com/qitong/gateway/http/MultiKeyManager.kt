@@ -48,13 +48,11 @@ object MultiKeyManager {
      */
     fun usableProviders(db: Database, user: User): List<Map<String, Any?>> {
         val isAdmin = user.role == "admin"
-        val provs = if (isAdmin) db.getProviders() else db.getVisibleProviders(user.id)
-        // 该用户可见的模型 → 覆盖到的服务商集合（含授权可见的私有服务商）
-        val visibleProviderIds: Set<Long> = runCatching {
-            val models = if (isAdmin) db.getModels() else db.getVisibleModels(user.id)
-            models.filter { com.qitong.gateway.http.ModelVisibility.canSee(db, it, user.id, isAdmin) }
-                .map { it.providerId }.toSet()
-        }.getOrElse { emptySet() }
+        val all = runCatching { db.getProviders() }.getOrElse { emptyList() }
+        // ★ v1.318.19 放宽（用户 21:25 连掳 9 次 403，急着要加）：多 key 页只列「已启用的服务商」，
+        //   管理员看全部，普通用户也看全部启用服务商 —— 多 key 归属 owner_id 是本人，别人看不到也用不上，
+        //   所以不需要把「能不能看见这个服务商的模型」当作前置条件（那条限制导致普通用户下拉全空）。
+        val provs = if (isAdmin) all else all.filter { it.isEnabled }
         val myKeyCount = HashMap<Long, Int>()
         runCatching {
             val ownerCond = if (isAdmin) "" else "WHERE owner_id=${user.id} OR owner_id=0 "
@@ -62,10 +60,7 @@ object MultiKeyManager {
                 myKeyCount[lng(r["provider_id"])] = lng(r["c"]).toInt()
             }
         }
-        return provs.filter { p ->
-            isAdmin || p.isPublic || p.ownerId == user.id || p.ownerId == 0L ||
-                visibleProviderIds.contains(p.id) || myKeyCount.containsKey(p.id)
-        }.map { p ->
+        return provs.map { p ->
             linkedMapOf(
                 "id" to p.id,
                 "name" to p.name,
@@ -284,10 +279,11 @@ object MultiKeyManager {
         val providerId = body["providerId"]?.toString()?.trim('"')?.toLongOrNull() ?: 0L
         if (providerId <= 0) return -1L to "缺少服务商（请先在弹窗里选择所属服务商）"
         // ★ v1.318.18 服务商存在性 + 可挂权限校验：避免往任意 providerId 灌 key（也避免给已删除服务商挂孤儿 key）
+        // ★ v1.318.19 放宽：普通用户也可挂到任意已存在的服务商（key 归属本人，别人看不见也用不上）；
+        //   只保留「服务商必须真实存在」这一条硬校验，不再因模型可见性反射成 403。
         val pvRow = runCatching { db.getProviderById(providerId) }.getOrNull()
             ?: return -1L to "服务商不存在（可能已被删除），请重新选择"
-        if (user.role != "admin" && !canAttachTo(db, user, providerId))
-            return -1L to "无权给该服务商添加 Key（${pvRow.name} 对你不可用）"
+        if (pvRow.id <= 0) return -1L to "服务商不存在（可能已被删除），请重新选择"
         val existing = if (id > 0) db.v2Query("SELECT * FROM provider_keys WHERE id=?", id).firstOrNull() else null
         if (existing != null && !canSee(user, lng(existing["owner_id"]))) return -1L to "无权限修改该 Key"
         val ownerId = if (existing != null) lng(existing["owner_id"])
