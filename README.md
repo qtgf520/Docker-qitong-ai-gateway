@@ -224,6 +224,33 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.318.24（测速/实测通道整体优化 + nginx 反代按源码对齐）
+
+- **需求（用户报）**：模型测速与「实测通道」（文本/图片/语音/视频/工具）目前不好用，要求全面优化；代码整体优化；nginx 反向代理按本源码优化。
+- **线上实测证据（改前）**：`speed_history` 24437 行 / 713 model_key；最近一轮 8 个模型**全通道失败**（智谱 glm-5v-turbo / glm-5.3-flashx / glm-5.4，Agnes image/video/flash 系列），成功模型多为 mask=1（仅文本）。
+- **六大根因**：
+  1. **TPS 虚高**：SSE 每个 delta 都调 `estimateTokens`（内部 `coerceAtLeast(1)`），一片标点也算 1 token → 短回复被放大数倍，排行榜失真；
+  2. **探针串行 + 60s 读超时**：单模型 4 个模态探针串行，最坏 4 分钟；
+  3. **探针无缓存**：每轮全量给 700+ 模型打 2800+ 次上游请求 → 配额打爆 → 全 429；
+  4. **`markModelSuccess/Failed` 抹掉实测掩码**：真实请求重写整条 `ModelHealth` 时没带 `channelMask/channelCount`；
+  5. **单模型测速 `addSpeedHistory` 没传 `channelMask`**（默认 0）→ 重启后通道位丢失；
+  6. **批量测速无异常隔离**：整轮一个 try/catch，任一模型抛异常即中断整轮。
+- **修法**：
+  - TPS 改为**先累积正文再统一估算**；测速 payload 改 `temperature=0` / `max_tokens=128`（确定性 + 省 1/3 配额）；
+  - 测速 client 叠加 `callTimeout`（connect 8s / read 30s / call 33s），防上游只吐心跳不出正文时卡死；失败原因人话化（超时 / 域名解析失败 / 连接失败）；
+  - 新增 `ProbeResult` + `probeModalityEx`：HTTP 200 还要校验**非空壳**（空 body / 有 error / choices 为空都不算通）；
+  - 新增 `probeMemo` 缓存（配置 `speed_probe_ttl_hours`，默认 24h，0=禁用）与 `probeClient`（20s 短超时、保留绑定代理）；
+  - 429 时**保留上次实测位**（宁留勿抹）；
+  - `markModelSuccess/Failed` **继承 `channelMask/channelCount`**；
+  - 全量测速与单模型测速结束都 `persistMarks(true)` 落盘 `cap_channel_mask_v1`；
+  - 单模型 4 个探针改 `coroutineScope` + 4×`async` **并行**（最坏 240s → 20s），并补传 `channelMask`、新增返回 `channelFailReasons` / `textFailReason`；
+  - 批量测速**每模型 `runCatching` 隔离**，异常写进结果后继续跑下一个。
+- **nginx（服务器实际改动 + 仓库模板）**：
+  - `ai.jili5.cn.conf`：新增 `upstream qitong_gw_v1`（18889, keepalive 64）/ `qitong_gw_web`（18080, keepalive 16）；`/v1` 与新增 `/api/terminal` 关缓冲 / 关 gzip / 关缓存 / 600s 超时 / 200m body；`/` 关缓存 + 开 gzip；
+  - `dsh / qitong / tool.quanxin365.cn.conf`：补 `X-Forwarded-Proto`、WebSocket `Upgrade/Connection`、`proxy_http_version 1.1`、长超时、关缓冲；
+  - 存档模板：`docs/nginx-反向代理配置模板.md`（含宝塔全局 `proxy_cache cache_one` 会把 API 响应缓存住的坑）。
+- **回退**：本地 `backup/备份_20270102_141535_v131824_*.bak`；服务器各 conf 的 `.bak-v131824-时间戳` + `nginx -s reload`。
+
 ### v1.318.23（修 /v1/models 对接端口越权泄露：系统共享 key 拿到全部模型）
 
 - **需求（用户报）**：OpenAI 兼容对接端口 `/v1/models` 把**全部模型**返回了，预期只返回「公用 + 自己的 + 被授权的 + 系统」。要求用线上真实 API Key 实测。

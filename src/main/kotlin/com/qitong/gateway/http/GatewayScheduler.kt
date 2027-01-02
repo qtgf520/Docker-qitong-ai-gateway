@@ -195,6 +195,62 @@ object GatewayScheduler {
             .build()
     }
 
+    // ★ v1.318.24 探针专用短超时：模态探针是小请求（max_tokens 8），上游卡住不能拖 60 秒。
+    //   旧实现复用通用 client（readTimeout 60s），单模型 4 个探针串起来最坏 4 分钟不出结果，
+    //   是「测速一直转圈、测不动」的主因之一。
+    private const val PROBE_TIMEOUT = 20_000L
+
+    private val probeClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(PROBE_TIMEOUT, TimeUnit.MILLISECONDS)
+            .callTimeout(PROBE_TIMEOUT + 5_000L, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /** 在「绑定代理的客户端」基础上叠加探针短超时，保留代理能力 */
+    private fun probeClientFor(provider: Provider, model: AiModel): OkHttpClient = runCatching {
+        com.qitong.gateway.network.UpstreamClient
+            .getClientForProvider(provider.id, model.useProxy, true)
+            .newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(PROBE_TIMEOUT, TimeUnit.MILLISECONDS)
+            .callTimeout(PROBE_TIMEOUT + 5_000L, TimeUnit.MILLISECONDS)
+            .build()
+    }.getOrDefault(probeClient)
+
+    /** 探针结果（ok + 人话原因 + 是否命中缓存跳过） */
+    data class ProbeResult(val ok: Boolean, val reason: String = "", val skipped: Boolean = false)
+
+    /**
+     * ★ v1.318.24 探针结果记忆：同一模型同一模态在 TTL 内不重复打上游。
+     *   为什么必须要有：单模型测速会串行测 5 个通道，批量测速 700+ 模型 = 3500+ 次上游请求/轮，
+     *   配额瞬间打光、后面模型全部 429 连带失败 —— 这正是「测速成绩一塌糊涂」的直接原因。
+     */
+    private val probeMemo = java.util.concurrent.ConcurrentHashMap<String, Pair<ProbeResult, Long>>()
+
+    /** 探针 TTL（默认 24 小时，可配 speed_probe_ttl_hours，0=不缓存） */
+    fun probeTtlMs(database: Database?): Long {
+        val h = runCatching { database?.getConfig("speed_probe_ttl_hours", "24")?.trim()?.toInt() }.getOrNull() ?: 24
+        return h.coerceIn(0, 720) * 3600_000L
+    }
+
+    suspend fun probeModalityCached(
+        model: AiModel, provider: Provider, modality: String,
+        force: Boolean = false, ttlMs: Long = 24 * 3600_000L
+    ): ProbeResult {
+        val memoKey = "${provider.id}::${model.modelId}#$modality"
+        val now = System.currentTimeMillis()
+        if (!force && ttlMs > 0) {
+            val hit = probeMemo[memoKey]
+            if (hit != null && now - hit.second < ttlMs) return hit.first.copy(skipped = true)
+        }
+        val r = probeModalityEx(model, provider, modality)
+        probeMemo[memoKey] = r to now
+        return r
+    }
+
     // ============ 三指标测速器（对齐原APP ModelSpeedTester.kt） ============
 
     private const val DEFAULT_PROMPT = "请用一句话介绍你自己。"
@@ -222,8 +278,16 @@ object GatewayScheduler {
 
         // ★ v1.318.16 修复：测速原来固定用 sharedClient（直连），v1.318.15 的「绑定代理」没覆盖到这条路径
         //   → 绑定代理的服务商一测速必超时失败。现统一走 getClientForProvider（绑定代理优先，回落 useProxy）
+        // ★ v1.318.24 再叠加调用级超时（callTimeout）：OkHttp 的 readTimeout 只管「两次读之间」，
+        //   上游持续吐心跳字节但不出正文时永远不会超时 → 测速卡死、整轮跑不完。
+        //   callTimeout 到点直接掐断，保证单个模型最坏 MODEL_TIMEOUT 上下必有结论。
         val client = runCatching {
             com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, model.useProxy, true)
+                .newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(MODEL_TIMEOUT, TimeUnit.MILLISECONDS)
+                .callTimeout(MODEL_TIMEOUT + 3_000L, TimeUnit.MILLISECONDS)
+                .build()
         }.getOrDefault(sharedClient)
 
         try {
@@ -246,6 +310,10 @@ object GatewayScheduler {
 
                 if (isSSE) {
                     // ===== SSE 流式解析 =====
+                    // ★ v1.318.24 修 TPS 虚高：旧实现每个 delta 都调 estimateTokens（内部 coerceAtLeast(1)），
+                    //   一小片 "，" 也算 1 token → 200 片的短回复被算成 200 token，TPS 被凭空放大数倍。
+                    //   现在先把正文累积，最后统一估算一次。
+                    val sb = StringBuilder()
                     val source = body_.source()
                     while (!source.exhausted()) {
                         if (System.currentTimeMillis() - t0 > MODEL_TIMEOUT) break
@@ -256,10 +324,11 @@ object GatewayScheduler {
                         val delta = parseDelta(data) ?: continue
                         if (delta.isNotEmpty()) {
                             if (tFirst == null) tFirst = System.currentTimeMillis()
-                            tokenCount += estimateTokens(delta)
+                            sb.append(delta)
                             tEnd = System.currentTimeMillis()
                         }
                     }
+                    tokenCount = if (sb.isNotEmpty()) estimateTokens(sb.toString()) else 0
                     if (tEnd == 0L) tEnd = System.currentTimeMillis()
                 } else {
                     // ===== 非SSE：完整JSON =====
@@ -281,8 +350,11 @@ object GatewayScheduler {
                     }
                 }
             }
-        } catch (_: Exception) {
-            return@withContext failedHealth(model.modelId, model.providerId)
+        } catch (e: Exception) {
+            // ★ v1.318.24 失败留因：原来吞掉异常只剩「全通道不可用」，看不出是超时还是连不上
+            val reason = netReason(e)
+            println("[SpeedTest] ${model.providerId}::${model.modelId} 测速异常：$reason（${e.javaClass.simpleName}）")
+            return@withContext failedHealth(model.modelId, model.providerId, reason)
         }
 
         val ttft = if (tFirst != null) (tFirst!! - t0) else -1
@@ -293,7 +365,7 @@ object GatewayScheduler {
         } else 0.0
 
         if (ttft < 0 && total < 0) {
-            failedHealth(model.modelId, model.providerId)
+            failedHealth(model.modelId, model.providerId, "上游无有效正文（空回复/流式无增量）")
         } else {
             ModelHealth(
                 modelId = model.modelId,
@@ -355,8 +427,10 @@ object GatewayScheduler {
     private fun buildPayload(modelId: String, prompt: String): String = JSONObject().apply {
         put("model", modelId)
         put("stream", true)
-        put("max_tokens", 200)
-        put("temperature", 0.7)
+        // ★ v1.318.24 测速用确定性参数：temperature=0（去掉随机性带来的成绩漂移）、
+        //   max_tokens=128（够测 TPS，比 200 少花 1/3 配额，缩短单模型耗时）
+        put("max_tokens", 128)
+        put("temperature", 0)
         put("messages", org.json.JSONArray().apply {
             put(JSONObject().apply {
                 put("role", "user")
@@ -372,9 +446,20 @@ object GatewayScheduler {
      * - video ：1 帧极简 mp4（base64 约 1.3KB），走 video_url 内容块
      * 上游拒绝该内容块类型 / 报 400 / 模型不支持 → 视为通道不通；网络异常也判不通（宁严勿虚报）。
      */
-    suspend fun probeModality(model: AiModel, provider: Provider, modality: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun probeModality(model: AiModel, provider: Provider, modality: String): Boolean =
+        probeModalityEx(model, provider, modality).ok
+
+    /**
+     * ★ v1.318.24 探针强化（返回结构化结果，含失败人话原因）：
+     *   ① 短超时客户端（20s 上限），不再用 60s 的读超时拖死整轮测速；
+     *   ② 成功判定不只是 HTTP 200 —— 还必须真拿到 JSON 且含 choices（空壳 200 不算通）；
+     *   ③ 429 单独标注为「限流(429)」，调用方据此不把已有通道位抹掉（防一次限流把证据清光）；
+     *   ④ 失败原因尽量人话化（不支持该模态 / 限流 / 鉴权 / 超时）便于前端直显与排查。
+     */
+    suspend fun probeModalityEx(model: AiModel, provider: Provider, modality: String): ProbeResult = withContext(Dispatchers.IO) {
         val path = provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"
         val url = provider.resolvedBaseUrl.trimEnd('/') + path
+        val pc = probeClientFor(provider, model)
         // ★ v1.285 工具通道探针：声明一个必调函数，看上游是否接受 tools（不支持会 400/422）
         if (modality == "tool") {
             val tBody = JSONObject().apply {
@@ -407,16 +492,17 @@ object GatewayScheduler {
                 .post(tBody.toRequestBody(JSON_TYPE))
                 .apply { if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}") }
                 .build()
-            // ★ v1.318.16 探针同走绑定代理（原 sharedClient 直连，绑定代理的服务商必失败）
-            val probeClient = runCatching {
-                com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, model.useProxy, true)
-            }.getOrDefault(sharedClient)
             return@withContext runCatching {
-                probeClient.newCall(tReq).execute().use { r ->
-                    if (!r.isSuccessful) println("[Probe] tool ${provider.id}::${model.modelId} → HTTP ${r.code} （不支持函数调用）")
-                    r.isSuccessful
+                pc.newCall(tReq).execute().use { r ->
+                    val bodyStr = runCatching { r.body?.string() ?: "" }.getOrDefault("")
+                    if (r.isSuccessful) { if (looksLikeEmptyShell(bodyStr)) ProbeResult(false, "空壳响应") else ProbeResult(true) }
+                    else {
+                        val reason = classifyFailReason(r.code, bodyStr)
+                        println("[Probe] tool ${provider.id}::${model.modelId} → HTTP ${r.code}（$reason）")
+                        ProbeResult(false, reason)
+                    }
                 }
-            }.getOrDefault(false)
+            }.getOrElse { ProbeResult(false, netReason(it)) }
         }
         val contentArray = when (modality) {
             "vision" -> org.json.JSONArray().apply {
@@ -443,7 +529,7 @@ object GatewayScheduler {
                     put("video_url", JSONObject().put("url", "data:video/mp4;base64,${ProbeAssets.TINY_MP4_B64}"))
                 })
             }
-            else -> return@withContext false
+            else -> return@withContext ProbeResult(false, "未知模态")
         }
         val body = JSONObject().apply {
             put("model", model.modelId)
@@ -459,19 +545,35 @@ object GatewayScheduler {
             .apply { if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}") }
             .build()
         runCatching {
-            // ★ v1.318.16 多模态探针同走绑定代理
-            val mmClient = runCatching {
-                com.qitong.gateway.network.UpstreamClient.getClientForProvider(provider.id, model.useProxy, true)
-            }.getOrDefault(sharedClient)
-            mmClient.newCall(req).execute().use { r ->
+            pc.newCall(req).execute().use { r ->
+                val bodyStr = runCatching { r.body?.string() ?: "" }.getOrDefault("")
                 if (!r.isSuccessful) {
-                    // 400/415/422 一般是上游不接受该模态内容块 → 通道确实不通，日志留证便于排查
-                    val code = r.code
-                    if (code != 429) println("[Probe] $modality ${provider.id}::${model.modelId} → HTTP $code （通道不通）")
-                    false
-                } else true
+                    val reason = classifyFailReason(r.code, bodyStr)
+                    if (r.code != 429) println("[Probe] $modality ${provider.id}::${model.modelId} → HTTP ${r.code}（$reason）")
+                    ProbeResult(false, reason)
+                } else if (looksLikeEmptyShell(bodyStr)) {
+                    ProbeResult(false, "空壳响应")
+                } else ProbeResult(true)
             }
-        }.getOrDefault(false)
+        }.getOrElse { ProbeResult(false, netReason(it)) }
+    }
+
+    /** 200 但内容是空壳（无 choices / 空 body / 只有报错字段）→ 不算通道通 */
+    private fun looksLikeEmptyShell(body: String): Boolean {
+        val b = body.trim()
+        if (b.isEmpty()) return true
+        val obj = runCatching { JSONObject(b) }.getOrNull() ?: return false
+        if (obj.has("error")) return true
+        val choices = obj.optJSONArray("choices")
+        return choices == null || choices.length() == 0
+    }
+
+    private fun netReason(e: Throwable): String = when {
+        e is java.net.SocketTimeoutException -> "超时"
+        e is java.net.UnknownHostException -> "域名解析失败"
+        e is java.net.ConnectException -> "连接失败"
+        e.message?.contains("timeout", true) == true -> "超时"
+        else -> "网络异常"
     }
     // ★ v1.273 极简探针素材（全部内联，零外部依赖、零磁盘IO）
     object ProbeAssets {
@@ -500,7 +602,12 @@ object GatewayScheduler {
                 tokenCount = existing?.tokenCount ?: 0,
                 lastCheckTime = System.currentTimeMillis(),
                 isHealthy = true,
-                successCount = successCount
+                successCount = successCount,
+                // ★ v1.318.24 修证据被抹：真实请求成功/失败都会重写整条 ModelHealth，
+                //   旧实现没带上 channelMask/channelCount → 一次真实流量就把测速实测的
+                //   「图片/语音/视频/工具」位全部清空，能力感知路由随即退化成只看声明。
+                channelMask = existing?.channelMask ?: 0,
+                channelCount = existing?.channelCount ?: 0
             )
         }
         if (latencyMs < bestModelLatency || bestModelKey == null) {
@@ -513,12 +620,19 @@ object GatewayScheduler {
     fun markModelFailed(modelId: String, providerId: Long) {
         val key = routeKey(providerId, modelId)
         synchronized(healthCache) {
+            val existing = healthCache[key]
             healthCache[key] = ModelHealth(
                 modelId = modelId,
                 providerId = providerId,
                 latencyMs = Long.MAX_VALUE,
                 lastCheckTime = System.currentTimeMillis(),
-                isHealthy = false
+                isHealthy = false,
+                // ★ v1.318.24 同上：保留实测通道位，失败只改健康状态
+                channelMask = existing?.channelMask ?: 0,
+                channelCount = existing?.channelCount ?: 0,
+                ttftMs = existing?.ttftMs ?: -1,
+                tps = existing?.tps ?: 0.0,
+                tokenCount = existing?.tokenCount ?: 0
             )
         }
     }
@@ -703,11 +817,28 @@ object GatewayScheduler {
                 var h = measureModel(model, provider)
                 // ★ v1.273 多模态通道全量实测：只要模型声明支持某个模态，就真实测一次（不再只在文本失败时补测）
                 //   目的：让「测速排行 / 首页」能显示模型真正测通的模态图标（🖼🎤🎬），而不是能力声明。
-                var mask = if (h.isHealthy) ChBit.TEXT else 0
-                if (model.supportsVision && runCatching { probeModality(model, provider, "vision") }.getOrDefault(false)) mask = mask or ChBit.VISION
-                if (model.supportsAudio && runCatching { probeModality(model, provider, "audio") }.getOrDefault(false)) mask = mask or ChBit.AUDIO
-                if (model.supportsVideo && runCatching { probeModality(model, provider, "video") }.getOrDefault(false)) mask = mask or ChBit.VIDEO
-                if (model.supportsTool && runCatching { probeModality(model, provider, "tool") }.getOrDefault(false)) mask = mask or ChBit.TOOL
+                // ★ v1.318.24 探针改造：走「带缓存 + 短超时」版本（probeModalityCached），
+                //   TTL 内同模型同模态不重复打上游（默认 24h 可配 speed_probe_ttl_hours）——
+                //   旧实现每轮全量都给 700+ 模型各打 4 个探针（2800+ 次上游请求），
+                //   配额被打光后整轮 429，成绩全红，这就是「测速不好」的老根。
+                val prevMask = synchronized(healthCache) { healthCache[key]?.channelMask ?: 0 }
+                val pttl = probeTtlMs(database)
+                // ★ v1.318.24 文本 429 也不抹旧结论：本次限流但上次文本实测通过 → 保留 TEXT 位
+                val textOkNow = h.isHealthy || (h.failReason.contains("429") && (prevMask and ChBit.TEXT) != 0)
+                var mask = if (textOkNow) ChBit.TEXT else 0
+                suspend fun probeBit(bit: Int, modality: String, declared: Boolean): Boolean {
+                    // ★ v1.318.24 实测优先于声明：声明为 false 但上一轮实测通过 → 保留该位（不因声明倒退）
+                    if (!declared) return (prevMask and bit) != 0
+                    val r = runCatching { probeModalityCached(model, provider, modality, false, pttl) }.getOrNull()
+                        ?: return (prevMask and bit) != 0
+                    // 限流(429) 不算「通道不通」：保留上次实测位，避免一次限流把证据抹掉
+                    if (!r.ok && r.reason.contains("429")) return (prevMask and bit) != 0
+                    return r.ok
+                }
+                if (probeBit(ChBit.VISION, "vision", model.supportsVision)) mask = mask or ChBit.VISION
+                if (probeBit(ChBit.AUDIO, "audio", model.supportsAudio)) mask = mask or ChBit.AUDIO
+                if (probeBit(ChBit.VIDEO, "video", model.supportsVideo)) mask = mask or ChBit.VIDEO
+                if (probeBit(ChBit.TOOL, "tool", model.supportsTool)) mask = mask or ChBit.TOOL
                 // 通道数 = 位掩码中 1 的个数（只计真实测通的）
                 var chCount = Integer.bitCount(mask)
                 h = h.copy(isHealthy = h.isHealthy || chCount > 0, channelMask = mask)
@@ -763,6 +894,8 @@ object GatewayScheduler {
         runCatching {
             database.addGatewayLog("speedtest", "测速完成：${healthyCount}/${results.size} 正常")
         }
+        // ★ v1.318.24 掩码落盘：全量测速结果写入 cap_channel_mask_v1，重启后仍能显示实测通道图标
+        runCatching { persistMarks(true) }
         return results
     }
 

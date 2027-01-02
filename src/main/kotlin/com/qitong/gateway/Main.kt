@@ -1390,7 +1390,21 @@ fun Application.moduleWeb(database: Database) {
                         SpeedTaskRunner.markCurrent(i, "${m["providerId"]}::${m["modelId"]}", (m["displayName"] as? String) ?: "")
                         val providerId = (m["providerId"] as? Number)?.toLong() ?: -1
                         val modelId = m["modelId"] as? String ?: ""
-                        val r = AdminApi.speedTestOneModel(database, providerId, modelId, autoClose, autoEnable)
+                        // ★ v1.318.24 单模型异常隔离：旧实现整轮 try/catch 包住循环，
+                        //   任何一个模型抛异常都会中断整轮测速（剩下一半模型测不到）。
+                        //   现在每个模型独立 runCatching，失败也写入结果，流程继续。
+                        val r = runCatching {
+                            AdminApi.speedTestOneModel(database, providerId, modelId, autoClose, autoEnable)
+                        }.getOrElse { e ->
+                            println("[SpeedTest] ${providerId}::$modelId 测速异常中断：${e.message}")
+                            mapOf(
+                                "modelId" to modelId, "providerId" to providerId,
+                                "isHealthy" to false, "ttftMs" to -1L, "tps" to 0.0, "totalMs" to -1L,
+                                "displayName" to ((m["displayName"] as? String) ?: modelId),
+                                "failReason" to "测速异常:${e.message?.take(40) ?: ""}",
+                                "msg" to "测速异常"
+                            )
+                        }
                         SpeedTaskRunner.addResult(r)
                         kotlinx.coroutines.delay(150) // 轻微间隔，避免上游风暴
                     }

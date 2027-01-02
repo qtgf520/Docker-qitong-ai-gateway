@@ -9,6 +9,9 @@ import io.ktor.http.withCharset
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
 import io.ktor.server.response.respondText
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -637,6 +640,7 @@ private fun providerToMap(p: Provider) = mapOf(
         var textHealth = GatewayScheduler.ModelHealth(model.modelId, model.providerId, Long.MAX_VALUE, -1, 0.0, -1, 0, System.currentTimeMillis(), false)
         var visionOk = false; var audioOk = false; var videoOk = false; var toolOk = false
         val channelResults = mutableMapOf<String, Boolean>()
+        val channelReasons = mutableMapOf<String, String>()
         if (provider.isEnabled) {
             // 文本通道（重试 1 次）
             for (attempt in 1..2) {
@@ -649,14 +653,45 @@ private fun providerToMap(p: Provider) = mapOf(
             // ★ v1.287 全通道测速（用户要求：单个模型通道要全部测，不只文本）：
             //   不再依赖 model.supportsVision/Audio/Video/Tool 声明，全部 5 通道都测；
             //   探针失败=该通道不通（红），成功=通（绿），未测=灰（last=false 时）。
-            visionOk = runCatching { GatewayScheduler.probeModality(model, provider, "vision") }.getOrDefault(false)
+            // ★ v1.318.24 并行探针 + 缓存：旧实现 4 个探针串行（每个最坏 60s 超时 → 单模型 4 分钟），
+            //   前端看着就是「测速卡死」。现在 4 个探针并发跑，最坏 20s 出结果；
+            //   24h 内测过的通道直接复用结论，不重复烧配额。
+            val pttl = GatewayScheduler.probeTtlMs(database)
+            val probeJob = coroutineScope {
+                val v = async(Dispatchers.IO) { runCatching { GatewayScheduler.probeModalityCached(model, provider, "vision", false, pttl) }.getOrDefault(GatewayScheduler.ProbeResult(false, "异常")) }
+                val a = async(Dispatchers.IO) { runCatching { GatewayScheduler.probeModalityCached(model, provider, "audio", false, pttl) }.getOrDefault(GatewayScheduler.ProbeResult(false, "异常")) }
+                val vd = async(Dispatchers.IO) { runCatching { GatewayScheduler.probeModalityCached(model, provider, "video", false, pttl) }.getOrDefault(GatewayScheduler.ProbeResult(false, "异常")) }
+                val t = async(Dispatchers.IO) { runCatching { GatewayScheduler.probeModalityCached(model, provider, "tool", false, pttl) }.getOrDefault(GatewayScheduler.ProbeResult(false, "异常")) }
+                listOf(v.await(), a.await(), vd.await(), t.await())
+            }
+            val probeMap = mapOf("vision" to probeJob[0], "audio" to probeJob[1], "video" to probeJob[2], "tool" to probeJob[3])
+            // ★ v1.318.24 限流(429) 不抹旧结论：本地实测发现上游 429 时会把上一轮测通的
+            //   「文本/工具」位全部清空，排行榜上模型突然变「只剩 1 通道」——成绩倒退且不是事实。
+            //   这里统一按「上一次实测掩码」兜底：本次 429 的通道保留上次结论。
+            val prevH = GatewayScheduler.healthOf(model.providerId, model.modelId)
+            val prevMask = prevH?.channelMask ?: 0
+            fun keepOn429(r: GatewayScheduler.ProbeResult, bit: Int, nowOk: Boolean): Boolean {
+                if (nowOk) return true
+                if (r.reason.contains("429") && (prevMask and bit) != 0) return true
+                return false
+            }
+            visionOk = keepOn429(probeJob[0], GatewayScheduler.ChBit.VISION, probeJob[0].ok)
+            audioOk = keepOn429(probeJob[1], GatewayScheduler.ChBit.AUDIO, probeJob[1].ok)
+            videoOk = keepOn429(probeJob[2], GatewayScheduler.ChBit.VIDEO, probeJob[2].ok)
+            toolOk = keepOn429(probeJob[3], GatewayScheduler.ChBit.TOOL, probeJob[3].ok)
             channelResults["vision"] = visionOk
-            audioOk = runCatching { GatewayScheduler.probeModality(model, provider, "audio") }.getOrDefault(false)
             channelResults["audio"] = audioOk
-            videoOk = runCatching { GatewayScheduler.probeModality(model, provider, "video") }.getOrDefault(false)
             channelResults["video"] = videoOk
-            toolOk = runCatching { GatewayScheduler.probeModality(model, provider, "tool") }.getOrDefault(false)
             channelResults["tool"] = toolOk
+            channelReasons.putAll(probeMap.mapValues { it.value.reason })
+            // 文本通道同样：本次 429 且上次文本通过 → 保留上次结论（否则一个限流就把模型打成残废）
+            if (!textHealth.isHealthy && textHealth.failReason.contains("429") && (prevMask and GatewayScheduler.ChBit.TEXT) != 0) {
+                textHealth = textHealth.copy(isHealthy = true, failReason = "")
+                channelResults["text"] = true
+                channelReasons["text"] = "本次限流(429)，沿用上次实测：通"
+                println("[SpeedTest] ${providerId}::$modelId 本次 429 → 保留上次文本实测结论")
+            }
+            channelReasons["text"] = channelReasons["text"] ?: textHealth.failReason
         }
         // ★ v1.270 通道汇总修正：通道数 = 真实通过的通道个数（文本失败不再硬算 1 通道）
         //   文本通道也算一个通道；任一通道通 = 模型可用
@@ -685,9 +720,14 @@ private fun providerToMap(p: Provider) = mapOf(
                 tps = textHealth.tps,
                 totalMs = textHealth.totalMs.toInt(),
                 success = anyChannelOk,
-                measuredAt = System.currentTimeMillis()
+                measuredAt = System.currentTimeMillis(),
+                // ★ v1.318.24 修掩码不落库：单模型测速路径原来没传 channelMask（默认 0），
+                //   → 重启后 / 单模型历史里通道位全丢，前端只能显示「未测」。补上。
+                channelMask = channelMask
             ))
         }
+        // ★ v1.318.24 掩码落盘（走统一持久化，重启可恢复）
+        runCatching { GatewayScheduler.persistMarks(true) }
         // ★ v1.269 自动启停（基于通道判定）：
         //   autoEnable：任一通道通 且 当前停用 → 自动启用（这是你要的"通道满足条件自动启用"）
         //   autoClose ：全通道都不通 且 连续 2 次 → 才自动停用（防误杀）
@@ -735,6 +775,10 @@ private fun providerToMap(p: Provider) = mapOf(
             "channelCount" to channelCount,
             "channelMask" to channelMask,
             "channelDetail" to channelResults,
+            // ★ v1.318.24 每个失败通道的人话原因（不支持该模态 / 限流(429) / 超时 / 鉴权失败…），
+            //   前端可直接提示「图片通道不通：限流(429) 下次再试」，不用再靠猜。
+            "channelFailReasons" to channelReasons,
+            "textFailReason" to textHealth.failReason,
             "enabled" to finalEnabled,
             "supportsVision" to visionOk,
             "supportsAudio" to audioOk,
