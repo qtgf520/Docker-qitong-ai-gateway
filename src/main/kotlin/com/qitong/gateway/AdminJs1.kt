@@ -1377,7 +1377,7 @@ window.editProvider = function(id){
   // ★ v1.318.9 补齐两个「后端有字段、界面没入口」的开关（綦桐要求服务商设置全部功能可用）
   '<div class="form-row"><label><input type="checkbox" id="pvSysRole"'+(p.supportsSystemRole!==false?' checked':'')+'>支持 system 角色</label><small style="color:var(--muted);display:block;margin-top:4px">不勾选时，网关会把 system 提示词合并进第一条 user 消息再转发（适配只接受 user/assistant 的上游）</small></div>',
   '<div class="form-row"><label>自定义服务商ID（pID）</label><input id="pvCid" class="input" value="'+esc(p.customId||'')+'"></div>',
-'<div class="form-row"><label><input type="checkbox" id="pvEnabled"'+(p.isEnabled!==false?' checked':'')+'>启用</label> <label style="margin-left:14px"><input type="checkbox" id="pvPublic"'+(p.isPublic?' checked':'')+'>公用（所有人可见可用）</label></div>',
+'<div class="form-row"><label><input type="checkbox" id="pvEnabled"'+(p.isEnabled!==false?' checked':'')+'>启用</label> '+(((window._qtIsAdmin===true)||(_role==='admin')) ? '<label style="margin-left:14px"><input type="checkbox" id="pvPublic"'+(p.isPublic?' checked':'')+'>公用（所有人可见可用）</label>' : '<span style="margin-left:14px;font-size:12px;color:var(--muted)">本服务商仅你自己可见可用（公用仅管理员可设）</span>')+'</div>',
    (window._pvGpInit = (function(){ try{ return JSON.parse(p.genParams||'{}'); }catch(e){ return {}; } })(), ''),
    // ★ v1.299 1. 上下文设置
    '<div class="card" style="background:var(--inset);margin-top:10px;padding:12px"><h3 style="margin:0 0 8px;font-size:14px">① 上下文设置</h3>'+
@@ -1416,7 +1416,7 @@ openModal(id ? '编辑服务商' : '添加服务商', html, function(){
    gpAdd('frequency_penalty','pvFreqPen','pvFreqPenEn');
    gpAdd('presence_penalty','pvPresPen','pvPresPenEn');
    gpAdd('repetition_penalty','pvRepPen','pvRepPenEn');
-   var body = { id: id||0, name:$('pvName').value.trim(), type:$('pvType').value, baseUrl:$('pvUrl').value.trim(), port:$('pvPort').value.trim(), apiKey:$('pvKey').value.trim(), chatPath:$('pvPath').value.trim(), customId:$('pvCid').value.trim(), isEnabled:$('pvEnabled').checked, isPublic:$('pvPublic').checked, supportsSystemRole: $('pvSysRole')?$('pvSysRole').checked:true,
+   var body = { id: id||0, name:$('pvName').value.trim(), type:$('pvType').value, baseUrl:$('pvUrl').value.trim(), port:$('pvPort').value.trim(), apiKey:$('pvKey').value.trim(), chatPath:$('pvPath').value.trim(), customId:$('pvCid').value.trim(), isEnabled:$('pvEnabled').checked, isPublic: $('pvPublic') ? $('pvPublic').checked : !!p.isPublic, supportsSystemRole: $('pvSysRole')?$('pvSysRole').checked:true,
     // ★ v1.316.0 合并为一个字段：contextLen 与 maxContextLen 语义重复且常配不一致，
             //   现在只保留 maxContextLen（真正用于转发/裁剪的那个），contextLen 同步写同值兼容旧逻辑。
             contextLen: (parseInt($('pvCtxLen').value)||0)*1000, maxContextLen: (parseInt($('pvCtxLen').value)||0)*1000,

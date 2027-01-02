@@ -3464,6 +3464,8 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                Triple("v1.318.21", "模型共享权限收紧：普通用户/代理不能把模型共享给其他用户",
+                    "①需求（用户）：普通用户和代理不能把自己的模型单独共享给其他用户。②根因：模型编辑弹窗里的「公用（所有用户可见可用）」勾选框与「授权用户（Ctrl 多选）」下拉对所有人开放，任意用户/代理都能一键把自己的私有模型变成公用或授权给他人；后端 saveModel 也照单全收。③修法（后端硬校验，不可绕过）：AdminApi.saveModel 增加判定——非管理员（role != admin，含 user 与 agent）提交 isPublic=true（且库内原本不是公用）或 authorizedUsers 里出现库内原本没有的新用户 → 直接拒绝（返回 -2），接口层回 403「普通用户/代理不能把模型共享给其他用户（公用与授权仅管理员可设置）」；非管理员提交的 isPublic / authorizedUsers 一律以库内原值为准（不会因提交空值把管理员已设的公用/授权抹掉）。④修法（前端）：模型编辑弹窗按角色隐藏「公用」勾选框与「授权用户」下拉，普通用户只看得到提示「本模型仅你自己可见可用（共享给他人需管理员设置）」；批量操作「批量设公用」非管理员执行即弹提示拦截；提交体缺控件时回填库内原值，避免误清空。⑤管理员不受影响：仍可设公用、可授权任意用户。"),
                 Triple("v1.318.20", "修「选了服务商仍报缺少服务商」：前端 api() 字符串 body 未带 Content-Type 导致全站 9 处 POST 静默失败",
                     "①用户反馈：弹窗里所属服务商已选「綦桐合作商1rrx (P2)」、API Key 也填了，点保存仍弹「缺少服务商（请先在弹窗里选择所属服务商）」。②根因（前端，不是服务商）：api() 里 `if(body && typeof body === 'object')` 才序列化并加 Content-Type；而 mkEditKey 等多处调用传的是 `body: JSON.stringify(body)`（字符串），该判断为假 → 请求没有 application/json 头 → 后端 Ktor call.receive<JsonObject>() 反序列化失败 → 各接口 getOrElse 落到空对象 → providerId=0 → 报「缺少服务商」。同一写法共 9 处（多key 添加/编辑 Key、积分池保存、agent-v2 状态与试跑、记忆批量删除等）全部中招。③修法一（前端）：api() 增加分支，body 为字符串时也补 Content-Type: application/json。④修法二（后端兜底）：新增 ApplicationCall.receiveJsonObjectLoose()，先自己读原始字节再 Json.parseToJsonElement，兼容「二次字符串化」的 JSON（带引号的 JSON 字符串自动解包），解析不了才返回空对象且不抛 500；Main.kt 全部 172 处 call.receive<JsonObject>() 统一替换为该函数。⑤验证：普通用户在弹窗里选服务商后保存成功，Key 正常入库。"),
                 Triple("v1.318.19", "多key 添加 403/无服务商彻底修好（普通用户也可挂 Key）",

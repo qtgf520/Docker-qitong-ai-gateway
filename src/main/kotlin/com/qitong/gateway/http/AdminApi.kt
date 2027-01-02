@@ -237,6 +237,11 @@ private fun providerToMap(p: Provider) = mapOf(
 
     fun saveProvider(database: Database, body: JsonObject, user: User): Long {
         val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0
+        // ★ v1.318.21 共享权限收紧（与服务商同一条规矩）：非管理员不得把自己私有的服务商改成「公用」
+        //   —— 服务商承载 apiKey 通道，一旦公用等于把渠道共享给全站用户。公用勾选仅管理员可设。
+        val existingProv = if (id > 0) database.getProviderById(id) else null
+        val reqProvPublic = body["isPublic"]?.let { parseBool(it) } ?: false
+        if (user.role != "admin" && reqProvPublic && existingProv?.isPublic != true) return -2L
         // owner 判定：新建设为当前用户私有（除非用户拥有 provider.manage 且显式声明 ownerId=0 才建系统资源）
         val ownerId = if (id > 0) {
             database.getProviderById(id)?.ownerId ?: user.id
@@ -265,7 +270,7 @@ private fun providerToMap(p: Provider) = mapOf(
             supportsSystemRole = body["supportsSystemRole"]?.let { parseBool(it) } ?: false,
             customId = body["customId"]?.jsonPrimitive?.content ?: "",
             ownerId = ownerId,
-            isPublic = body["isPublic"]?.let { parseBool(it) } ?: false,
+            isPublic = if (user.role == "admin") (body["isPublic"]?.let { parseBool(it) } ?: false) else (existingProv?.isPublic ?: false),
             // ★ v1.299 服务商高级配置
             // ★ v1.316.0 上下文合并：只认 maxContextLen（真正参与转发与裁剪的值），contextLen 同步写同值
             contextLen = body["maxContextLen"]?.jsonPrimitive?.content?.toLongOrNull()
@@ -361,9 +366,26 @@ private fun providerToMap(p: Provider) = mapOf(
 
     fun saveModel(database: Database, body: JsonObject, user: User): Long {
         val id = body["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0
+        // ★ v1.318.21 共享权限收紧：模型「公用(isPublic)」与「授权用户(authorizedUsers)」是一等共享能力，
+        //   只允许管理员设置。普通用户 / 代理（role != "admin"）新建或编辑自己的模型时：
+        //   ① 不得把私有模型改成公用（false→true），② 不得给其他用户新增授权。
+        //   两者都尝试了 → 返回 -2（上层给明确中文原因）；否则一律以库内原值为准（不会把已有的共享抹掉）。
+        val existingModel = if (id > 0) database.getModelById(id) else null
+        val isAdminUser = user.role == "admin"
+        val reqAuthRaw = runCatching {
+            body["authorizedUsers"]?.jsonPrimitive?.content?.let { s ->
+                kotlinx.serialization.json.Json.decodeFromString<List<Long>>(s)
+            }
+        }.getOrNull()
+        if (!isAdminUser) {
+            val reqPublic = body["isPublic"]?.let { parseBool(it) } ?: false
+            if (reqPublic && existingModel?.isPublic != true) return -2L   // 普通人想把模型设成公用 → 拒绝
+            val curAuth = existingModel?.authorizedUsers ?: emptyList()
+            if (reqAuthRaw != null && reqAuthRaw.any { it !in curAuth }) return -2L  // 想新增授权用户 → 拒绝
+        }
         // owner 判定：新建模型归属=其服务商归属（模型从属于服务商）
         val ownerId = if (id > 0) {
-            database.getModelById(id)?.ownerId ?: user.id
+            existingModel?.ownerId ?: user.id
         } else {
             val providerId = body["providerId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0
             database.getProviderById(providerId)?.ownerId ?: run {
@@ -373,6 +395,9 @@ private fun providerToMap(p: Provider) = mapOf(
         if (!canManageResource(user, Perm.M_MANAGE, ownerId)) return -1
         // 价格：默认0=按价格表；自定义值>0
         val price = body["price"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
+        // ★ v1.318.21 共享字段落库：管理员=按提交；非管理员=保持库内原值（新建即 私有 + 无授权）
+        val finalPublic = if (isAdminUser) (body["isPublic"]?.let { parseBool(it) } ?: false) else (existingModel?.isPublic ?: false)
+        val finalAuth = if (isAdminUser) (reqAuthRaw ?: emptyList()) else (existingModel?.authorizedUsers ?: emptyList())
         val m = AiModel(
             id = id,
             providerId = body["providerId"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0,
@@ -385,14 +410,10 @@ private fun providerToMap(p: Provider) = mapOf(
             useProxy = body["useProxy"]?.let { parseBool(it) } ?: true,
             contextWindow = body["contextWindow"]?.jsonPrimitive?.content?.toIntOrNull() ?: 4096,
             ownerId = ownerId,
-            isPublic = body["isPublic"]?.let { parseBool(it) } ?: false,
+            isPublic = finalPublic,
             price = price,
             // ★ v1.105 授权用户列表（JSON数组，解析user ID列表）
-            authorizedUsers = runCatching {
-                body["authorizedUsers"]?.jsonPrimitive?.content?.let { s ->
-                    kotlinx.serialization.json.Json.decodeFromString<List<Long>>(s)
-                } ?: emptyList()
-            }.getOrElse { emptyList() },
+            authorizedUsers = finalAuth,
             supportsVision = body["supportsVision"]?.let { parseBool(it) } ?: false,
             supportsAudio = body["supportsAudio"]?.let { parseBool(it) } ?: false,
             supportsVideo = body["supportsVideo"]?.let { parseBool(it) } ?: false,

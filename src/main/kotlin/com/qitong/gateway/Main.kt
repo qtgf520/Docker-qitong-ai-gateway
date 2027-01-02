@@ -1008,7 +1008,8 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             val body = call.receiveJsonObjectLoose()
             val id = AdminApi.saveProvider(database, body, u)
-            if (id < 0) AdminApi.fail(call, "无权限管理该服务商", 403)
+            if (id == -2L) AdminApi.fail(call, "普通用户/代理不能把服务商设为公用（仅管理员）", 403)
+            else if (id < 0) AdminApi.fail(call, "无权限管理该服务商", 403)
             else AdminApi.ok(call, mapOf("id" to id), "保存成功")
         }
         delete("/api/providers/{id}") {
@@ -1195,7 +1196,8 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             val body = call.receiveJsonObjectLoose()
             val id = AdminApi.saveModel(database, body, u)
-            if (id < 0) AdminApi.fail(call, "无权限管理该模型", 403)
+            if (id == -2L) AdminApi.fail(call, "普通用户/代理不能把模型共享给其他用户（公用与授权仅管理员可设置）", 403)
+            else if (id < 0) AdminApi.fail(call, "无权限管理该模型", 403)
             else AdminApi.ok(call, mapOf("id" to id), "保存成功")
         }
         delete("/api/models/{id}") {

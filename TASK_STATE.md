@@ -1,3 +1,17 @@
+## ✅ v1.318.21（模型/服务商共享权限收紧：普通用户与代理不能共享给其他用户）
+
+> 记录时间：2027-01-02 03:30 / 用户原话：「模型 普通用户和代理 不能单独共享给其他用户」
+
+**根因**：模型表单的「公用」勾选框与「授权用户」下拉对所有人开放，后端 `saveModel` 也没校验，任意用户/代理都能把私有模型设公用或授权给他人。
+
+**改动文件**
+- `http/AdminApi.kt` — `saveModel`/`saveProvider` 加共享权限硬校验（非管理员返回 -2）；非管理员的 isPublic / authorizedUsers 按库内原值落库
+- `Main.kt` — `POST /api/models`、`POST /api/providers` 对 -2 回 403 明确中文原因
+- `AdminJs2.kt` — 模型弹窗按角色隐藏公用/授权；批量设公用非管理员拦截；提交体缺控件回填原值
+- `AdminJs1.kt` — 服务商弹窗同样按角色隐藏公用勾选框
+- `model/Models.kt`、`build.gradle.kts` — 1.318.21；`db/Database.kt` — 更新日志种子
+- `README.md`、`TASK_STATE.md`、`CHANGELOG-v1.318.21.md`
+
 ## ✅ v1.318.20（修「选了服务商仍报缺少服务商」：前端 api() 字符串 body 未带 Content-Type）
 
 > 记录时间：2026-12-29 22:50 / 用户原话：「自己看 啥原因 继续修 我都选了 还是报错 无服务商？ 有毒吧」
