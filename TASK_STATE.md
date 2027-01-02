@@ -1,3 +1,16 @@
+## ✅ v1.318.22（修「别人公用模型不显示」+ 回退共享收紧）
+
+**问题1**：模型列表里别人公用的模型不显示，只有一个系统模型。
+- 根因：`getVisibleModels`/`getVisibleProviders` SQL 只有 `owner_id=0 OR owner_id=?`，漏 `is_public=1`。
+- 修法：SQL 补 `OR is_public=1`；系统服务商（owner_id=0）也不再要 P_MANAGE 才可见。
+
+**问题2**：v1.318.21 理解错了——普通用户也可以共享（单独授权）与公用。
+- 回退 `saveModel`/`saveProvider` 的越权拦截（不返回 -2），共享字段按提交落库；只能改自己的资源仍受 `canManageResource` 限制。
+- 前端恢复公用勾选与授权多选（对所有人可见），批量设公用不拦。
+- 新增 `GET /api/users/brief`（任何人可读，只回 id/username/displayName）供授权下拉选人。
+
+**遗留修复**：`ContextTrimmer` 4096 占位值处理；`UpstreamClient` HTTPS 代理 trust-all 改为配置开关 `proxy_trust_all_certs`（默认关）。
+
 ## ✅ v1.318.21（模型/服务商共享权限收紧：普通用户与代理不能共享给其他用户）
 
 > 记录时间：2027-01-02 03:30 / 用户原话：「模型 普通用户和代理 不能单独共享给其他用户」

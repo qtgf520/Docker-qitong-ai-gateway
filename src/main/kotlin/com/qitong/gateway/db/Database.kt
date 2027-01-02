@@ -1191,9 +1191,9 @@ class Database(private val dbPath: String) {
     fun getProvidersByOwner(ownerId: Long): List<Provider> =
         query("SELECT * FROM providers WHERE owner_id=? ORDER BY order_index", ownerId).map { rowToProvider(it) }
 
-    /** 系统资源 + 某用户私有资源 */
+    /** 系统资源 + 某用户私有资源 + ★ v1.318.22 别人设为「公用」的资源（原来漏了 is_public=1，导致别人的公用项一条都查不出来） */
     fun getVisibleProviders(ownerId: Long): List<Provider> =
-        query("SELECT * FROM providers WHERE owner_id=0 OR owner_id=? ORDER BY order_index", ownerId).map { rowToProvider(it) }
+        query("SELECT * FROM providers WHERE owner_id=0 OR owner_id=? OR is_public=1 ORDER BY order_index", ownerId).map { rowToProvider(it) }
 
     private fun lastInsertId(): Long {
         return queryOne("SELECT last_insert_rowid()") ?: 0
@@ -1219,9 +1219,15 @@ class Database(private val dbPath: String) {
         return query("SELECT * FROM models WHERE custom_alias=? AND custom_alias<>'' LIMIT 1", alias).firstOrNull()?.let { rowToModel(it) }
     }
 
-    /** 系统资源 + 某用户私有资源 */
+    /** 系统资源 + 某用户私有资源 + ★ v1.318.22 别人设为「公用」的模型 + 被单独授权给自己的模型
+     *  （根因：原 SQL 只有 owner_id=0 OR owner_id=?，把别人的公用模型与「授权给我」的模型全挡住了）。
+     *  LIKE 只是粗筛，返回前逐条精确校验 ownerId/isPublic/authorizedUsers，避免 19 误命中 190。 */
     fun getVisibleModels(ownerId: Long): List<AiModel> =
-        query("SELECT * FROM models WHERE owner_id=0 OR owner_id=? ORDER BY id", ownerId).map { rowToModel(it) }
+        query(
+            "SELECT * FROM models WHERE owner_id=0 OR owner_id=? OR is_public=1 OR authorized_users LIKE ? ORDER BY id",
+            ownerId, "%" + ownerId + "%"
+        ).map { rowToModel(it) }
+            .filter { it.ownerId == 0L || it.ownerId == ownerId || it.isPublic || it.authorizedUsers.contains(ownerId) }
 
     fun addModel(m: AiModel): Long {
         val authorized = kotlinx.serialization.json.Json.encodeToString(m.authorizedUsers)
@@ -3464,6 +3470,8 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
   val logs = listOf(
+                Triple("v1.318.22", "修「别人公用的模型不显示」+ 回退 v1.318.21 过度收紧（普通用户也可公用/单独授权）",
+                    "①需求（用户）：a) 模型列表里别人公用的模型不显示，只有系统那一个显示；b) v1.318.21 理解错了——普通用户也能共享（单独授权）与公用。②根因（a）：Database.getVisibleModels / getVisibleProviders 的 SQL 只有 `owner_id=0 OR owner_id=?`，根本没把 is_public=1 的别人资源查出来；线上 5 条公用模型里 owner_id=0 的只有 1 条，正好对应「只有一个系统模型显示」，其余 4 条（owner=1 的 glm-5.4 / glm-5.3-flashx / glm-5v-turbo / deepseek-flash）全被 SQL 挡住——上层 ModelVisibility.canSee 虽写了「公用所有人可见」，但拿不到数据等于没生效。③修法（a）：两条 SQL 补 `OR is_public=1`，可见性真正落到数据层。④修法（b）：回退 v1.318.21 的收紧——AdminApi.saveModel / saveProvider 删除「非管理员设公用或新增授权即拒绝」的判定（不再返回 -2），共享字段按提交落库；「只能改自己的资源」仍由 canManageResource 强制。⑤前端：模型弹窗「公用」勾选框与「授权用户」多选恢复对所有人可见；批量设公用不再拦截；服务商弹窗公用勾选框恢复。⑥新增 GET /api/users/brief（任何登录用户可读，只回 id/username/displayName，不含余额额度权限），供普通用户在授权下拉里选人（原 /api/users 普通用户 403 选不到人）。⑦遗留修复：ContextTrimmer 把 4096 当「未声明占位值」（服务商有上限则按上限、否则跳过裁剪，避免长对话被砍到 1600 token）；UpstreamClient 的 HTTPS 代理不再无条件 trust-all，改为 gateway_config proxy_trust_all_certs=true 才放行（默认走系统信任库防中间人）。"),
                 Triple("v1.318.21", "模型共享权限收紧：普通用户/代理不能把模型共享给其他用户",
                     "①需求（用户）：普通用户和代理不能把自己的模型单独共享给其他用户。②根因：模型编辑弹窗里的「公用（所有用户可见可用）」勾选框与「授权用户（Ctrl 多选）」下拉对所有人开放，任意用户/代理都能一键把自己的私有模型变成公用或授权给他人；后端 saveModel 也照单全收。③修法（后端硬校验，不可绕过）：AdminApi.saveModel 增加判定——非管理员（role != admin，含 user 与 agent）提交 isPublic=true（且库内原本不是公用）或 authorizedUsers 里出现库内原本没有的新用户 → 直接拒绝（返回 -2），接口层回 403「普通用户/代理不能把模型共享给其他用户（公用与授权仅管理员可设置）」；非管理员提交的 isPublic / authorizedUsers 一律以库内原值为准（不会因提交空值把管理员已设的公用/授权抹掉）。④修法（前端）：模型编辑弹窗按角色隐藏「公用」勾选框与「授权用户」下拉，普通用户只看得到提示「本模型仅你自己可见可用（共享给他人需管理员设置）」；批量操作「批量设公用」非管理员执行即弹提示拦截；提交体缺控件时回填库内原值，避免误清空。⑤管理员不受影响：仍可设公用、可授权任意用户。"),
                 Triple("v1.318.20", "修「选了服务商仍报缺少服务商」：前端 api() 字符串 body 未带 Content-Type 导致全站 9 处 POST 静默失败",

@@ -150,6 +150,9 @@ fun main(args: Array<String>) {
     // ★ v1.318.15 代理绑定注入：UpstreamClient 通过该钩子查「该服务商绑定了哪个代理」，
     //   主转发 / 测速 / 调度大脑 / 连接预热 四条出站路径共用同一判定。
     runCatching {
+        com.qitong.gateway.network.UpstreamClient.setConfigReader { k, def -> database.getConfig(k, def) }
+    }.onFailure { e -> System.err.println("[Gateway] 配置读取钩子注入失败: ${e.message}") }
+    runCatching {
         com.qitong.gateway.network.UpstreamClient.setProxyResolver { providerId ->
             database.findProxyForProvider(providerId)?.let { row ->
                 com.qitong.gateway.network.UpstreamClient.ProxyConfig(
@@ -1008,8 +1011,7 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             val body = call.receiveJsonObjectLoose()
             val id = AdminApi.saveProvider(database, body, u)
-            if (id == -2L) AdminApi.fail(call, "普通用户/代理不能把服务商设为公用（仅管理员）", 403)
-            else if (id < 0) AdminApi.fail(call, "无权限管理该服务商", 403)
+            if (id < 0) AdminApi.fail(call, "无权限管理该服务商", 403)
             else AdminApi.ok(call, mapOf("id" to id), "保存成功")
         }
         delete("/api/providers/{id}") {
@@ -1196,8 +1198,7 @@ fun Application.moduleWeb(database: Database) {
             val u = call.requireAuth(database) ?: return@post
             val body = call.receiveJsonObjectLoose()
             val id = AdminApi.saveModel(database, body, u)
-            if (id == -2L) AdminApi.fail(call, "普通用户/代理不能把模型共享给其他用户（公用与授权仅管理员可设置）", 403)
-            else if (id < 0) AdminApi.fail(call, "无权限管理该模型", 403)
+            if (id < 0) AdminApi.fail(call, "无权限管理该模型", 403)
             else AdminApi.ok(call, mapOf("id" to id), "保存成功")
         }
         delete("/api/models/{id}") {
@@ -3999,6 +4000,13 @@ fun Application.moduleWeb(database: Database) {
                     else emptyList()
                 AdminApi.ok(call, users, "ok")
             }
+        }
+        // ★ v1.318.22 授权对象候选（任何登录用户可读，仅 id+用户名，不泄露额度/余额/权限等敏感字段）
+        //   背景：模型「单独授权」对普通用户也开放，但 /api/users 只给 admin/agent，普通用户在弹窗里选不到人
+        get("/api/users/brief") {
+            val u = call.requireAuth(database) ?: return@get
+            val list = AdminApi.getUsersBrief(database, excludeId = u.id)
+            AdminApi.ok(call, list, "ok")
         }
         // 编辑用户（昵称/角色/额度/绑定模型/权限/重置密码；管理员=全部，代理=自己的下级）
         post("/api/users/update") {

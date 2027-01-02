@@ -67,17 +67,23 @@ object UpstreamClient {
                         }
                     }
                     if (config.type.uppercase() == "HTTPS") {
-                        try {
-                            val trustAllCerts = arrayOf<javax.net.ssl.X509TrustManager>(object : javax.net.ssl.X509TrustManager {
-                                override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
-                                override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
-                                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-                            })
-                            val sslContext = javax.net.ssl.SSLContext.getInstance("TLS")
-                            sslContext.init(null, trustAllCerts, java.security.SecureRandom())
-                            builder.sslSocketFactory(sslContext.socketFactory, trustAllCerts[0])
-                            builder.hostnameVerifier { _, _ -> true }
-                        } catch (_: Exception) { }
+                        // ★ v1.318.22 安全收紧：原实现无条件 trust-all（任何证书都通过 + 关闭主机名校验），
+                        //   等于把走 HTTPS 代理的流量暴露给中间人。改为默认走系统信任库，
+                        //   只有显式配置了 gateway_config proxy_trust_all_certs=true 才放行（兼容自签代理）。
+                        runCatching {
+                            if (configReader?.invoke("proxy_trust_all_certs", "false")?.toBoolean() == true) {
+                                val trustAllCerts = arrayOf<javax.net.ssl.X509TrustManager>(object : javax.net.ssl.X509TrustManager {
+                                    override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+                                    override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+                                    override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
+                                })
+                                val sslContext = javax.net.ssl.SSLContext.getInstance("TLS")
+                                sslContext.init(null, trustAllCerts, java.security.SecureRandom())
+                                builder.sslSocketFactory(sslContext.socketFactory, trustAllCerts[0])
+                                builder.hostnameVerifier { _, _ -> true }
+                                println("[UpstreamClient] HTTPS 代理启用了 proxy_trust_all_certs（自签证书放行）")
+                            }
+                        }
                     }
                 }
                 "SOCKS5", "SOCKS" -> {
@@ -134,6 +140,12 @@ object UpstreamClient {
      */
     @Volatile
     private var proxyResolver: ((Long) -> ProxyConfig?)? = null
+
+    /** ★ v1.318.22 配置读取钩子（Main 启动时注入）：用于读 gateway_config，如 proxy_trust_all_certs */
+    @Volatile
+    private var configReader: ((String, String) -> String)? = null
+
+    fun setConfigReader(reader: (String, String) -> String) { configReader = reader }
 
     fun setProxyResolver(resolver: (Long) -> ProxyConfig?) { proxyResolver = resolver }
 

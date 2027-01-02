@@ -224,6 +224,16 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.318.22（修「别人公用模型不显示」+ 回退共享收紧：普通用户也可公用与单独授权）
+
+- **根因（用户报：模型列表里别人公用的模型不显示，只显示系统模型）**：`Database.getVisibleModels` / `getVisibleProviders` 的 SQL 只有 `owner_id=0 OR owner_id=?`，根本没把 `is_public=1` 的别人资源查出来。线上 5 条公用模型里 `owner_id=0` 的只有 1 条，正好对应「只有一个系统模型显示」；其余 4 条（owner=1 的 glm-5.4 / glm-5.3-flashx / glm-5v-turbo / deepseek-flash）全被 SQL 挡住。上层 `ModelVisibility.canSee` 虽写了「公用所有人可见」，但拿不到数据等于没生效。
+- **修法**：两条 SQL 补 `OR is_public=1`；另系统服务商（`owner_id=0`）不再要求 `P_MANAGE` 权限才可见（原来普通用户看不到系统服务商 P2，key 仍脱敏、canReveal 仍需权限）。
+- **又补一个洞**：单独授权的模型同样没被 SQL 查到（只补了 is_public=1），被授权人看不到。getVisibleModels 再补 `OR authorized_users LIKE` 粗筛，返回前逐条精确校验 ownerId/isPublic/authorizedUsers（避免 19 误命中 190）。
+- **回退 v1.318.21 过度收紧**：普通用户 / 代理**也可以**把模型设「公用」，**也可以**「单独授权」给指定用户。`AdminApi.saveModel` / `saveProvider` 删除越权判定（不再返回 -2），共享字段按提交落库；「只能改自己的资源」仍由 `canManageResource` 强制。
+- **前端恢复**：模型弹窗「公用」勾选框 + 「授权用户」多选对所有人可见；批量设公用不再拦截；服务商弹窗公用勾选框恢复。
+- **新增** `GET /api/users/brief`（任何登录用户可读，只回 id/username/displayName，不含余额/额度/权限），供普通用户在授权下拉里选人（原 `/api/users` 普通用户 403 选不到人）。
+- **遗留修复**：`ContextTrimmer` 把 4096 当「未声明占位值」（服务商有上限按上限、否则跳过裁剪，避免长对话被砍到 1600 token）；`UpstreamClient` HTTPS 代理不再无条件 trust-all，改为 `gateway_config proxy_trust_all_certs=true` 才放行（默认走系统信任库防中间人）。
+
 ### v1.318.21（模型/服务商共享权限收紧：普通用户与代理不能共享给其他用户）
 - **需求**：普通用户和代理不能把自己的模型单独共享给其他用户
 - **根因**：模型编辑弹窗里「公用（所有用户可见可用）」勾选框与「授权用户（Ctrl多选）」下拉对所有人开放，任意用户/代理都能把私有模型一键设公用或授权他人；后端 `saveModel` 照单全收

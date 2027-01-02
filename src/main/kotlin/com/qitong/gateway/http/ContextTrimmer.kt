@@ -130,7 +130,17 @@ object ContextTrimmer {
         //   所以在这里做兜底：只要服务商声明了更大的窗口，就按服务商的来（宁可少裁，也不要瞎裁）。
         val declared = model.contextWindow.toLong()
         val upper = if (providerCtxCap > 0) providerCtxCap else 0L
+        // ★ v1.318.22 context_window=4096 视为「未声明」占位值（AiModel 默认值）：
+        //   线上 7 条模型仍是 4096 占位（Agnes 服务商上限 256000、英伟达服务商未配上限）。
+        //   若照 4096 算预算，长对话会被砍到 ~1600 token，等于把用户记忆全删。
+        //   策略：占位值 + 服务商有上限 → 按服务商上限；占位值 + 服务商也没上限 → 视为未知，跳过裁剪（宁可不裁，也不瞎裁）。
+        val placeholder = declared == 4096L
         val window = when {
+            placeholder && upper > 0 -> {
+                println("[ContextTrim] ${model.modelId} context_window=4096 为占位值，改用服务商上限($upper)")
+                upper
+            }
+            placeholder -> 0L
             declared > 0 && upper > declared * 4 -> {
                 println("[ContextTrim] ${model.modelId} 模型窗口($declared)远小于服务商上限($upper)，按服务商上限计算预算")
                 upper

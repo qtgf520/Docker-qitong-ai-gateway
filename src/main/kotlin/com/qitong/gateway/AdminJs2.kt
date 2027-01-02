@@ -231,8 +231,8 @@ window.mdBatchAction = function(){
 window.mdBatch = function(action){
  var ids = mdGetSelected();
  if(!ids.length){ toast('请先勾选模型', false); return; }
- // ★ v1.318.21 批量设公用仅管理员可用（普通用户/代理不能把模型共享给他人）
- if(action === 'public' && !((window._qtIsAdmin === true) || (_role === 'admin'))){ toast('普通用户/代理不能把模型设公用（仅管理员）', false); return; }
+ // ★ v1.318.22 批量设公用对所有人开放（回退 v1.318.21 的过度收紧）
+ // label 定义在下面，此处不再拦截
  var label = { enable:'批量启用', disable:'批量停用', public:'批量设公用', hide:'批量隐藏', unhide:'批量恢复', delete:'批量删除' }[action] || action;
  if(action === 'delete' && !confirm('确定批量删除选中的 '+ids.length+' 个模型？')) return;
  if(action !== 'delete' && !confirm('确定对选中的 '+ids.length+' 个模型执行「'+label+'」？')) return;
@@ -284,13 +284,12 @@ window.editModel = function(id){
  var m = state.models.find(function(x){ return x.id===id; }) || {};
  var opts = state.providers.map(function(p){ return '<option value="'+p.id+'"'+(p.id===m.providerId?' selected':'')+'>'+esc(p.name)+'</option>'; }).join('');
  var curAu = (m.authorizedUsers||[]).map(function(u){ return String(u); });
- // ★ v1.318.21 共享权限收紧：公用 + 授权用户仅管理员可设（普通用户/代理的模型只能自己用）
- var mdIsAdm = (window._qtIsAdmin === true) || (_role === 'admin');
- // ★ v1.105 动态拉用户列表做授权多选（管理员可用；普通用户只能选自己=无意义，隐藏）
- api('/api/users').then(function(ur){
+ // ★ v1.318.22 公用 + 单独授权对所有人开放（普通用户/代理也能共享自己的模型）
+ //   授权候选走 /api/users/brief（原 /api/users 普通用户会 403，选不到人）
+ api('/api/users/brief').then(function(ur){
   var users = (ur && ur.data) || [];
   var userOpts = users.map(function(u){ return '<option value="'+u.id+'"'+(curAu.indexOf(String(u.id))>=0?' selected':'')+'>'+esc(u.username)+(u.displayName?' ('+esc(u.displayName)+')':'')+'</option>'; }).join('');
-  var auRow = (mdIsAdm && userOpts) ? '<div class="form-row"><label>授权用户（Ctrl多选：仅这些人+属主可见可用，独立收费）</label><select id="mdAu" class="input" multiple size="5">'+userOpts+'</select><small style="color:var(--muted)">选中的用户可单独使用该定制模型；配合单价实现独立收费；不选=仅属主私有</small></div>' : '';
+  var auRow = userOpts ? '<div class="form-row"><label>授权用户（Ctrl多选：仅这些人+属主可见可用，独立收费）</label><select id="mdAu" class="input" multiple size="5">'+userOpts+'</select><small style="color:var(--muted)">选中的用户可单独使用该定制模型；配合单价实现独立收费；不选=不做单独授权</small></div>' : '<div class="form-row"><small style="color:var(--muted)">未取到用户列表（可先勾「公用」让所有用户可见，或稍后重试）</small></div>';
   var html = [
    '<div class="form-row"><label>服务商 *</label><select id="mdProv" class="input">'+(opts||'<option value="0">请先添加服务商</option>')+'</select></div>',
    '<div class="form-row"><label>模型ID *</label><input id="mdId" class="input" value="'+esc(m.modelId||'')+'" placeholder="如 gpt-4o"></div>',
@@ -299,7 +298,7 @@ window.editModel = function(id){
    '<div class="form-row"><label>上下文窗口</label><input id="mdCtx" class="input" type="number" value="'+(m.contextWindow||4096)+'"></div>',
    '<div class="form-row"><label>单价（元/百万Token）</label><div style="display:flex;gap:6px;align-items:center"><input id="mdPrice" class="input" type="number" step="0.1" value="'+(Number(m.price)===0?0:(m.price||0))+'"><button class="btn-ghost btn-sm" type="button" onclick="$(&#39;mdPrice&#39;).value=-1;">永久免费 -1</button><button class="btn-ghost btn-sm" type="button" onclick="$(&#39;mdPrice&#39;).value=0;">按默认价 0</button><button class="btn-ghost btn-sm" type="button" onclick="$(&#39;mdPrice&#39;).value=1;">收费 1元/M</button></div><small style="color:var(--muted)">-1=永久免费（不扣余额、不套计费规则）；0=自动按内置价格表；正数=独立收费</small></div>',
    auRow,
-   '<div class="form-row"><label><input type="checkbox" id="mdEnabled"'+(m.isEnabled!==false?' checked':'')+'>启用</label> '+(mdIsAdm ? '<label style="margin-left:12px"><input type="checkbox" id="mdPublic"'+(m.isPublic?' checked':'')+'>公用（所有用户可见可用）</label> ' : '<span style="margin-left:12px;font-size:12px;color:var(--muted)">本模型仅你自己可见可用（共享给他人需管理员设置）</span> ')+'<label style="margin-left:12px"><input type="checkbox" id="mdDefault"'+(m.isDefault?' checked':'')+'>默认</label></div>'+
+   '<div class="form-row"><label><input type="checkbox" id="mdEnabled"'+(m.isEnabled!==false?' checked':'')+'>启用</label> <label style="margin-left:12px" title="勾选=所有用户可见可用"><input type="checkbox" id="mdPublic"'+(m.isPublic?' checked':'')+'>公用（所有用户可见可用）</label> <label style="margin-left:12px"><input type="checkbox" id="mdDefault"'+(m.isDefault?' checked':'')+'>默认</label></div>'+
    '<div class="form-row"><label style="font-size:12px;color:var(--muted)">能力声明（影响自动切换与测速类型标记：图片/语音/视频/工具）</label><div>'+
    '<label style="margin-right:12px"><input type="checkbox" id="mdVision"'+(m.supportsVision?' checked':'')+'> 🖼 图片理解</label>'+
    '<label style="margin-right:12px"><input type="checkbox" id="mdAudio"'+(m.supportsAudio?' checked':'')+'> 🎤 语音</label>'+
@@ -307,7 +306,7 @@ window.editModel = function(id){
    '<label><input type="checkbox" id="mdTool"'+(m.supportsTool?' checked':'')+'> 🛠 工具（函数调用）</label></div></div>'
   ].join('');
   openModal(id ? '编辑模型' : '添加模型', html, function(){
-   var body = { id:id||0, providerId:parseInt($('mdProv').value)||0, modelId:$('mdId').value.trim(), displayName:$('mdName').value.trim()||$('mdId').value.trim(), customAlias:$('mdAlias').value.trim(), contextWindow:parseInt($('mdCtx').value)||4096, price:parseFloat($('mdPrice').value)||0, isEnabled:$('mdEnabled').checked, /* ★ v1.318.21 非管理员无公用/授权控件：按库内原值提交（后端也会强制按原值落库） */ isPublic: $('mdPublic') ? $('mdPublic').checked : !!m.isPublic, isDefault:$('mdDefault').checked, authorizedUsers: JSON.stringify($('mdAu') ? Array.from($('mdAu').selectedOptions).map(function(o){ return parseInt(o.value); }) : (m.authorizedUsers||[])),
+   var body = { id:id||0, providerId:parseInt($('mdProv').value)||0, modelId:$('mdId').value.trim(), displayName:$('mdName').value.trim()||$('mdId').value.trim(), customAlias:$('mdAlias').value.trim(), contextWindow:parseInt($('mdCtx').value)||4096, price:parseFloat($('mdPrice').value)||0, isEnabled:$('mdEnabled').checked, isPublic: $('mdPublic') ? $('mdPublic').checked : !!m.isPublic, isDefault:$('mdDefault').checked, authorizedUsers: JSON.stringify($('mdAu') ? Array.from($('mdAu').selectedOptions).map(function(o){ return parseInt(o.value); }) : (m.authorizedUsers||[])),
     supportsVision: $('mdVision') ? $('mdVision').checked : false,
     supportsAudio: $('mdAudio') ? $('mdAudio').checked : false,
     supportsVideo: $('mdVideo') ? $('mdVideo').checked : false,
