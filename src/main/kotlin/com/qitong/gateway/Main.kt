@@ -338,11 +338,13 @@ fun Application.moduleGateway(database: Database) {
             // ★ v1.105 按 API Key 属主隔离模型列表（管理员=全部；普通用户=公用+自己的+被授权的）
             // ★ v1.174 本地免鉴权请求也读 Authorization 头里的 API Key：有 key 则按 key 属主过滤隐藏模型（内网/回环也可验证）
             var ownerId = runCatching { call.attributes[com.qitong.gateway.http.GatewayProxy.ApiKeyOwnerKey] as Long }.getOrDefault(0L)
-            if (ownerId == 0L) {
+            // ★ v1.318.23 系统共享密钥（有 key 但 owner_id=0）标记：不能等同「本地免 key 全量可见」
+            var sharedKey = runCatching { call.attributes[com.qitong.gateway.http.GatewayProxy.ApiKeyNoOwnerKey] as Boolean }.getOrDefault(false)
+            if (ownerId == 0L && !sharedKey) {
                 val auth = call.request.headers["Authorization"]
                 if (auth != null && auth.startsWith("Bearer ")) {
                     val keyTry = runCatching { database.validateApiKey(auth.removePrefix("Bearer ").trim()) }.getOrNull()
-                    if (keyTry != null) ownerId = keyTry.ownerId
+                    if (keyTry != null) { ownerId = keyTry.ownerId; sharedKey = keyTry.ownerId <= 0L }
                 }
             }
             val ownerUser = if (ownerId > 0) database.getUserById(ownerId) else null
@@ -350,7 +352,7 @@ fun Application.moduleGateway(database: Database) {
             // ★ v1.174 隐藏的模型跟停用同理：对 API Key 属主彻底过滤（隐藏了就不出现在 /v1/models）
             val hiddenIds = database.getHiddenModelIds(ownerId)
             val models = allModels
-                .filter { m -> com.qitong.gateway.http.ModelVisibility.canSee(database, m, ownerId, ownerUser?.role == "admin") }
+                .filter { m -> com.qitong.gateway.http.ModelVisibility.canSee(database, m, ownerId, ownerUser?.role == "admin", sharedKey) }
                 .filter { !hiddenIds.contains(it.id) }
             // ★ v1.107 按测速健康排序：能用的在前（健康+延迟低优先），并附健康状态
             val sortedModels = com.qitong.gateway.http.GatewayScheduler.getSortedModels(models)
@@ -398,6 +400,9 @@ fun Application.moduleGateway(database: Database) {
             //   归属隔离：全局映射(owner_id=0)人人可见；普通用户还能看到自己的私有映射；管理员能看到全部
             val mappingsForList = runCatching {
                 if (ownerId > 0 && ownerUser?.role != "admin") database.getModelMappings(ownerId)
+                // ★ v1.318.23 系统共享 key / 匿名请求只看全局映射（owner_id=0），不再把全部私有别名暴露出去
+                else if (ownerId <= 0 && (sharedKey || ownerUser?.role != "admin"))
+                    database.getModelMappings(0L).filter { (it["ownerId"] as? Long ?: 0L) == 0L }
                 else database.getModelMappings()
             }.getOrDefault(emptyList())
             val aliasEntries = mappingsForList.filter { (it["enabled"] as? Boolean) == true }.map { mp ->

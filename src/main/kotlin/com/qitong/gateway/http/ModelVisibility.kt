@@ -27,13 +27,39 @@ object ModelVisibility {
         database.getConfig("system_model_visible", "true").toBoolean()
 
     /**
+     * ★ v1.318.23 系统密钥（api_keys.owner_id=0，如「群友接入-user权限」）是否给全量访问。
+     * 默认 **false**：系统密钥不再等于「无属主=全部可见」，而是按普通用户视角（公用 + 系统模型）。
+     * 需要临时回退老行为时改 gateway_config：system_key_full_access=true（无需重启，实时读配置）。
+     */
+    fun systemKeysFullAccess(database: Database): Boolean =
+        database.getConfig("system_key_full_access", "false").toBoolean()
+
+    /**
+     * ★ v1.318.23 匿名/系统密钥视角：只给「公用模型」+「系统模型（owner_id=0）」。
+     * 绝不能把别人的私有模型漏出去（v1.318.23 线上实测：owner_id=0 的 key 原来拿到全部 16 个模型）。
+     */
+    fun canSeeAnon(database: Database, m: AiModel): Boolean {
+        if (m.isPublic) return true
+        if (m.ownerId == 0L && systemModelsVisible(database)) return true
+        return false
+    }
+
+    /**
      * 该模型对「这条请求的身份」是否可见。
      * @param ownerId 请求身份的用户 id（<=0 表示无属主/本地请求）
      * @param isAdmin 是否管理员
+     * @param sharedKey 本次请求是否携带了「系统共享密钥」（api_keys.owner_id=0，有 key 但无属主）。
+     *   ★ v1.318.23 新增：必须与「本地/内部免 key 请求」区分开——
+     *     前者在线上是发给群友用的共享 key，绝不能看到别人的私有模型；
+     *     后者是网关自身回环调用（聊天 SSE、沙盒、心跳），无身份，沿袭老行为全放行。
      */
-    fun canSee(database: Database, m: AiModel, ownerId: Long, isAdmin: Boolean): Boolean {
+    fun canSee(database: Database, m: AiModel, ownerId: Long, isAdmin: Boolean, sharedKey: Boolean = false): Boolean {
         if (isAdmin) return true
-        if (ownerId <= 0) return true
+        if (ownerId <= 0) {
+            if (!sharedKey) return true
+            if (systemKeysFullAccess(database)) return true
+            return canSeeAnon(database, m)
+        }
         if (m.isPublic) return true
         if (m.ownerId == ownerId) return true
         if (m.authorizedUsers.contains(ownerId)) return true

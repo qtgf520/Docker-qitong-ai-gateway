@@ -1,3 +1,25 @@
+## ✅ v1.318.23（修 /v1/models 对接端口越权泄露：系统共享 key 拿到全部模型）
+
+> 记录时间：2027-01-02 13:20 / 用户原话：「ai网关 怎么把 对接 端口查看模型 咋 把全部显示了 不是 只有公开 或自己的 模型吗？权限又给写没了？」
+
+**线上实测（改前，34 把启用 key 全量打 18889/v1/models）**
+- 普通用户 key → 6 条（正常）；管理员 key → 16 条（正常）
+- **无属主系统共享 key（owner_id=0：群友接入-user权限 / 画兔子临时key）→ 16 条，全部泄露** ← 用户看到的现象
+
+**根因**：`ModelVisibility.canSee` 的 `if (ownerId <= 0) return true` 原意只给「本地免 key 回环」；
+`validateApiKey` 对「有效且 owner_id=0 的共享 key」也把 ownerId 置 0 → 两种身份撞进同一分支。
+转发侧另有 2 处 `ownerId <= 0 ||` 短路（别名校验 / 通道前缀解析）同样放行。
+
+**改动文件**
+- `http/GatewayProxy.kt` — `validateApiKey` 命中 key 打标 `ApiKeyNoOwnerKey=(ownerId<=0)`；新增 `AttributeKey<Boolean>("apiKeyNoOwner")`；别名反查/通道前缀/转发候选池三处透传 `sharedKey` 并删 `ownerId<=0||` 短路
+- `http/ModelVisibility.kt` — 新增 `canSeeAnon`（公用+系统模型）、`systemKeysFullAccess`（配置 system_key_full_access，默认 false）；`canSee(..., sharedKey=false)` 新参数，`ownerId<=0&&sharedKey` 走 canSeeAnon
+- `Main.kt` — `/v1/models` 读 `sharedKey` 并透传；别名条目对共享 key 只列全局映射
+- `db/Database.kt` — 更新日志 seed v1.318.23
+- `model/Models.kt`、`build.gradle.kts` — 1.318.23
+- `README.md`、`CHANGELOG-v1.318.23.md` — 文档
+
+**回退**：`gateway_config system_key_full_access=true` 即时恢复老行为；本地回环不带 key 行为不变。
+
 ## ✅ v1.318.22（修「别人公用模型不显示」+ 回退共享收紧）
 
 **问题1**：模型列表里别人公用的模型不显示，只有一个系统模型。

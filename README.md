@@ -224,6 +224,22 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.318.23（修 /v1/models 对接端口越权泄露：系统共享 key 拿到全部模型）
+
+- **需求（用户报）**：OpenAI 兼容对接端口 `/v1/models` 把**全部模型**返回了，预期只返回「公用 + 自己的 + 被授权的 + 系统」。要求用线上真实 API Key 实测。
+- **线上实测复现（未改代码前）**：遍历线上全部 34 把启用 key 打 `http://127.0.0.1:18889/v1/models`：
+  - 普通用户 key（owner=13/19/24/49/51/59/60/61/62/63/66/68/917/918/923/31/20/26/32）→ **6 条**（5 个公用/系统 + qtai-sj），正常；
+  - 管理员 key（owner=1/16/36）→ 16 条，正常（管理员全见）；
+  - **无属主系统共享 key（owner_id=0，如「群友接入-user权限」「画兔子临时key」）→ 16 条，全部泄露**。这就是用户看到的现象。
+- **根因**：`ModelVisibility.canSee` 的第 2 条 `if (ownerId <= 0) return true` 写于 v1.318.16（当时 ownerId<=0 只代表「本地/免 key 回环」）。但 `validateApiKey` 对「有效但 owner_id=0 的共享 key」也把 ownerId 置 0 并返回 true，于是**系统共享 key 与本地回环请求走了同一个分支**，被当成「无属主=全部可见」。转发侧还有两处 `ownerId <= 0 ||` 短路（别名校验、通道前缀校验），同样会把别人的私有模型放行。
+- **修法（根因层）**：
+  1. `GatewayProxy.validateApiKey` 命中 key 时额外打标 `ApiKeyNoOwnerKey = (entry.ownerId <= 0)`，把「带共享 key」与「本地免 key」物理分开；
+  2. `ModelVisibility.canSee(..., sharedKey: Boolean = false)` 新增参数：`ownerId <= 0` 且 `sharedKey=true` 时**不再全放行**，改走 `canSeeAnon`（公用模型 + 系统模型 owner_id=0 且 `system_model_visible` 开），与普通用户同口径；
+  3. `/v1/models` 与 GatewayProxy 三处（别名反查、通道前缀解析、转发候选池）全部透传 `sharedKey`，删掉两处 `ownerId <= 0 ||` 无脑短路；
+  4. `/v1/models` 的别名条目：系统共享 key / 匿名只看全局映射（owner_id=0），不再列别人的私有别名。
+- **兼容与回退**：新增 `gateway_config system_key_full_access=true` 可即时恢复老行为（默认 false，实时读配置不用重启）。本地回环（聊天 SSE / 沙盒 / 心跳 / 智能体）不带 key 仍是 `sharedKey=false`，行为完全不变，不会连带打断内部调用。
+- **未受影响**：管理员 key 仍 16 条全见；普通用户 key 仍 6 条；authorized_users 单独授权链路不变。
+
 ### v1.318.22（修「别人公用模型不显示」+ 回退共享收紧：普通用户也可公用与单独授权）
 
 - **根因（用户报：模型列表里别人公用的模型不显示，只显示系统模型）**：`Database.getVisibleModels` / `getVisibleProviders` 的 SQL 只有 `owner_id=0 OR owner_id=?`，根本没把 `is_public=1` 的别人资源查出来。线上 5 条公用模型里 `owner_id=0` 的只有 1 条，正好对应「只有一个系统模型显示」；其余 4 条（owner=1 的 glm-5.4 / glm-5.3-flashx / glm-5v-turbo / deepseek-flash）全被 SQL 挡住。上层 `ModelVisibility.canSee` 虽写了「公用所有人可见」，但拿不到数据等于没生效。

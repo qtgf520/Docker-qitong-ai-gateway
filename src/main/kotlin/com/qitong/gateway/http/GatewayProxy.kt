@@ -56,6 +56,8 @@ class GatewayProxy(private val database: Database) {
                 call.attributes.put(ApiKeyEntryKey, entry.key)
                 call.attributes.put(ApiKeyLabelKey, entry.label)
                 call.attributes.put(ApiKeyOwnerKey, entry.ownerId)
+                // ★ v1.318.23 标记「有 key 但 key 无属主」= 系统共享密钥（如 群友接入-user权限）
+                call.attributes.put(ApiKeyNoOwnerKey, entry.ownerId <= 0L)
                 return true
             }
         }
@@ -662,6 +664,9 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
     ) {
         // 当前调用者用户ID（来自API密钥属主；本地/免密钥=0）
         val ownerId = try { call.attributes[ApiKeyOwnerKey] } catch (_: Exception) { 0L }
+        // ★ v1.318.23 是否携带「无属主的系统共享密钥」（api_keys.owner_id=0，如群友接入 key）：
+        //   这类 key 不能等同本地免 key 请求，模型可见范围必须收紧到「公用 + 系统模型」
+        val sharedKey = runCatching { call.attributes[ApiKeyNoOwnerKey] as Boolean }.getOrDefault(false)
         // ★ v1.108 修复：API Key 标签从未赋值 → 按密钥用量统计不到。从 call attributes 读出 label
         // ★ v1.115 并发安全：改用局部变量+参数传递（原全局 volatile 在万人并发流式响应期间会被其他请求覆盖→按密钥统计串号/不同步）
         val apiKeyLabel = try { call.attributes[ApiKeyLabelKey] } catch (_: Exception) { "" }
@@ -767,8 +772,8 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
             runCatching {
                 val aliasModel = database.findModelByAlias(modelId)
                 if (aliasModel != null && aliasModel.isEnabled) {
-                    val visible = ownerId <= 0 || com.qitong.gateway.http.ModelVisibility.canSee(
-                        database, aliasModel, ownerId, database.getUserById(ownerId)?.role == "admin"
+                    val visible = com.qitong.gateway.http.ModelVisibility.canSee(
+                        database, aliasModel, ownerId, database.getUserById(ownerId)?.role == "admin", sharedKey
                     )
                     if (visible) modelId = aliasModel.modelId
                 }
@@ -788,10 +793,10 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
                     database.getModelByKey(pid, mid)?.isEnabled == true
                 }
                 if (hit != null) {
-                    val visible = ownerId <= 0 || runCatching {
+                    val visible = runCatching {
                         val mo = database.getModelByKey(hit.providerId, hit.modelId)
                         val owner = database.getUserById(ownerId)
-                        owner?.role == "admin" || mo == null || com.qitong.gateway.http.ModelVisibility.canSee(database, mo, ownerId, false)
+                        owner?.role == "admin" || mo == null || com.qitong.gateway.http.ModelVisibility.canSee(database, mo, ownerId, false, sharedKey)
                     }.getOrDefault(false)
                     if (visible) {
                         channelProviderId = hit.providerId
@@ -805,7 +810,7 @@ database.setUserConfig(userId, "forced_pool_keys", list.joinToString(","))
         // 模型列表：管理员=全部；普通用户=公用+自己的+被授权+系统模型（★ v1.318.16 统一可见性判定）
         val allEnabled = database.getEnabledModels()
         val reqOwner = if (ownerId > 0) database.getUserById(ownerId) else null
-        val models = allEnabled.filter { com.qitong.gateway.http.ModelVisibility.canSee(database, it, ownerId, reqOwner?.role == "admin") }
+        val models = allEnabled.filter { com.qitong.gateway.http.ModelVisibility.canSee(database, it, ownerId, reqOwner?.role == "admin", sharedKey) }
 
         // 路由规则转发目标
         var targetProviderOverride: Long? = null
@@ -2353,6 +2358,8 @@ val targetModel = usedList[idx]
         val ApiKeyEntryKey = AttributeKey<String>("apiKeyEntry")
         val ApiKeyLabelKey = AttributeKey<String>("apiKeyLabel")
         val ApiKeyOwnerKey = AttributeKey<Long>("apiKeyOwner")
+        /** ★ v1.318.23 本次请求是否携带了「无属主的系统共享密钥」（api_keys.owner_id=0） */
+        val ApiKeyNoOwnerKey = AttributeKey<Boolean>("apiKeyNoOwner")
 
         @Volatile
         var totalUploadBytes = 0L
